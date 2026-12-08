@@ -6,10 +6,14 @@
 //! - `POST /v1/shares/{token}/unlock` — password check, mints a
 //!   short-lived share session; the response is the public metadata
 //!   with the minted `session_token` attached.
-//! - `PATCH /v1/shares/{id}` — change label / visibility / expiry /
+//! - `PATCH /v1/shares/{token}` — change label / visibility / expiry /
 //!   download limit (creator or admin; a `hide_download` flip emits
-//!   `share.visibility_changed` with old→new values).
-//! - `DELETE /v1/shares/{id}` — instant revoke (creator or admin).
+//!   `share.visibility_changed` with old→new values). The segment is
+//!   spelled `{token}` (not `{id}`) even though the value is the share
+//!   id: axum/matchit requires identical parameter names for the same
+//!   path shape, and `GET /v1/shares/{token}` already owns that shape.
+//! - `DELETE /v1/shares/{token}` — instant revoke (creator or admin);
+//!   same shared segment name, same reason as `PATCH` above.
 //! - `GET /v1/files/{id}/shares` — the caller's own links on a file.
 //! - `POST /v1/shares/{token}/upload` — file-drop upload into an
 //!   `uploader` link (no auth; the link itself authorises).
@@ -72,7 +76,11 @@ pub fn routes(state: AppState) -> Router<AppState> {
             post(share_upload_handler).layer(DefaultBodyLimit::max(multipart_limit)),
         )
         .route(
-            "/v1/shares/{id}",
+            // Same `{token}` segment name as the GET route above:
+            // axum/matchit rejects two routes of the same shape with
+            // different parameter names (`{id}` vs `{token}`). The
+            // handlers read the segment positionally as the share id.
+            "/v1/shares/{token}",
             patch(update_share_handler).delete(revoke_share_handler),
         )
         .route("/v1/files/{id}/shares", get(list_file_shares_handler))

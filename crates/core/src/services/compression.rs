@@ -92,9 +92,11 @@ struct PresetsFile {
     generic_compression: GenericCompressionData,
 }
 
-/// Load and validate the presets data file. Crate-private: the only
-/// callers are inside this module.
-pub(crate) fn load_presets() -> AppResult<PresetsFile> {
+/// Load and validate the presets data file. Private: the only
+/// callers are inside this module, and the return type is private
+/// too — a `pub(crate)` fn returning it would still trip
+/// `private_interfaces` (E0446).
+fn load_presets() -> AppResult<PresetsFile> {
     let file: PresetsFile = serde_json::from_str(PRESETS_JSON)?;
     if file.version != PRESETS_FILE_VERSION {
         return Err(AppError::validation_failed(

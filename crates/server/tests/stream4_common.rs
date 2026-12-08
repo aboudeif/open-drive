@@ -12,6 +12,7 @@
 //! so the image stays decodable while carrying a real Exif marker for
 //! the strip test.
 
+#[path = "common.rs"]
 mod common;
 
 pub use common::{call, call_raw, seed_file, seed_fixture, seed_folder, seed_user};
@@ -89,7 +90,8 @@ pub async fn seed_version(
     bytes: &[u8],
 ) -> String {
     let hash = hash_bytes(bytes);
-    let reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(&bytes[..]);
+    let reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>> =
+        Box::pin(std::io::Cursor::new(bytes.to_vec()));
     app.blobs.put(&hash, reader).await.expect("seed blob");
     let now_ms = now_epoch_ms();
     sqlx::query(
@@ -175,7 +177,7 @@ pub fn gradient_jpeg(width: u32, height: u32, quality: u8) -> Vec<u8> {
     }
     let mut buf = Vec::new();
     JpegEncoder::new_with_quality(&mut buf, quality)
-        .write_image(&img, width, height, image::ColorType::Rgb8)
+        .write_image(&img, width, height, image::ColorType::Rgb8.into())
         .expect("encode fixture JPEG");
     buf
 }
@@ -210,7 +212,7 @@ pub fn gradient_png(width: u32, height: u32) -> Vec<u8> {
     }
     let mut buf = Vec::new();
     PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::NoFilter)
-        .write_image(&img, width, height, image::ColorType::Rgb8)
+        .write_image(&img, width, height, image::ColorType::Rgb8.into())
         .expect("encode fixture PNG");
     buf
 }
@@ -243,21 +245,29 @@ pub fn wav_bytes(secs: u32) -> Vec<u8> {
     let samples = sample_rate * secs;
     let data_bytes = samples * 2;
     let mut out = Vec::with_capacity(44 + data_bytes as usize);
-    let mut push_u32 = |value: u32| out.extend_from_slice(&value.to_le_bytes());
-    let mut push_u16 = |value: u16| out.extend_from_slice(&value.to_le_bytes());
+    // Plain nested fns (not closures): the old `push_u32`/`push_u16`
+    // closures both borrowed `out` mutably and clashed with the direct
+    // `extend_from_slice` calls (E0499). Taking `out` as a parameter
+    // borrows it only for each call.
+    fn push_u32(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    fn push_u16(out: &mut Vec<u8>, value: u16) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
     out.extend_from_slice(b"RIFF");
-    push_u32(36 + data_bytes);
+    push_u32(&mut out, 36 + data_bytes);
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"fmt ");
-    push_u32(16);
-    push_u16(1);
-    push_u16(1);
-    push_u32(sample_rate);
-    push_u32(sample_rate * 2);
-    push_u16(2);
-    push_u16(16);
+    push_u32(&mut out, 16);
+    push_u16(&mut out, 1);
+    push_u16(&mut out, 1);
+    push_u32(&mut out, sample_rate);
+    push_u32(&mut out, sample_rate * 2);
+    push_u16(&mut out, 2);
+    push_u16(&mut out, 16);
     out.extend_from_slice(b"data");
-    push_u32(data_bytes);
+    push_u32(&mut out, data_bytes);
     for index in 0..samples {
         let phase = index as f32 / sample_rate as f32 * 440.0 * std::f32::consts::TAU;
         let sample = (phase.sin() * (i16::MAX as f32) * 0.5) as i16;
