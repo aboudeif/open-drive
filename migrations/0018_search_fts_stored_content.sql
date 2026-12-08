@@ -10,8 +10,17 @@
 -- excerpts, so the index must store the text. This migration drops the
 -- contentless table, recreates it as an ordinary (stored-content) FTS5
 -- table with the same two columns and the same `unicode61` tokenizer,
--- recreates the three sync triggers verbatim, and backfills the index
+-- recreates the three sync triggers, and backfills the index
 -- from `files` (the single source of truth for name + search_content).
+-- The update/delete triggers are deliberately NOT verbatim copies of
+-- migration 0008's: 0008's table was contentless, so its triggers used
+-- the FTS5 `'delete'` special INSERT command — but that command only
+-- exists for external-content and contentless tables (SQLite FTS5 docs
+-- §6.3), and on this stored-content table it raises "SQL logic error"
+-- on the first UPDATE/DELETE of a file. The triggers below use a plain
+-- `DELETE FROM files_fts WHERE rowid = OLD.rowid` instead, which a
+-- stored-content table supports (it re-reads the stored text to drop
+-- the postings).
 -- Cost: the extracted text is stored twice (once in `files.search_content`,
 -- once in the FTS table). That duplication is bounded by
 -- TEXT_EXTRACT_CHARS_MAX (1,000,000 chars per file, config.rs) and is the
@@ -42,8 +51,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS files_fts_update
 AFTER UPDATE OF name, search_content ON files
 BEGIN
-    INSERT INTO files_fts(files_fts, rowid, name, content)
-    VALUES ('delete', OLD.rowid, OLD.name, OLD.search_content);
+    DELETE FROM files_fts WHERE rowid = OLD.rowid;
     INSERT INTO files_fts(rowid, name, content)
     VALUES (NEW.rowid, NEW.name, NEW.search_content);
 END;
@@ -51,8 +59,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS files_fts_delete
 AFTER DELETE ON files
 BEGIN
-    INSERT INTO files_fts(files_fts, rowid, name, content)
-    VALUES ('delete', OLD.rowid, OLD.name, OLD.search_content);
+    DELETE FROM files_fts WHERE rowid = OLD.rowid;
 END;
 
 -- Backfill: every existing file row gets an index entry. The triggers

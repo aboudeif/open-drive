@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn path_fan_out_uses_the_first_four_hex_chars() {
         let store = LocalBlobStore::new(PathBuf::from("/blobs"));
-        let hash = "ab".to_string() + &"cd".to_string() + &"e".repeat(60);
+        let hash = "ab".to_string() + "cd" + &"e".repeat(60);
         let path = store.path_for(&hash).expect("valid hash");
         assert_eq!(
             path,

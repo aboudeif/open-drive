@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["items"].as_array().expect("items array").len(), 0);
         // An admin sees every user's files.
-        let mut builder = Request::builder()
+        let builder = Request::builder()
             .uri("/v1/search?q=apples")
             .header("x-test-user-id", "user-1")
             .header("x-test-admin", "true");
