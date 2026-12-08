@@ -332,7 +332,14 @@ pub async fn search_files(
         })
         .collect();
     let next_cursor = if hits.len() > page_size as usize {
-        hits.pop().map(|last| SearchCursor {
+        // Drop the overfetch probe row, then cursor from the last row
+        // of the page actually returned: the keyset predicate resumes
+        // strictly AFTER the cursor, so cursoring from the probe row
+        // would skip one result on every page after the first (every
+        // other paginated service cursors from `last()` of the
+        // returned page; search was the only one using the probe row).
+        hits.pop();
+        hits.last().map(|last| SearchCursor {
             rank: last.score,
             updated_at_ms: last.updated_at_ms,
             id: last.id.clone(),

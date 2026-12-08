@@ -13,7 +13,6 @@
 //! extensions; without one the extractor answers 401.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
