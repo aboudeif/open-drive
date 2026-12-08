@@ -954,9 +954,16 @@ pub async fn upload_to_share(
 /// not send `last_read_comment_id` (it advances the read marker on
 /// list instead), so it stays `None`.
 pub async fn list_comments(file_id: &str) -> Result<CommentsResponse, ApiError> {
+    // `include_deleted=true`: deleted top-level comments must come
+    // back as tombstones (FR-M4) — without it the server omits them
+    // and a just-deleted comment vanishes instead of rendering the
+    // "Comment deleted" tombstone.
     let page = fetch_json::<ServerCommentsPage>(
         "GET",
-        &format!("{API_BASE}/files/{}/comments", url_encode(file_id)),
+        &format!(
+            "{API_BASE}/files/{}/comments?include_deleted=true",
+            url_encode(file_id)
+        ),
         None,
     )
     .await?;

@@ -607,6 +607,14 @@ pub async fn handle_extract_text(ctx: &ExtractCtx, payload: &ExtractPayload) -> 
     .await?;
     match attempt {
         Attempt::Text(text) => {
+            // Logged at info (like the prune/gc maintenance jobs): a
+            // silent success here is indistinguishable from a job that
+            // never ran, which hid a content-search failure in e2e.
+            tracing::info!(
+                file_id = %payload.file_id,
+                chars = text.chars().count(),
+                "text extraction indexed file"
+            );
             sqlx::query(
                 "UPDATE files SET search_content = ?, search_indexed = ?, extracted_at = ? WHERE id = ?",
             )
@@ -618,6 +626,10 @@ pub async fn handle_extract_text(ctx: &ExtractCtx, payload: &ExtractPayload) -> 
             .await?;
         }
         Attempt::NotIndexed => {
+            tracing::info!(
+                file_id = %payload.file_id,
+                "text extraction: no extractor for file, stays name-searchable"
+            );
             mark_not_indexed(&ctx.db, &payload.file_id).await?;
         }
     }
