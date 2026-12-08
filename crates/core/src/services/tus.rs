@@ -391,20 +391,35 @@ pub type ChunkChecksum = (String, String);
 /// file, so the offset does not move. When the offset reaches the
 /// declared length the upload is promoted ([`finalize_upload`]) and the
 /// session becomes `completed`.
+/// Parameters for [`append_chunk`] that identify the caller and the
+/// chunk, grouped into one struct so the function stays within the
+/// argument-count lint. The database, blob store, job queue and body
+/// stay separate parameters.
+pub struct AppendChunkParams<'a> {
+    pub actor: &'a Actor,
+    pub meta: &'a RequestMeta,
+    pub upload_id: &'a str,
+    pub expected_offset: u64,
+    pub checksum: Option<ChunkChecksum>,
+}
+
 pub async fn append_chunk<R>(
     db: &Db,
     blobs: &impl BlobStore,
     jobs: &JobQueue,
-    actor: &Actor,
-    meta: &RequestMeta,
-    upload_id: &str,
-    expected_offset: u64,
-    checksum: Option<ChunkChecksum>,
+    params: AppendChunkParams<'_>,
     mut body: R,
 ) -> AppResult<AppendOutcome>
 where
     R: AsyncRead + Unpin,
 {
+    let AppendChunkParams {
+        actor,
+        meta,
+        upload_id,
+        expected_offset,
+        checksum,
+    } = params;
     let _guard = lock_upload(upload_id).await;
     let session = get_upload(db, actor, upload_id).await?;
     if session.is_completed() {
@@ -422,14 +437,18 @@ where
         return Err(AppError::Conflict);
     }
     let remaining = length - offset;
-    if let Some((algorithm, _)) = &checksum {
-        if algorithm != TUS_CHECKSUM_ALGORITHM {
-            return Err(AppError::validation_failed("tus.unsupported_checksum"));
-        }
+    if let Some((algorithm, _)) = &checksum
+        && algorithm != TUS_CHECKSUM_ALGORITHM
+    {
+        return Err(AppError::validation_failed("tus.unsupported_checksum"));
     }
     let staging_path = PathBuf::from(&session.staging_path);
+    // Never truncate: a resumed PATCH re-opens the same staging file
+    // at a non-zero offset, and the bytes written by earlier chunks
+    // must survive (the seek below positions the write cursor).
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(&staging_path)
         .await?;
@@ -795,11 +814,13 @@ mod tests {
             &db,
             &blobs,
             &jobs,
-            &actor(),
-            &meta(),
-            &session.id,
-            5,
-            None,
+            AppendChunkParams {
+                actor: &actor(),
+                meta: &meta(),
+                upload_id: &session.id,
+                expected_offset: 5,
+                checksum: None,
+            },
             &b"hello"[..],
         )
         .await;
@@ -809,11 +830,13 @@ mod tests {
             &db,
             &blobs,
             &jobs,
-            &actor(),
-            &meta(),
-            &session.id,
-            0,
-            None,
+            AppendChunkParams {
+                actor: &actor(),
+                meta: &meta(),
+                upload_id: &session.id,
+                expected_offset: 0,
+                checksum: None,
+            },
             &b"hello"[..],
         )
         .await
@@ -829,11 +852,13 @@ mod tests {
             &db,
             &blobs,
             &jobs,
-            &actor(),
-            &meta(),
-            &session.id,
-            5,
-            Some(("sha256".to_string(), bad_digest)),
+            AppendChunkParams {
+                actor: &actor(),
+                meta: &meta(),
+                upload_id: &session.id,
+                expected_offset: 5,
+                checksum: Some(("sha256".to_string(), bad_digest)),
+            },
             &b"world"[..],
         )
         .await;
@@ -846,11 +871,13 @@ mod tests {
             &db,
             &blobs,
             &jobs,
-            &actor(),
-            &meta(),
-            &session.id,
-            5,
-            None,
+            AppendChunkParams {
+                actor: &actor(),
+                meta: &meta(),
+                upload_id: &session.id,
+                expected_offset: 5,
+                checksum: None,
+            },
             &b"world"[..],
         )
         .await

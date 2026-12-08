@@ -43,6 +43,12 @@ use crate::types::Id;
 
 use super::{Actor, RequestMeta, file_snapshot, folder_snapshot, require_file_access};
 
+/// One row of the expiry-sweep query: `(id, file_id, folder_id, expires_at)`.
+type ExpiringShareRow = (String, Option<String>, Option<String>, Option<i64>);
+
+/// One row of the preview children query: `(id, name, detected_mime, category, size_bytes)`.
+type PreviewChildRow = (String, String, Option<String>, String, Option<i64>);
+
 /// Share-link role (FR-S1). The stored string is the contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,7 +69,7 @@ impl ShareRole {
     }
 
     /// Parse a stored or client-supplied string.
-    pub fn from_str(value: &str) -> AppResult<Self> {
+    pub fn from_db_value(value: &str) -> AppResult<Self> {
         match value {
             "viewer" => Ok(Self::Viewer),
             "editor" => Ok(Self::Editor),
@@ -179,7 +185,7 @@ impl ShareRow {
             },
             file_id: self.file_id,
             folder_id: self.folder_id,
-            role: ShareRole::from_str(&self.role)?,
+            role: ShareRole::from_db_value(&self.role)?,
             has_password: self.password_hash.is_some(),
             expires_at: self.expires_at,
             download_limit: self.download_limit,
@@ -350,14 +356,14 @@ fn validate_create_request(
     req: &CreateShareRequest,
     now_ms: i64,
 ) -> AppResult<(ShareRole, i64)> {
-    let role = ShareRole::from_str(&req.role)?;
+    let role = ShareRole::from_db_value(&req.role)?;
     let exactly_one_target = req.file_id.is_some() != req.folder_id.is_some();
     if !exactly_one_target {
         return Err(AppError::validation_failed("share.exactly_one_target"));
     }
     if let Some(password) = &req.password {
         let len = password.chars().count();
-        if len < PASSWORD_MIN_CHARS || len > PASSWORD_MAX_CHARS {
+        if !(PASSWORD_MIN_CHARS..=PASSWORD_MAX_CHARS).contains(&len) {
             return Err(AppError::validation_failed("share.password_invalid"));
         }
     }
@@ -367,15 +373,15 @@ fn validate_create_request(
     {
         return Err(AppError::validation_failed("share.password_required"));
     }
-    if let Some(limit) = req.download_limit {
-        if limit < 1 {
-            return Err(AppError::validation_failed("share.download_limit_invalid"));
-        }
+    if let Some(limit) = req.download_limit
+        && limit < 1
+    {
+        return Err(AppError::validation_failed("share.download_limit_invalid"));
     }
-    if let Some(label) = &req.label {
-        if label.chars().count() > SHARE_LABEL_MAX_CHARS {
-            return Err(AppError::validation_failed("share.label_too_long"));
-        }
+    if let Some(label) = &req.label
+        && label.chars().count() > SHARE_LABEL_MAX_CHARS
+    {
+        return Err(AppError::validation_failed("share.label_too_long"));
     }
     let max_expiry_ms = now_ms + (config.share_max_expiry_days as i64) * MILLIS_PER_DAY;
     let expires_at = match req.expires_at {
@@ -404,10 +410,10 @@ pub fn check_download_allowed(share: &Share, now_ms: i64) -> AppResult<()> {
     if !share.role.can_download(share.hide_download) {
         return Err(AppError::Forbidden);
     }
-    if let Some(limit) = share.download_limit {
-        if share.download_count >= limit {
-            return Err(AppError::Forbidden);
-        }
+    if let Some(limit) = share.download_limit
+        && share.download_count >= limit
+    {
+        return Err(AppError::Forbidden);
     }
     Ok(())
 }
@@ -549,16 +555,30 @@ pub async fn list_shares_for_file(
     Ok(items)
 }
 
-fn audit_event_for_share(
-    action: &str,
-    actor: &Actor,
-    share: &Share,
-    file_id: Option<&str>,
-    file_name: Option<&str>,
-    file_path: Option<&str>,
+/// Parameters for [`audit_event_for_share`], grouped into one struct
+/// so the helper stays within the argument-count lint.
+struct ShareAuditEventParams<'a> {
+    action: &'a str,
+    actor: &'a Actor,
+    share: &'a Share,
+    file_id: Option<&'a str>,
+    file_name: Option<&'a str>,
+    file_path: Option<&'a str>,
     details: serde_json::Value,
-    meta: &RequestMeta,
-) -> ActivityEvent {
+    meta: &'a RequestMeta,
+}
+
+fn audit_event_for_share(params: ShareAuditEventParams<'_>) -> ActivityEvent {
+    let ShareAuditEventParams {
+        action,
+        actor,
+        share,
+        file_id,
+        file_name,
+        file_path,
+        details,
+        meta,
+    } = params;
     ActivityEvent {
         actor_id: Some(actor.user_id.clone()),
         actor_kind: ActorKind::User,
@@ -658,14 +678,14 @@ pub async fn create_share(
         revoked_at: None,
         created_at: now_ms,
     };
-    let event = audit_event_for_share(
-        "share.created",
+    let event = audit_event_for_share(ShareAuditEventParams {
+        action: "share.created",
         actor,
-        &share,
-        file_id.as_deref(),
-        file_name.as_deref(),
-        file_path.as_deref(),
-        json!({
+        share: &share,
+        file_id: file_id.as_deref(),
+        file_name: file_name.as_deref(),
+        file_path: file_path.as_deref(),
+        details: json!({
             "role": role.as_str(),
             "expires_at": expires_at,
             "download_limit": req.download_limit,
@@ -673,7 +693,7 @@ pub async fn create_share(
             "label": label,
         }),
         meta,
-    );
+    });
     audit_record(&mut tx, &event).await?;
     tx.commit().await?;
     Ok(CreateShareResponse {
@@ -867,16 +887,16 @@ pub async fn revoke_share(
     };
     let mut revoked = share.clone();
     revoked.revoked_at = Some(now_ms);
-    let event = audit_event_for_share(
-        "share.revoked",
+    let event = audit_event_for_share(ShareAuditEventParams {
+        action: "share.revoked",
         actor,
-        &revoked,
-        share.file_id.as_deref(),
-        file_name.as_deref(),
-        file_path.as_deref(),
-        json!({ "role": share.role.as_str() }),
+        share: &revoked,
+        file_id: share.file_id.as_deref(),
+        file_name: file_name.as_deref(),
+        file_path: file_path.as_deref(),
+        details: json!({ "role": share.role.as_str() }),
         meta,
-    );
+    });
     audit_record(&mut tx, &event).await?;
     tx.commit().await?;
     Ok(revoked)
@@ -906,15 +926,15 @@ pub async fn update_share(
     if share.is_revoked() {
         return Err(AppError::Conflict);
     }
-    if let Some(label) = &req.label {
-        if label.chars().count() > SHARE_LABEL_MAX_CHARS {
-            return Err(AppError::validation_failed("share.label_too_long"));
-        }
+    if let Some(label) = &req.label
+        && label.chars().count() > SHARE_LABEL_MAX_CHARS
+    {
+        return Err(AppError::validation_failed("share.label_too_long"));
     }
-    if let Some(limit) = req.download_limit {
-        if limit < 1 {
-            return Err(AppError::validation_failed("share.download_limit_invalid"));
-        }
+    if let Some(limit) = req.download_limit
+        && limit < 1
+    {
+        return Err(AppError::validation_failed("share.download_limit_invalid"));
     }
     let new_expires_at = match req.expires_at {
         Some(expires_at) => {
@@ -956,36 +976,36 @@ pub async fn update_share(
     updated.hide_download = new_hide_download;
     updated.expires_at = new_expires_at;
     updated.download_limit = new_limit;
-    let changed_event = audit_event_for_share(
-        "share.changed",
+    let changed_event = audit_event_for_share(ShareAuditEventParams {
+        action: "share.changed",
         actor,
-        &updated,
-        share.file_id.as_deref(),
-        file_name.as_deref(),
-        file_path.as_deref(),
-        json!({
+        share: &updated,
+        file_id: share.file_id.as_deref(),
+        file_name: file_name.as_deref(),
+        file_path: file_path.as_deref(),
+        details: json!({
             "label": new_label,
             "hide_download": new_hide_download,
             "expires_at": new_expires_at,
             "download_limit": new_limit,
         }),
         meta,
-    );
+    });
     audit_record(&mut tx, &changed_event).await?;
     if new_hide_download != share.hide_download {
-        let visibility_event = audit_event_for_share(
-            "share.visibility_changed",
+        let visibility_event = audit_event_for_share(ShareAuditEventParams {
+            action: "share.visibility_changed",
             actor,
-            &updated,
-            share.file_id.as_deref(),
-            file_name.as_deref(),
-            file_path.as_deref(),
-            json!({
+            share: &updated,
+            file_id: share.file_id.as_deref(),
+            file_name: file_name.as_deref(),
+            file_path: file_path.as_deref(),
+            details: json!({
                 "hide_download_old": share.hide_download,
                 "hide_download_new": new_hide_download,
             }),
             meta,
-        );
+        });
         audit_record(&mut tx, &visibility_event).await?;
     }
     tx.commit().await?;
@@ -1000,7 +1020,7 @@ pub async fn update_share(
 /// wiring lives in the coordinator's jobs patch (see snippets).
 pub async fn expire_due_shares(db: &Db, meta: &RequestMeta) -> AppResult<Vec<String>> {
     let now_ms = now_epoch_ms();
-    let due: Vec<(String, Option<String>, Option<String>, Option<i64>)> = sqlx::query_as(
+    let due: Vec<ExpiringShareRow> = sqlx::query_as(
         "SELECT id, file_id, folder_id, expires_at FROM shares \
          WHERE expires_at IS NOT NULL AND expires_at <= ? AND revoked_at IS NULL \
          ORDER BY expires_at ASC",
@@ -1104,17 +1124,16 @@ pub async fn preview_content(
                 });
             }
         } else if let Some(folder_id) = &share.folder_id {
-            let children: Vec<(String, String, Option<String>, String, Option<i64>)> =
-                sqlx::query_as(
-                    "SELECT f.id, f.name, f.detected_mime, f.category, v.size_bytes \
+            let children: Vec<PreviewChildRow> = sqlx::query_as(
+                "SELECT f.id, f.name, f.detected_mime, f.category, v.size_bytes \
                      FROM files f LEFT JOIN versions v ON v.id = f.current_version_id \
                      WHERE f.folder_id = ? AND f.is_deleted = 0 \
                      ORDER BY f.name ASC LIMIT ?",
-                )
-                .bind(folder_id)
-                .bind(i64::from(PAGE_SIZE_DEFAULT))
-                .fetch_all(db.pool())
-                .await?;
+            )
+            .bind(folder_id)
+            .bind(i64::from(PAGE_SIZE_DEFAULT))
+            .fetch_all(db.pool())
+            .await?;
             for (id, name, detected_mime, category, size_bytes) in children {
                 items.push(PreviewItem {
                     id,
@@ -1166,9 +1185,9 @@ mod tests {
     #[test]
     fn roles_round_trip_and_reject_unknown() {
         for role in ShareRole::all() {
-            assert_eq!(ShareRole::from_str(role.as_str()).expect("role"), role);
+            assert_eq!(ShareRole::from_db_value(role.as_str()).expect("role"), role);
         }
-        assert!(ShareRole::from_str("owner").is_err());
+        assert!(ShareRole::from_db_value("owner").is_err());
     }
 
     #[test]

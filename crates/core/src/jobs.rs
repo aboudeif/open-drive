@@ -50,7 +50,7 @@ impl JobKind {
     }
 
     /// Parse a stored string. Unknown kinds are a data defect.
-    pub fn from_str(value: &str) -> AppResult<Self> {
+    pub fn from_db_value(value: &str) -> AppResult<Self> {
         match value {
             "compress" => Ok(Self::Compress),
             "extract_text" => Ok(Self::ExtractText),
@@ -97,7 +97,7 @@ impl JobStatus {
     }
 
     /// Parse a stored string.
-    pub fn from_str(value: &str) -> AppResult<Self> {
+    pub fn from_db_value(value: &str) -> AppResult<Self> {
         match value {
             "pending" => Ok(Self::Pending),
             "running" => Ok(Self::Running),
@@ -305,9 +305,9 @@ impl JobRow {
         let payload: Value = serde_json::from_str(&self.payload)?;
         Ok(Job {
             id: self.id,
-            kind: JobKind::from_str(&self.kind)?,
+            kind: JobKind::from_db_value(&self.kind)?,
             payload,
-            status: JobStatus::from_str(&self.status)?,
+            status: JobStatus::from_db_value(&self.status)?,
             attempts: u32::try_from(self.attempts).unwrap_or(0),
             created_at_ms: self.created_at,
             updated_at_ms: self.updated_at,
@@ -322,9 +322,9 @@ mod tests {
     #[test]
     fn kinds_round_trip_through_their_stored_strings() {
         for kind in JobKind::all() {
-            assert_eq!(JobKind::from_str(kind.as_str()).expect("kind"), kind);
+            assert_eq!(JobKind::from_db_value(kind.as_str()).expect("kind"), kind);
         }
-        assert!(JobKind::from_str("teleport").is_err());
+        assert!(JobKind::from_db_value("teleport").is_err());
     }
 
     #[test]
@@ -335,7 +335,7 @@ mod tests {
             ("completed", JobStatus::Completed),
             ("failed", JobStatus::Failed),
         ] {
-            assert_eq!(JobStatus::from_str(value).expect("status"), expected);
+            assert_eq!(JobStatus::from_db_value(value).expect("status"), expected);
             assert_eq!(expected.as_str(), value);
         }
     }

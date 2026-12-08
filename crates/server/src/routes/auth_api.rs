@@ -35,14 +35,14 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use open_drive_core::config::SESSION_COOKIE_NAME;
 use open_drive_core::error::{AppError, AppResult};
 use open_drive_core::services::auth_service::{
-    ApiKeyCreated, AuthContext, AuthMethod, AuthService, UpdateProfilePatch,
+    ApiKeyCreated, AuthContext, AuthMethod, AuthService, CreateApiKeyParams, UpdateProfilePatch,
 };
 use open_drive_core::types::PageParams;
 
@@ -528,15 +528,15 @@ async fn create_api_key(
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     let context = authenticate_account(&state, &headers).await?;
     let created: ApiKeyCreated = service(&state)
-        .create_api_key(
-            &context.user_id,
-            body.name.as_deref(),
-            &body.scopes,
-            body.root_folder_id.as_deref(),
-            &body.origins.unwrap_or_default(),
-            Some(&client_ip(&headers)),
-            user_agent(&headers).as_deref(),
-        )
+        .create_api_key(CreateApiKeyParams {
+            owner_id: &context.user_id,
+            name: body.name.as_deref(),
+            scopes: &body.scopes,
+            root_folder_id: body.root_folder_id.as_deref(),
+            origins: &body.origins.unwrap_or_default(),
+            actor_ip: Some(&client_ip(&headers)),
+            user_agent: user_agent(&headers).as_deref(),
+        })
         .await?;
     Ok((StatusCode::CREATED, Json(json!({ "api_key": created }))))
 }

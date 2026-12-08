@@ -11,6 +11,7 @@
 //! uses that path.
 
 use axum::extract::FromRequestParts;
+use axum::extract::OptionalFromRequestParts;
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
@@ -46,6 +47,26 @@ where
             .get::<CurrentUser>()
             .cloned()
             .ok_or(AppError::Unauthorized)
+    }
+}
+
+/// The optional form of [`CurrentUser`]: axum 0.8's `Option<T>`
+/// extractor requires `T: OptionalFromRequestParts`, and a plain
+/// `FromRequestParts` impl is not enough. A missing extension is
+/// `Ok(None)` — never an error — so the tus routes can fall back to
+/// the upload-JWT caller resolution; a present extension is `Some`.
+/// This is the same read as `FromRequestParts` above, only optional.
+impl<S> OptionalFromRequestParts<S> for CurrentUser
+where
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> Result<Option<Self>, Self::Rejection> {
+        Ok(parts.extensions.get::<CurrentUser>().cloned())
     }
 }
 

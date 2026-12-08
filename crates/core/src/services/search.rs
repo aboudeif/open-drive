@@ -173,7 +173,7 @@ pub fn sanitize_match_query(raw: &str) -> AppResult<String> {
 
 /// Push one collected term, truncated to the term-length cap and subject
 /// to the term-count cap. Later terms past the cap are dropped.
-fn push_term(terms: &mut Vec<String>, current: &mut String) {
+fn push_term(terms: &mut Vec<String>, current: &mut str) {
     if terms.len() >= SEARCH_MAX_TERMS {
         return;
     }

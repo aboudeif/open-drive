@@ -522,7 +522,6 @@ async fn read_blob_capped(blobs: &Arc<dyn BlobStore>, hash: &str) -> AppResult<B
 /// A row of the `files` table, as the handler needs it.
 #[derive(Debug, sqlx::FromRow)]
 struct FileRow {
-    id: String,
     name: String,
     detected_mime: Option<String>,
     current_version_id: Option<String>,
@@ -562,12 +561,11 @@ pub async fn handle_extract_job(ctx: &ExtractCtx, job: &Job) -> AppResult<()> {
 /// logged with the file id only — never with file content (NFR-S6) —
 /// and returns `Ok`.
 pub async fn handle_extract_text(ctx: &ExtractCtx, payload: &ExtractPayload) -> AppResult<()> {
-    let file: Option<FileRow> = sqlx::query_as(
-        "SELECT id, name, detected_mime, current_version_id FROM files WHERE id = ?",
-    )
-    .bind(&payload.file_id)
-    .fetch_optional(ctx.db.pool())
-    .await?;
+    let file: Option<FileRow> =
+        sqlx::query_as("SELECT name, detected_mime, current_version_id FROM files WHERE id = ?")
+            .bind(&payload.file_id)
+            .fetch_optional(ctx.db.pool())
+            .await?;
     let Some(file) = file else {
         return Ok(());
     };

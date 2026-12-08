@@ -283,16 +283,30 @@ async fn store_mentions(
     Ok(())
 }
 
-fn comment_event(
-    action: &str,
-    actor: &Actor,
-    file_id: &str,
-    file_name: Option<&str>,
-    file_path: Option<&str>,
-    comment_id: &str,
+/// Parameters for [`comment_event`], grouped into one struct so the
+/// helper stays within the argument-count lint.
+struct CommentEventParams<'a> {
+    action: &'a str,
+    actor: &'a Actor,
+    file_id: &'a str,
+    file_name: Option<&'a str>,
+    file_path: Option<&'a str>,
+    comment_id: &'a str,
     details: Value,
-    meta: &RequestMeta,
-) -> ActivityEvent {
+    meta: &'a RequestMeta,
+}
+
+fn comment_event(params: CommentEventParams<'_>) -> ActivityEvent {
+    let CommentEventParams {
+        action,
+        actor,
+        file_id,
+        file_name,
+        file_path,
+        comment_id,
+        details,
+        meta,
+    } = params;
     ActivityEvent {
         actor_id: Some(actor.user_id.clone()),
         actor_kind: ActorKind::User,
@@ -398,16 +412,16 @@ pub async fn create_comment(
         )
         .await?;
     }
-    let event = comment_event(
-        "comment.created",
+    let event = comment_event(CommentEventParams {
+        action: "comment.created",
         actor,
         file_id,
-        file_name.as_deref(),
-        file_path.as_deref(),
-        &comment_id,
-        json!({ "mentions": mention_targets.len() }),
+        file_name: file_name.as_deref(),
+        file_path: file_path.as_deref(),
+        comment_id: &comment_id,
+        details: json!({ "mentions": mention_targets.len() }),
         meta,
-    );
+    });
     audit_record(&mut tx, &event).await?;
     tx.commit().await?;
     let row = find_comment_row(db, &comment_id)
@@ -480,16 +494,16 @@ pub async fn create_reply(
         } else {
             "comment.reopened"
         };
-        let event = comment_event(
-            event_action,
+        let event = comment_event(CommentEventParams {
+            action: event_action,
             actor,
             file_id,
-            file_name.as_deref(),
-            file_path.as_deref(),
-            parent_comment_id,
-            json!({ "resolved_by": actor.user_id }),
+            file_name: file_name.as_deref(),
+            file_path: file_path.as_deref(),
+            comment_id: parent_comment_id,
+            details: json!({ "resolved_by": actor.user_id }),
             meta,
-        );
+        });
         audit_record(&mut tx, &event).await?;
         tx.commit().await?;
         let row = find_comment_row(db, parent_comment_id)
@@ -539,16 +553,16 @@ pub async fn create_reply(
         &comment_id,
     )
     .await?;
-    let event = comment_event(
-        "comment.replied",
+    let event = comment_event(CommentEventParams {
+        action: "comment.replied",
         actor,
         file_id,
-        file_name.as_deref(),
-        file_path.as_deref(),
-        &comment_id,
-        json!({ "parent_comment_id": parent_comment_id, "mentions": mention_targets.len() }),
+        file_name: file_name.as_deref(),
+        file_path: file_path.as_deref(),
+        comment_id: &comment_id,
+        details: json!({ "parent_comment_id": parent_comment_id, "mentions": mention_targets.len() }),
         meta,
-    );
+    });
     audit_record(&mut tx, &event).await?;
     tx.commit().await?;
     let row = find_comment_row(db, &comment_id)
@@ -593,16 +607,16 @@ pub async fn edit_comment(
         .bind(comment_id)
         .execute(&mut *tx)
         .await?;
-    let event = comment_event(
-        "comment.edited",
+    let event = comment_event(CommentEventParams {
+        action: "comment.edited",
         actor,
         file_id,
-        file_name.as_deref(),
-        file_path.as_deref(),
+        file_name: file_name.as_deref(),
+        file_path: file_path.as_deref(),
         comment_id,
-        json!({}),
+        details: json!({}),
         meta,
-    );
+    });
     audit_record(&mut tx, &event).await?;
     tx.commit().await?;
     let row = find_comment_row(db, comment_id)
@@ -651,19 +665,19 @@ pub async fn delete_comment(
         .bind(comment_id)
         .execute(&mut *tx)
         .await?;
-    let event = comment_event(
-        "comment.deleted",
+    let event = comment_event(CommentEventParams {
+        action: "comment.deleted",
         actor,
         file_id,
-        file_name.as_deref(),
-        file_path.as_deref(),
+        file_name: file_name.as_deref(),
+        file_path: file_path.as_deref(),
         comment_id,
-        json!({
+        details: json!({
             "deleter_id": actor.user_id,
             "deleter_is_moderator": is_moderator,
         }),
         meta,
-    );
+    });
     audit_record(&mut tx, &event).await?;
     tx.commit().await?;
     let row = find_comment_row(db, comment_id)

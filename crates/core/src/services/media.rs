@@ -61,7 +61,7 @@ impl FileCategory {
     }
 
     /// Parse a stored string.
-    pub fn from_str(value: &str) -> AppResult<Self> {
+    pub fn from_db_value(value: &str) -> AppResult<Self> {
         match value {
             "image" => Ok(Self::Image),
             "audio" => Ok(Self::Audio),
@@ -647,9 +647,12 @@ mod tests {
             ("audio", FileCategory::Audio),
             ("other", FileCategory::Other),
         ] {
-            assert_eq!(FileCategory::from_str(value).expect("category"), category);
+            assert_eq!(
+                FileCategory::from_db_value(value).expect("category"),
+                category
+            );
             assert_eq!(category.as_str(), value);
         }
-        assert!(FileCategory::from_str("video").is_err());
+        assert!(FileCategory::from_db_value("video").is_err());
     }
 }

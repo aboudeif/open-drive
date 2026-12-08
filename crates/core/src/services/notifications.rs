@@ -42,7 +42,7 @@ impl NotificationKind {
     }
 
     /// Parse a stored string.
-    pub fn from_str(value: &str) -> AppResult<Self> {
+    pub fn from_db_value(value: &str) -> AppResult<Self> {
         match value {
             "comment.reply" => Ok(Self::Reply),
             "comment.mention" => Ok(Self::Mention),
@@ -227,9 +227,9 @@ mod tests {
     #[test]
     fn kinds_round_trip_and_match_the_data_list() {
         for kind_str in NOTIFICATION_KINDS {
-            let kind = NotificationKind::from_str(kind_str).expect("kind");
+            let kind = NotificationKind::from_db_value(kind_str).expect("kind");
             assert_eq!(kind.as_str(), kind_str);
         }
-        assert!(NotificationKind::from_str("email.sent").is_err());
+        assert!(NotificationKind::from_db_value("email.sent").is_err());
     }
 }

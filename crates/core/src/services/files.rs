@@ -77,11 +77,12 @@ pub fn validate_name(name: &str) -> AppResult<()> {
 
 /// File category, as classified once at upload (FR-D2). The stored
 /// string is the contract; `files` is the default view (D1: all files).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
     Image,
     Audio,
+    #[default]
     Other,
 }
 
@@ -97,7 +98,7 @@ impl Category {
 
     /// Parse a stored or query string. Unknown values are a validation
     /// error (never silently treated as `other`).
-    pub fn from_str(value: &str) -> AppResult<Self> {
+    pub fn from_db_value(value: &str) -> AppResult<Self> {
         match value {
             "image" => Ok(Self::Image),
             "audio" => Ok(Self::Audio),
@@ -168,7 +169,7 @@ pub struct FolderDto {
 /// `null` into a non-`Option` field would fail to parse.
 #[derive(Debug, Clone)]
 pub enum ListItem {
-    File(FileDto),
+    File(Box<FileDto>),
     Folder(FolderDto),
 }
 
@@ -381,7 +382,7 @@ pub async fn get_folder(db: &Db, actor: &Actor, folder_id: &str) -> AppResult<Fo
 /// tried first; a trashed item is `NotFound`.
 pub async fn get_item(db: &Db, actor: &Actor, id: &str) -> AppResult<ListItem> {
     if let Ok(file) = get_file(db, actor, id).await {
-        return Ok(ListItem::File(file));
+        return Ok(ListItem::File(Box::new(file)));
     }
     let folder = get_folder(db, actor, id).await?;
     if folder.is_deleted {
@@ -526,7 +527,7 @@ pub async fn list_children(
     page: &PageParams,
 ) -> AppResult<Page<ListItem>> {
     let category = match category {
-        Some(value) => Some(Category::from_str(value)?),
+        Some(value) => Some(Category::from_db_value(value)?),
         None => None,
     };
     let parent = match parent_id {
@@ -602,7 +603,11 @@ pub async fn list_children(
 
     let mut merged: Vec<ListItem> = Vec::new();
     merged.extend(folders.drain(..).map(|row| ListItem::Folder(row.into())));
-    merged.extend(files.drain(..).map(|row| ListItem::File(row.into())));
+    merged.extend(
+        files
+            .drain(..)
+            .map(|row| ListItem::File(Box::new(row.into()))),
+    );
     merged.sort_by(|a, b| {
         b.created_at_ms()
             .cmp(&a.created_at_ms())
@@ -1310,14 +1315,13 @@ pub async fn load_download_variant(
         size_bytes: u64::try_from(size_bytes).unwrap_or(0),
         etag: format!("\"{blob_hash}\""),
     };
-    if variant == Some("compressed") {
-        if let Some(report) = find_report_for_version(db.pool(), file_id, &version_id).await? {
-            if let Some(compressed_hash) = report.compressed_blob_hash {
-                target.blob_hash = compressed_hash.clone();
-                target.size_bytes = report.compressed_size_bytes;
-                target.etag = format!("\"{compressed_hash}\"");
-            }
-        }
+    if variant == Some("compressed")
+        && let Some(report) = find_report_for_version(db.pool(), file_id, &version_id).await?
+        && let Some(compressed_hash) = report.compressed_blob_hash
+    {
+        target.blob_hash = compressed_hash.clone();
+        target.size_bytes = report.compressed_size_bytes;
+        target.etag = format!("\"{compressed_hash}\"");
     }
     Ok(target)
 }
@@ -1411,12 +1415,6 @@ pub struct Classification {
     pub track_no: Option<i64>,
     pub date_taken: Option<i64>,
     pub has_gps: bool,
-}
-
-impl Default for Category {
-    fn default() -> Self {
-        Self::Other
-    }
 }
 
 /// Store Stream 4's classification for a file (cross-stream contract).
@@ -1548,10 +1546,10 @@ async fn finalize_upload_inner(
     if counted != declared_size {
         return Err(AppError::validation_failed("upload.size_mismatch"));
     }
-    if let Some(expected) = expected_sha256_hex {
-        if !constant_time_eq_hex(&sha256_hex, expected) {
-            return Err(AppError::validation_failed("upload.checksum_mismatch"));
-        }
+    if let Some(expected) = expected_sha256_hex
+        && !constant_time_eq_hex(&sha256_hex, expected)
+    {
+        return Err(AppError::validation_failed("upload.checksum_mismatch"));
     }
     // Quota (FR-V4): a dedup hit consumes no new storage.
     let deduped = blobs.exists(&blob_hash).await?;
@@ -1696,14 +1694,14 @@ async fn finalize_transaction(
     .bind(now_ms)
     .execute(&mut *tx)
     .await;
-    if let Err(sqlx::Error::Database(db_err)) = &inserted {
-        if db_err.code().as_deref() == Some(SQLITE_UNIQUE_CONSTRAINT_CODE) {
-            // Lost a version-number race to a concurrent upload of the
-            // same file: roll back (undoing the refcount bump) and let
-            // the caller retry with a fresh MAX(version).
-            tx.rollback().await?;
-            return Err(AppError::validation_failed("upload.version_conflict"));
-        }
+    if let Err(sqlx::Error::Database(db_err)) = &inserted
+        && db_err.code().as_deref() == Some(SQLITE_UNIQUE_CONSTRAINT_CODE)
+    {
+        // Lost a version-number race to a concurrent upload of the
+        // same file: roll back (undoing the refcount bump) and let
+        // the caller retry with a fresh MAX(version).
+        tx.rollback().await?;
+        return Err(AppError::validation_failed("upload.version_conflict"));
     }
     inserted?;
     sqlx::query("UPDATE files SET current_version_id = ?, updated_at = ? WHERE id = ?")

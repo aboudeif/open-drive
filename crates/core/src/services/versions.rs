@@ -234,7 +234,7 @@ pub async fn restore_version(
 /// Unit-tested below without a database.
 pub fn versions_to_prune(versions: &[(i64, bool)], keep: u32) -> Vec<i64> {
     let mut sorted: Vec<(i64, bool)> = versions.to_vec();
-    sorted.sort_by(|a, b| b.0.cmp(&a.0));
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.0));
     sorted
         .into_iter()
         .skip(keep as usize)
@@ -486,7 +486,7 @@ mod tests {
         // Current is v3 (an old restore target); newest ten are v4..v13.
         // v3 must survive even though it falls outside the window.
         let mut versions: Vec<(i64, bool)> = (1..=13).map(|v| (v, v == 3)).collect();
-        versions.sort_by(|a, b| b.0.cmp(&a.0));
+        versions.sort_by_key(|a| std::cmp::Reverse(a.0));
         let pruned = versions_to_prune(&versions, 10);
         assert!(!pruned.contains(&3), "current version must never be pruned");
         assert_eq!(pruned.len(), 2);

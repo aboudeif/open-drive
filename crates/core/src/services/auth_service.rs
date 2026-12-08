@@ -494,7 +494,7 @@ fn validate_email(email: &str) -> AppResult<String> {
 /// Length is counted in characters, not bytes.
 fn validate_password(password: &str) -> AppResult<()> {
     let len = password.chars().count();
-    if len < PASSWORD_MIN_CHARS || len > PASSWORD_MAX_CHARS {
+    if !(PASSWORD_MIN_CHARS..=PASSWORD_MAX_CHARS).contains(&len) {
         return Err(AppError::validation_failed("auth.invalid_password"));
     }
     Ok(())
@@ -593,6 +593,19 @@ pub struct AuthService {
     db: Db,
     config: Arc<Config>,
     rate_limiter: RateLimiter,
+}
+
+/// Parameters for [`AuthService::create_api_key`], grouped into one
+/// struct so the method stays within the argument-count lint.
+#[derive(Debug)]
+pub struct CreateApiKeyParams<'a> {
+    pub owner_id: &'a str,
+    pub name: Option<&'a str>,
+    pub scopes: &'a [String],
+    pub root_folder_id: Option<&'a str>,
+    pub origins: &'a [String],
+    pub actor_ip: Option<&'a str>,
+    pub user_agent: Option<&'a str>,
 }
 
 impl AuthService {
@@ -980,7 +993,7 @@ impl AuthService {
             let patch_object = patch_settings
                 .as_object()
                 .ok_or_else(|| AppError::validation_failed("auth.settings_not_object"))?;
-            let merged = settings.as_object_mut().ok_or_else(|| AppError::Internal)?;
+            let merged = settings.as_object_mut().ok_or(AppError::Internal)?;
             for (key, value) in patch_object {
                 validate_setting_value(key, value)?;
                 merged.insert(key.clone(), value.clone());
@@ -1051,10 +1064,8 @@ fn validate_setting_value(key: &str, value: &Value) -> AppResult<()> {
                 return Err(invalid());
             }
         }
-        "strip_metadata" | "keep_original" => {
-            if !value.is_boolean() {
-                return Err(invalid());
-            }
+        "strip_metadata" | "keep_original" if !value.is_boolean() => {
+            return Err(invalid());
         }
         _ => {}
     }
@@ -1203,16 +1214,16 @@ impl AuthService {
     /// hex) is returned exactly once, in [`ApiKeyCreated`]; only its
     /// SHA-256 hash is stored. Creation is recorded as
     /// `auth.api_key_created` in the same transaction.
-    pub async fn create_api_key(
-        &self,
-        owner_id: &str,
-        name: Option<&str>,
-        scopes: &[String],
-        root_folder_id: Option<&str>,
-        origins: &[String],
-        actor_ip: Option<&str>,
-        user_agent: Option<&str>,
-    ) -> AppResult<ApiKeyCreated> {
+    pub async fn create_api_key(&self, params: CreateApiKeyParams<'_>) -> AppResult<ApiKeyCreated> {
+        let CreateApiKeyParams {
+            owner_id,
+            name,
+            scopes,
+            root_folder_id,
+            origins,
+            actor_ip,
+            user_agent,
+        } = params;
         let scopes = validate_scopes(scopes)?;
         let origins = validate_origins(origins)?;
         let name = match name {
@@ -1571,8 +1582,10 @@ fn encode_claims<T: Serialize>(claims: &T, secret: &str) -> AppResult<String> {
 fn decode_claims<T: serde::de::DeserializeOwned>(token: &str, secret: &str) -> AppResult<T> {
     let key = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())
         .map_err(|_| AppError::Unauthorized)?;
-    let mut validation = jsonwebtoken::Validation::default();
-    validation.validate_exp = true;
+    let validation = jsonwebtoken::Validation {
+        validate_exp: true,
+        ..Default::default()
+    };
     jsonwebtoken::decode::<T>(token, &key, &validation)
         .map(|data| data.claims)
         .map_err(|_| AppError::Unauthorized)
@@ -2000,15 +2013,15 @@ mod tests {
         let service = test_service().await;
         let profile = registered_user(&service).await;
         let created = service
-            .create_api_key(
-                &profile.id,
-                Some("CI key"),
-                &["files:read".to_string(), "files:write".to_string()],
-                None,
-                &["https://example.com".to_string()],
-                None,
-                None,
-            )
+            .create_api_key(CreateApiKeyParams {
+                owner_id: &profile.id,
+                name: Some("CI key"),
+                scopes: &["files:read".to_string(), "files:write".to_string()],
+                root_folder_id: None,
+                origins: &["https://example.com".to_string()],
+                actor_ip: None,
+                user_agent: None,
+            })
             .await
             .expect("key creation must work");
         assert!(created.raw_key.starts_with(API_KEY_PREFIX));
@@ -2029,15 +2042,15 @@ mod tests {
         assert!(!verified.has_scope("shares:create"));
         // An unknown scope is rejected at creation.
         let err = service
-            .create_api_key(
-                &profile.id,
-                None,
-                &["files:delete".to_string()],
-                None,
-                &[],
-                None,
-                None,
-            )
+            .create_api_key(CreateApiKeyParams {
+                owner_id: &profile.id,
+                name: None,
+                scopes: &["files:delete".to_string()],
+                root_folder_id: None,
+                origins: &[],
+                actor_ip: None,
+                user_agent: None,
+            })
             .await
             .expect_err("unknown scope must fail");
         assert_eq!(err.code(), "validation_failed");
@@ -2069,15 +2082,15 @@ mod tests {
         let profile = registered_user(&service).await;
         let folder_id = owned_folder(&service, &profile.id).await;
         let read_only = service
-            .create_api_key(
-                &profile.id,
-                None,
-                &["files:read".to_string()],
-                None,
-                &[],
-                None,
-                None,
-            )
+            .create_api_key(CreateApiKeyParams {
+                owner_id: &profile.id,
+                name: None,
+                scopes: &["files:read".to_string()],
+                root_folder_id: None,
+                origins: &[],
+                actor_ip: None,
+                user_agent: None,
+            })
             .await
             .expect("read-only key must be created");
         let read_key = service
@@ -2091,15 +2104,15 @@ mod tests {
             .expect_err("read-only key must not mint");
         assert_eq!(err.code(), "forbidden");
         let write_key = service
-            .create_api_key(
-                &profile.id,
-                None,
-                &["files:write".to_string()],
-                None,
-                &[],
-                None,
-                None,
-            )
+            .create_api_key(CreateApiKeyParams {
+                owner_id: &profile.id,
+                name: None,
+                scopes: &["files:write".to_string()],
+                root_folder_id: None,
+                origins: &[],
+                actor_ip: None,
+                user_agent: None,
+            })
             .await
             .expect("write key must be created");
         let write_auth = service
@@ -2149,15 +2162,15 @@ mod tests {
         let root_id = owned_folder(&service, &profile.id).await;
         let other_id = owned_folder(&service, &profile.id).await;
         let key = service
-            .create_api_key(
-                &profile.id,
-                None,
-                &["files:write".to_string()],
-                Some(&root_id),
-                &[],
-                None,
-                None,
-            )
+            .create_api_key(CreateApiKeyParams {
+                owner_id: &profile.id,
+                name: None,
+                scopes: &["files:write".to_string()],
+                root_folder_id: Some(&root_id),
+                origins: &[],
+                actor_ip: None,
+                user_agent: None,
+            })
             .await
             .expect("restricted key must be created");
         let auth = service

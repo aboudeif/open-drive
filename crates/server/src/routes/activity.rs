@@ -130,7 +130,7 @@ async fn export_handler(
 ) -> Response {
     let meta = request_meta(&headers);
     let format = match query.format.as_deref().unwrap_or(DEFAULT_EXPORT_FORMAT) {
-        value => match ExportFormat::from_str(value) {
+        value => match ExportFormat::from_db_value(value) {
             Ok(format) => format,
             Err(err) => return error_response(err),
         },

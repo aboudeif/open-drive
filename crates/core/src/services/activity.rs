@@ -464,7 +464,7 @@ pub enum ExportFormat {
 
 impl ExportFormat {
     /// Parse the `format` query parameter.
-    pub fn from_str(value: &str) -> AppResult<Self> {
+    pub fn from_db_value(value: &str) -> AppResult<Self> {
         match value {
             "csv" => Ok(Self::Csv),
             "json" => Ok(Self::Json),
@@ -907,14 +907,14 @@ mod tests {
     #[test]
     fn export_format_parsing_and_metadata() {
         assert_eq!(
-            ExportFormat::from_str("csv").expect("csv"),
+            ExportFormat::from_db_value("csv").expect("csv"),
             ExportFormat::Csv
         );
         assert_eq!(
-            ExportFormat::from_str("json").expect("json"),
+            ExportFormat::from_db_value("json").expect("json"),
             ExportFormat::Json
         );
-        assert!(ExportFormat::from_str("xml").is_err());
+        assert!(ExportFormat::from_db_value("xml").is_err());
         assert_eq!(ExportFormat::Csv.extension(), "csv");
         assert_eq!(ExportFormat::Json.content_type(), "application/json");
     }

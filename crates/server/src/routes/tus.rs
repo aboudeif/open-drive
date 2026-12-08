@@ -29,10 +29,10 @@
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
+use axum::http::header::{AUTHORIZATION, LOCATION};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, head, options, patch, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::StreamExt;
 use serde::Deserialize;
@@ -46,9 +46,9 @@ use open_drive_core::services::auth_service::AuthService;
 use open_drive_core::services::{Actor, tus::TusMetadata};
 
 use open_drive_core::services::tus::{
-    TUS_CHECKSUM_ALGORITHM, TUS_EXTENSIONS, TUS_VERSION, append_chunk, create_upload,
-    expire_uploads, format_http_date, get_upload, parse_upload_checksum, require_tus_resumable,
-    terminate_upload,
+    AppendChunkParams, TUS_CHECKSUM_ALGORITHM, TUS_EXTENSIONS, TUS_VERSION, append_chunk,
+    create_upload, expire_uploads, format_http_date, get_upload, parse_upload_checksum,
+    require_tus_resumable, terminate_upload,
 };
 
 use super::auth::{CurrentUser, request_meta};
@@ -307,11 +307,13 @@ async fn create_inner(
             &state.db,
             &state.blobs,
             &state.jobs,
-            &caller.actor,
-            &meta,
-            &session.id,
-            0,
-            checksum,
+            AppendChunkParams {
+                actor: &caller.actor,
+                meta: &meta,
+                upload_id: &session.id,
+                expected_offset: 0,
+                checksum,
+            },
             reader,
         )
         .await?;
@@ -324,7 +326,7 @@ async fn create_inner(
         state.config.public_url.trim_end_matches('/'),
         session.id
     );
-    set_header(&mut response_headers, LOCATION, &location);
+    set_header(&mut response_headers, LOCATION.as_str(), &location);
     set_header(
         &mut response_headers,
         "upload-offset",
@@ -460,11 +462,13 @@ async fn patch_handler(
         &state.db,
         &state.blobs,
         &state.jobs,
-        &caller.actor,
-        &meta,
-        &id,
-        offset,
-        checksum,
+        AppendChunkParams {
+            actor: &caller.actor,
+            meta: &meta,
+            upload_id: &id,
+            expected_offset: offset,
+            checksum,
+        },
         reader,
     )
     .await

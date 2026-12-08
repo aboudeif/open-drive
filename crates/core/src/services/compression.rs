@@ -92,8 +92,9 @@ struct PresetsFile {
     generic_compression: GenericCompressionData,
 }
 
-/// Load and validate the presets data file.
-pub fn load_presets() -> AppResult<PresetsFile> {
+/// Load and validate the presets data file. Crate-private: the only
+/// callers are inside this module.
+pub(crate) fn load_presets() -> AppResult<PresetsFile> {
     let file: PresetsFile = serde_json::from_str(PRESETS_JSON)?;
     if file.version != PRESETS_FILE_VERSION {
         return Err(AppError::validation_failed(
@@ -149,7 +150,7 @@ impl CompressionPreset {
     }
 
     /// Parse a stored string. Unknown names are a validation error.
-    pub fn from_str(value: &str) -> AppResult<Self> {
+    pub fn from_db_value(value: &str) -> AppResult<Self> {
         match value {
             "off" => Ok(Self::Off),
             "lossless" => Ok(Self::Lossless),
@@ -203,7 +204,7 @@ pub struct ResolvedPreset {
 
 /// Resolve a preset name + user settings into concrete values.
 pub fn resolve_preset(preset_name: &str, settings_json: Option<&str>) -> AppResult<ResolvedPreset> {
-    let preset = CompressionPreset::from_str(preset_name)?;
+    let preset = CompressionPreset::from_db_value(preset_name)?;
     let file = load_presets()?;
     let entry = file
         .presets
@@ -262,7 +263,7 @@ impl CompressionMode {
     }
 
     /// Parse a stored string.
-    pub fn from_str(value: &str) -> AppResult<Self> {
+    pub fn from_db_value(value: &str) -> AppResult<Self> {
         match value {
             "lossless" => Ok(Self::Lossless),
             "visually_lossless" => Ok(Self::VisuallyLossless),
@@ -434,10 +435,10 @@ pub fn decide_zstd(
         {
             return Ok(false);
         }
-        if let Some(ext) = &extension {
-            if data.skip_extensions.iter().any(|skip| skip == ext) {
-                return Ok(false);
-            }
+        if let Some(ext) = &extension
+            && data.skip_extensions.iter().any(|skip| skip == ext)
+        {
+            return Ok(false);
         }
         if data
             .compressible_mime_prefixes
@@ -1014,7 +1015,7 @@ impl CompressionReportRow {
             original_size_bytes: u64::try_from(self.original_size_bytes).unwrap_or(0),
             compressed_size_bytes: u64::try_from(self.compressed_size_bytes).unwrap_or(0),
             compressed_blob_hash: self.compressed_blob_hash,
-            mode: CompressionMode::from_str(&self.mode)?,
+            mode: CompressionMode::from_db_value(&self.mode)?,
             metadata_stripped: self.metadata_stripped != 0,
             icc_preserved: self.icc_preserved != 0,
             summary_key: self.summary_key,
@@ -1204,7 +1205,7 @@ mod tests {
 
         assert!(resolve_preset("turbo", None).is_err());
         assert_eq!(
-            CompressionPreset::from_str("balanced").expect("parse"),
+            CompressionPreset::from_db_value("balanced").expect("parse"),
             CompressionPreset::Balanced
         );
         assert_eq!(CompressionPreset::Balanced.as_str(), "balanced");
@@ -1491,9 +1492,9 @@ mod tests {
             ("already_optimized", CompressionMode::AlreadyOptimized),
             ("off", CompressionMode::Off),
         ] {
-            assert_eq!(CompressionMode::from_str(value).expect("mode"), mode);
+            assert_eq!(CompressionMode::from_db_value(value).expect("mode"), mode);
             assert_eq!(mode.as_str(), value);
         }
-        assert!(CompressionMode::from_str("magical").is_err());
+        assert!(CompressionMode::from_db_value("magical").is_err());
     }
 }

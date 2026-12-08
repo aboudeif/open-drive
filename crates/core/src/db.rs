@@ -64,14 +64,12 @@ impl Db {
     /// left alone. The literal prefix below is the SQLite URL scheme,
     /// not an environment-dependent value.
     fn ensure_parent_dir(database_url: &str) {
-        if let Some(path) = database_url.strip_prefix("sqlite://") {
-            if path != ":memory:" {
-                if let Some(parent) = std::path::Path::new(path).parent() {
-                    if !parent.as_os_str().is_empty() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                }
-            }
+        if let Some(path) = database_url.strip_prefix("sqlite://")
+            && path != ":memory:"
+            && let Some(parent) = std::path::Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
         }
     }
 }

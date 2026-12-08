@@ -13,7 +13,6 @@ name = "open_drive_core"
 path = "src/lib.rs"
 
 [dependencies]
-anyhow.workspace = true
 argon2.workspace = true
 async-trait.workspace = true
 axum.workspace = true
