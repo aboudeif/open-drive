@@ -256,7 +256,10 @@ async fn handle_compress(payload: Value, ctx: &JobCtx) -> AppResult<()> {
         &settings,
         original_size,
         &outcome,
-        compressed_blob_hash,
+        // Cloned: the hash is still needed below for the derived-blob
+        // row insert (the report's FK target) before the report itself
+        // is stored.
+        compressed_blob_hash.clone(),
     );
     let mut tx = ctx.db.pool().begin().await?;
     // The report's `compressed_blob_hash` is a foreign key to `blobs`
