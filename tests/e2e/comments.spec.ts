@@ -51,7 +51,11 @@ test('edit sets the edited marker; delete leaves a tombstone', async ({ page }) 
   await comment.getByTestId('comment-edit-save').click();
   await expect(page.getByTestId('comment').filter({ hasText: 'Edited comment text' })).toBeVisible();
 
-  await comment.getByTestId('comment-delete').click();
+  // The row's text changed with the edit, so re-locate it by the new
+  // text before deleting (the old 'Editable comment' filter no longer
+  // matches anything).
+  const edited = page.getByTestId('comment').filter({ hasText: 'Edited comment text' });
+  await edited.getByTestId('comment-delete').click();
   await expect(page.getByTestId('comment-deleted')).toBeVisible();
   await expect(page.getByTestId('comment').filter({ hasText: 'Edited comment text' })).toHaveCount(0);
 });

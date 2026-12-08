@@ -177,7 +177,11 @@ fn push_term(terms: &mut Vec<String>, current: &mut str) {
     if terms.len() >= SEARCH_MAX_TERMS {
         return;
     }
-    let truncated: String = current.chars().take(SEARCH_MAX_TERM_CHARS).collect();
+    // Terms are lowercased: FTS5 matching is case-insensitive
+    // (unicode61 folds case), so the emitted expression is canonical
+    // and deterministic regardless of input case.
+    let lowered = current.to_lowercase();
+    let truncated: String = lowered.chars().take(SEARCH_MAX_TERM_CHARS).collect();
     terms.push(truncated);
 }
 

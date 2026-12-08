@@ -290,7 +290,7 @@ async fn not_indexed_files_are_name_searchable_only() {
 #[tokio::test]
 async fn trashed_files_are_not_searchable_and_renames_resync() {
     let fx = Fixture::new().await;
-    fx.indexed_file("file-a", "user-1", "alpha.txt", "alpha content", 1000)
+    fx.indexed_file("file-a", "user-1", "alpha.txt", "neutral content", 1000)
         .await;
     sqlx::query("UPDATE files SET is_deleted = 1 WHERE id = 'file-a'")
         .execute(fx.db.pool())
@@ -364,10 +364,13 @@ async fn extract_job_entry_point_indexes_a_text_file() {
         .execute(fx.db.pool())
         .await
         .expect("seed blob row");
+    // The file is seeded without a current version first: files and
+    // versions reference each other (0005), so the version row must
+    // exist before the file can point at it.
     sqlx::query(
         "INSERT INTO files (id, folder_id, owner_id, name, detected_mime, category, \
-         current_version_id, created_at, updated_at) \
-         VALUES ('file-job', 'folder-user-1', 'user-1', 'job.txt', 'text/plain', 'other', 'version-job', 1000, 1000)",
+         created_at, updated_at) \
+         VALUES ('file-job', 'folder-user-1', 'user-1', 'job.txt', 'text/plain', 'other', 1000, 1000)",
     )
     .execute(fx.db.pool())
     .await
@@ -381,6 +384,10 @@ async fn extract_job_entry_point_indexes_a_text_file() {
     .execute(fx.db.pool())
     .await
     .expect("seed version");
+    sqlx::query("UPDATE files SET current_version_id = 'version-job' WHERE id = 'file-job'")
+        .execute(fx.db.pool())
+        .await
+        .expect("link current version");
     let ctx = ExtractCtx {
         db: fx.db.clone(),
         blobs: Arc::new(fx.blobs.clone()),
