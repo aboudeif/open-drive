@@ -245,44 +245,55 @@ impl JobQueue {
 
     /// Run the worker loop forever: claim jobs and dispatch them to the
     /// handler registered for their kind, polling every
-    /// [`JOB_POLL_INTERVAL_SECS`]. A job whose kind has no handler is
-    /// failed immediately (a wiring defect, not a retryable error).
-    /// The loop only ends when the process shuts down.
+    /// [`JOB_POLL_INTERVAL_SECS`] when the queue is empty. A job whose
+    /// kind has no handler is failed immediately (a wiring defect, not
+    /// a retryable error). The loop only ends when the process shuts
+    /// down.
+    ///
+    /// Each tick DRAINS the queue instead of handling one job: with one
+    /// job per tick, three jobs per upload (compress, extract_text,
+    /// thumbnails) and a 5 s poll, an upload's extraction landed a
+    /// minute or more after the upload under any backlog, so content
+    /// search never caught up inside a 60 s window. Draining keeps the
+    /// 5 s idle poll but processes a backlog back-to-back.
     pub async fn run_worker(&self, handlers: Vec<Arc<dyn JobHandler>>) {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(JOB_POLL_INTERVAL_SECS));
         loop {
             interval.tick().await;
-            match self.claim_next().await {
-                Ok(Some(job)) => {
-                    let handler = handlers.iter().find(|handler| handler.kind() == job.kind);
-                    match handler {
-                        Some(handler) => match handler.handle(&job).await {
-                            Ok(()) => {
-                                if let Err(err) = self.complete(&job.id).await {
-                                    tracing::error!(error = %err, "failed to mark job completed");
+            loop {
+                match self.claim_next().await {
+                    Ok(Some(job)) => {
+                        let handler = handlers.iter().find(|handler| handler.kind() == job.kind);
+                        match handler {
+                            Some(handler) => match handler.handle(&job).await {
+                                Ok(()) => {
+                                    if let Err(err) = self.complete(&job.id).await {
+                                        tracing::error!(error = %err, "failed to mark job completed");
+                                    }
                                 }
-                            }
-                            Err(err) => {
-                                if let Err(mark_err) = self.fail(&job, &err).await {
-                                    tracing::error!(error = %mark_err, "failed to mark job failed");
+                                Err(err) => {
+                                    if let Err(mark_err) = self.fail(&job, &err).await {
+                                        tracing::error!(error = %mark_err, "failed to mark job failed");
+                                    }
                                 }
-                            }
-                        },
-                        None => {
-                            tracing::error!(kind = %job.kind.as_str(), "no handler registered for job kind");
-                            if let Err(err) = self
-                                .fail(&job, &AppError::validation_failed("job.no_handler"))
-                                .await
-                            {
-                                tracing::error!(error = %err, "failed to mark job failed");
+                            },
+                            None => {
+                                tracing::error!(kind = %job.kind.as_str(), "no handler registered for job kind");
+                                if let Err(err) = self
+                                    .fail(&job, &AppError::validation_failed("job.no_handler"))
+                                    .await
+                                {
+                                    tracing::error!(error = %err, "failed to mark job failed");
+                                }
                             }
                         }
                     }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::error!(error = %err, "job claim failed");
+                    Ok(None) => break,
+                    Err(err) => {
+                        tracing::error!(error = %err, "job claim failed");
+                        break;
+                    }
                 }
             }
         }
