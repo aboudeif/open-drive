@@ -595,6 +595,12 @@ pub struct Config {
     pub session_expiry_secs: u64,
     /// Login API-JWT lifetime in seconds.
     pub api_jwt_lifetime_secs: u64,
+    /// Maximum registration attempts per client IP per window (FR-A4).
+    /// Default is `REGISTER_RATE_LIMIT_MAX_ATTEMPTS` (10/hour); tunable
+    /// via `OPEN_DRIVE_REGISTER_RATE_LIMIT_MAX_ATTEMPTS` — the e2e job
+    /// raises it because the suite registers one user per test from a
+    /// single IP and would otherwise trip the anti-farming limit.
+    pub register_rate_limit_max_attempts: u32,
     /// Number of recent versions kept per file (D2).
     pub version_retention_count: u32,
     /// Days activity events stay online (D3).
@@ -690,6 +696,10 @@ impl Config {
             api_jwt_lifetime_secs: parse_u64(
                 get("API_JWT_LIFETIME_SECS"),
                 API_JWT_LIFETIME_SECS_DEFAULT,
+            )?,
+            register_rate_limit_max_attempts: parse_u32(
+                get("REGISTER_RATE_LIMIT_MAX_ATTEMPTS"),
+                REGISTER_RATE_LIMIT_MAX_ATTEMPTS,
             )?,
             version_retention_count: parse_u32(
                 get("VERSION_RETENTION_COUNT"),

@@ -885,7 +885,7 @@ mod tests {
         assert_eq!(done.new_offset, 10);
         let completed = done.completed.expect("must complete");
         assert_eq!(completed.size_bytes, 10);
-        let file = super::files::get_file(&db, &actor(), &completed.file_id)
+        let file = crate::services::files::get_file(&db, &actor(), &completed.file_id)
             .await
             .expect("promoted file must exist");
         assert_eq!(file.name, "hello.txt");

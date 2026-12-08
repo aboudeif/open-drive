@@ -196,6 +196,7 @@ jobs:
           OPEN_DRIVE_STAGING_DIR="./e2e-data/staging" \
           OPEN_DRIVE_FRONTEND_DIST_DIR="./e2e-dist" \
           OPEN_DRIVE_SECRET_KEY="e2e-test-only-secret" \
+          OPEN_DRIVE_REGISTER_RATE_LIMIT_MAX_ATTEMPTS=1000 \
           ./e2e-bin/open-drive &
           SERVER_PID=$!
           trap "kill $SERVER_PID" EXIT

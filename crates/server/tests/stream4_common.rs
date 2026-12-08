@@ -22,6 +22,12 @@
 #[path = "common.rs"]
 mod common;
 
+// The re-export below is this harness's public API: different test
+// targets use different subsets (`media_api` needs `seed_file`,
+// `compression_api` only `seed_fixture`, others `call`/`call_raw`).
+// No single target uses all of them, so the unused-imports lint is
+// silenced here — removing names would break the other targets.
+#[allow(unused_imports)]
 pub use common::{call, call_raw, seed_file, seed_fixture, seed_folder, seed_user};
 
 use std::collections::HashMap;

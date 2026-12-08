@@ -225,7 +225,7 @@ mod tests {
         let app = test_app(state);
         let (status, body) = get(app.clone(), "/v1/search?q=report", Some("user-1")).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["items"].len(), 1);
+        assert_eq!(body["items"].as_array().expect("items array").len(), 1);
         assert_eq!(body["items"][0]["id"], "file-1");
         assert!(
             body["items"][0]["name_highlight"]
@@ -237,7 +237,7 @@ mod tests {
         );
         let (status, body) = get(app, "/v1/search?q=revenue", Some("user-1")).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["items"].len(), 1);
+        assert_eq!(body["items"].as_array().expect("items array").len(), 1);
         assert_eq!(body["items"][0]["id"], "file-1");
         assert!(
             body["items"][0]["excerpt"]
@@ -258,7 +258,7 @@ mod tests {
         // user-1 cannot see user-2's file, even by content.
         let (status, body) = get(app.clone(), "/v1/search?q=apples", Some("user-1")).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["items"].len(), 0);
+        assert_eq!(body["items"].as_array().expect("items array").len(), 0);
         // An admin sees every user's files.
         let mut builder = Request::builder()
             .uri("/v1/search?q=apples")
@@ -273,7 +273,7 @@ mod tests {
             .await
             .expect("read body");
         let body: serde_json::Value = serde_json::from_slice(&body_bytes).expect("json");
-        assert_eq!(body["items"].len(), 1);
+        assert_eq!(body["items"].as_array().expect("items array").len(), 1);
         assert_eq!(body["items"][0]["id"], "file-2");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -354,7 +354,7 @@ mod tests {
         let (status, first) =
             get(app.clone(), "/v1/search?q=txt&page_size=1", Some("user-1")).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(first["items"].len(), 1);
+        assert_eq!(first["items"].as_array().expect("items array").len(), 1);
         let token = first["next_page_token"]
             .as_str()
             .expect("a second page must exist")
@@ -362,7 +362,7 @@ mod tests {
         let uri = format!("/v1/search?q=txt&page_size=1&page_token={token}");
         let (status, second) = get(app, &uri, Some("user-1")).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(second["items"].len(), 1);
+        assert_eq!(second["items"].as_array().expect("items array").len(), 1);
         assert_ne!(first["items"][0]["id"], second["items"][0]["id"]);
         assert!(second["next_page_token"].is_null());
         let _ = std::fs::remove_dir_all(&dir);

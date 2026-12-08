@@ -659,7 +659,7 @@ impl AuthService {
         let key = register_rate_limit_key(actor_ip.unwrap_or("unknown"));
         if self.rate_limiter.is_limited(
             &key,
-            crate::config::REGISTER_RATE_LIMIT_MAX_ATTEMPTS,
+            self.config.register_rate_limit_max_attempts,
             crate::config::REGISTER_RATE_LIMIT_WINDOW_SECS,
         ) {
             return Err(AppError::RateLimited);

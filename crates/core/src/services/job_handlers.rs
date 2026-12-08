@@ -487,7 +487,7 @@ mod tests {
             .expect("test runtime");
         let config =
             Arc::new(Config::from_map(&std::collections::HashMap::new()).expect("test config"));
-        let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:");
+        let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:").expect("test pool");
         let ctx = JobCtx::new(
             config,
             Db::from_pool(pool),
@@ -504,7 +504,7 @@ mod tests {
     fn handler_kinds_match_the_queue_contract() {
         let config =
             Arc::new(Config::from_map(&std::collections::HashMap::new()).expect("test config"));
-        let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:");
+        let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:").expect("test pool");
         let ctx = JobCtx::new(
             config,
             Db::from_pool(pool),

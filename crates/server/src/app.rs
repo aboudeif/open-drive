@@ -110,7 +110,7 @@ mod tests {
         let config = Config::from_map(&vars).expect("test config");
         // No real database is needed to build the router; the pool is
         // lazy and never used by the skeleton routes.
-        let pool = SqlitePool::connect_lazy("sqlite::memory:");
+        let pool = SqlitePool::connect_lazy("sqlite::memory:").expect("test pool");
         AppState::new(
             Arc::new(config),
             Db::from_pool(pool),
