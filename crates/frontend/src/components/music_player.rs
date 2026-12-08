@@ -153,7 +153,10 @@ fn TrackRow(track: FileItem, selected: RwSignal<Option<String>>) -> impl IntoVie
                     {move || tr("music.play")}
                 </button>
                 <Show when=move || !playable fallback=|| view! { <></> }>
-                    <a class="btn" href=download_href download data-testid="music-download-fallback">
+                    // `href` is a closure cloning the URL per render:
+                    // the `Show` children must stay `Fn`, so the URL
+                    // cannot be moved out of this closure (E0525).
+                    <a class="btn" href=move || download_href.clone() download data-testid="music-download-fallback">
                         {move || tr("music.download_instead")}
                     </a>
                 </Show>
