@@ -131,11 +131,11 @@ pub fn Lightbox(
                     let at_first = active
                         .as_ref()
                         .zip(first.as_ref())
-                        .map_or(false, |(a, f)| a.is_same_node(Some(f)));
+                        .is_some_and(|(a, f)| a.is_same_node(Some(f)));
                     let at_last = active
                         .as_ref()
                         .zip(last.as_ref())
-                        .map_or(false, |(a, l)| a.is_same_node(Some(l)));
+                        .is_some_and(|(a, l)| a.is_same_node(Some(l)));
                     if shift && at_first {
                         ev.prevent_default();
                         if let Some(last) = last {

@@ -18,10 +18,6 @@ pub const API_BASE: &str = "/v1";
 /// `PAGE_SIZE_DEFAULT`, doc 02 FR-F8).
 pub const PAGE_SIZE_DEFAULT: u32 = 100;
 
-/// Maximum page size for cursor-paginated listings (MIRROR of core
-/// `PAGE_SIZE_MAX`, doc 02 FR-F8).
-pub const PAGE_SIZE_MAX: u32 = 1000;
-
 /// Debounce delay in milliseconds before a search keystroke triggers a
 /// `GET /v1/search` request.
 pub const SEARCH_DEBOUNCE_MS: u64 = 300;
@@ -127,6 +123,9 @@ pub const PNG_LEVEL_MAX: u8 = 6;
 pub const PNG_LEVEL_MAXIMUM: u8 = 4;
 
 /// localStorage key for the persisted UI locale (not user-facing copy).
+/// Only read on wasm32 (`i18n::stored_locale` / `set_locale`), so the
+/// definition is gated the same way as its import there.
+#[cfg(target_arch = "wasm32")]
 pub const LOCALE_STORAGE_KEY: &str = "open-drive-locale";
 
 // localStorage key for the persisted UI language name (unused; the locale

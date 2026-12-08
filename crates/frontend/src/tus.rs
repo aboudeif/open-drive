@@ -319,24 +319,6 @@ async fn patch_chunk(
     upload_offset(&response)
 }
 
-/// Terminate (cancel) an in-progress tus upload.
-pub async fn tus_cancel(upload_url: &str) -> Result<(), ApiError> {
-    let response = fetch_response(
-        "DELETE",
-        upload_url,
-        &[("Tus-Resumable", TUS_RESUMABLE)],
-        None,
-    )
-    .await?;
-    if !(200..300).contains(&response.status()) {
-        return Err(ApiError {
-            status: response.status(),
-            code: "generic".to_string(),
-        });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

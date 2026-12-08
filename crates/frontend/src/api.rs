@@ -478,7 +478,7 @@ pub struct UserProfile {
     /// JSON). The per-format keys (`jpeg_quality`, `png_level`,
     /// `strip_metadata`, `keep_original`, `language`) live here; the
     /// flat fields above are forward-compat only and stay `None` for
-    /// now — read through `setting_u8` / `setting_bool` / `setting_str`.
+    /// now — read through `setting_u8` / `setting_bool`.
     pub settings: Option<serde_json::Value>,
 }
 
@@ -495,15 +495,6 @@ impl UserProfile {
     /// Read a boolean setting out of the nested `settings` object.
     pub fn setting_bool(&self, key: &str) -> Option<bool> {
         self.settings.as_ref()?.get(key)?.as_bool()
-    }
-
-    /// Read a string setting out of the nested `settings` object.
-    pub fn setting_str(&self, key: &str) -> Option<String> {
-        self.settings
-            .as_ref()?
-            .get(key)?
-            .as_str()
-            .map(str::to_string)
     }
 }
 
@@ -575,15 +566,6 @@ pub fn url_encode(value: &str) -> String {
     out
 }
 
-/// Build a query string from `key=value` pairs (values encoded).
-pub fn query_string(pairs: &[(&str, &str)]) -> String {
-    pairs
-        .iter()
-        .map(|(key, value)| format!("{}={}", url_encode(key), url_encode(value)))
-        .collect::<Vec<String>>()
-        .join("&")
-}
-
 /// Sleep helper for retries / debouncing, via `setTimeout`.
 pub async fn sleep_ms(ms: u64) {
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
@@ -611,7 +593,7 @@ async fn fetch_raw(
     body: Option<wasm_bindgen::JsValue>,
     content_type: Option<&str>,
 ) -> Result<(u16, String), ApiError> {
-    let mut opts = RequestInit::new();
+    let opts = RequestInit::new();
     opts.set_method(method);
     opts.set_credentials(RequestCredentials::Include);
     if let Some(content_type) = content_type {
@@ -639,13 +621,13 @@ async fn fetch_raw(
 
 /// Parse an error body into an [`ApiError`]; falls back to the status.
 fn error_from_response(status: u16, body: &str) -> ApiError {
-    if let Ok(parsed) = serde_json::from_str::<ErrorBody>(body) {
-        if let Some(code) = parsed.code.or(parsed.error).or(parsed.message) {
-            return ApiError {
-                status,
-                code: code.trim().to_string(),
-            };
-        }
+    if let Ok(parsed) = serde_json::from_str::<ErrorBody>(body)
+        && let Some(code) = parsed.code.or(parsed.error).or(parsed.message)
+    {
+        return ApiError {
+            status,
+            code: code.trim().to_string(),
+        };
     }
     ApiError::from_status(status)
 }
@@ -656,7 +638,7 @@ pub async fn fetch_json<T: for<'de> Deserialize<'de>>(
     url: &str,
     json_body: Option<&str>,
 ) -> Result<T, ApiError> {
-    let body = json_body.map(|text| wasm_bindgen::JsValue::from_str(text));
+    let body = json_body.map(wasm_bindgen::JsValue::from_str);
     let (status, text) = fetch_raw(method, url, body, Some("application/json")).await?;
     if !(200..300).contains(&status) {
         return Err(error_from_response(status, &text));
@@ -669,7 +651,7 @@ pub async fn fetch_json<T: for<'de> Deserialize<'de>>(
 
 /// JSON request with no response body expected (204 / empty 200).
 pub async fn fetch_empty(method: &str, url: &str, json_body: Option<&str>) -> Result<(), ApiError> {
-    let body = json_body.map(|text| wasm_bindgen::JsValue::from_str(text));
+    let body = json_body.map(wasm_bindgen::JsValue::from_str);
     let (status, text) = fetch_raw(method, url, body, Some("application/json")).await?;
     if !(200..300).contains(&status) {
         return Err(error_from_response(status, &text));
@@ -685,7 +667,7 @@ pub async fn fetch_response(
     headers: &[(&str, &str)],
     body: Option<wasm_bindgen::JsValue>,
 ) -> Result<Response, ApiError> {
-    let mut opts = RequestInit::new();
+    let opts = RequestInit::new();
     opts.set_method(method);
     opts.set_credentials(RequestCredentials::Include);
     if !headers.is_empty() {
@@ -1195,17 +1177,17 @@ pub async fn list_activity(
     if let Some(action) = action {
         pairs.push(("action".to_string(), action.to_string()));
     }
-    if let Some(from) = from {
-        if let Some(from_ms) = date_to_epoch_ms(from) {
-            pairs.push(("from".to_string(), from_ms.to_string()));
-        }
+    if let Some(from) = from
+        && let Some(from_ms) = date_to_epoch_ms(from)
+    {
+        pairs.push(("from".to_string(), from_ms.to_string()));
     }
-    if let Some(to) = to {
-        if let Some(to_ms) = date_to_epoch_ms(to) {
-            // End of the day, inclusive (the server filters
-            // `occurred_at <= to`).
-            pairs.push(("to".to_string(), (to_ms + MILLIS_PER_DAY - 1).to_string()));
-        }
+    if let Some(to) = to
+        && let Some(to_ms) = date_to_epoch_ms(to)
+    {
+        // End of the day, inclusive (the server filters
+        // `occurred_at <= to`).
+        pairs.push(("to".to_string(), (to_ms + MILLIS_PER_DAY - 1).to_string()));
     }
     if let Some(token) = page_token {
         pairs.push(("page_token".to_string(), token.to_string()));

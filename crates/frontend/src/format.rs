@@ -1,4 +1,4 @@
-//! Display formatting for data values (sizes, durations, percents).
+//! Display formatting for data values (sizes, durations).
 //!
 //! These format *data* (bytes, seconds), not user-facing copy: the unit
 //! symbols (`KB`, `MB`, `GB`) are standard SI/binary symbols, and the
@@ -30,19 +30,6 @@ pub fn format_duration(secs: f64) -> String {
     let minutes = total / SECONDS_PER_MINUTE;
     let seconds = total % SECONDS_PER_MINUTE;
     format!("{minutes}:{seconds:02}")
-}
-
-/// A saving as a whole-percent string, e.g. `98%`. The caller supplies
-/// the already-computed percent.
-pub fn format_percent(percent: f64) -> String {
-    format!("{percent:.0}%")
-}
-
-/// The date part (`YYYY-MM-DD`) of an ISO-8601 timestamp, for day
-/// grouping in the activity timeline. Returns the whole string when it
-/// is shorter than a date (defensive; server timestamps are ISO).
-pub fn date_part(timestamp: &str) -> &str {
-    timestamp.get(..10).unwrap_or(timestamp)
 }
 
 /// An epoch-millisecond timestamp as an ISO-8601 UTC string
@@ -183,12 +170,6 @@ mod tests {
         assert_eq!(format_duration(187.0), "3:07");
         assert_eq!(format_duration(5.0), "0:05");
         assert_eq!(format_duration(0.0), "0:00");
-    }
-
-    #[test]
-    fn date_part_takes_the_first_ten_chars() {
-        assert_eq!(date_part("2026-12-08T17:15:00Z"), "2026-12-08");
-        assert_eq!(date_part("short"), "short");
     }
 
     #[test]

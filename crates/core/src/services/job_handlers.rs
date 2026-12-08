@@ -35,7 +35,7 @@ use tokio::sync::Semaphore;
 
 use crate::audit::{ActivityEvent, ActorKind};
 use crate::config::{COMPRESSION_MAX_INPUT_BYTES, Config, JOB_TIMEOUT_SECS_DEFAULT};
-use crate::db::Db;
+use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::hash::hash_bytes;
 use crate::jobs::{Job, JobHandler, JobKind, run_blocking};
@@ -259,6 +259,26 @@ async fn handle_compress(payload: Value, ctx: &JobCtx) -> AppResult<()> {
         compressed_blob_hash,
     );
     let mut tx = ctx.db.pool().begin().await?;
+    // The report's `compressed_blob_hash` is a foreign key to `blobs`
+    // (migration 0017) and foreign keys are enforced (`Db::connect`
+    // sets `foreign_keys = ON`): the derived blob needs its row
+    // before the report can reference it, or the insert fails with a
+    // foreign-key violation. The blob *file* above is not enough —
+    // only the row makes the hash a valid FK target. Same upsert
+    // shape as the upload path (`finalize_transaction`):
+    // content-addressed dedup, one reference per report.
+    if let (Some(hash), Some(output)) = (&compressed_blob_hash, &outcome.output) {
+        sqlx::query(
+            "INSERT INTO blobs (hash, size_bytes, ref_count, sha256, created_at) \
+             VALUES (?, ?, 1, NULL, ?) \
+             ON CONFLICT(hash) DO UPDATE SET ref_count = ref_count + 1",
+        )
+        .bind(hash)
+        .bind(i64::try_from(output.len()).unwrap_or(i64::MAX))
+        .bind(now_epoch_ms())
+        .execute(&mut *tx)
+        .await?;
+    }
     store_report_tx(&mut tx, &report).await?;
     // The audit event commits in the same transaction as the report
     // (FR-L2, NFR-R1). Only real compression work is logged; Off /

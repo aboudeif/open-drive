@@ -41,8 +41,8 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 
 use crate::config::{
     COMPRESSION_MIN_SAVING_PERCENT, GENERIC_COMPRESS_MIN_BYTES, JPEG_QUALITY_DEFAULT,
-    JPEG_QUALITY_MAX, JPEG_QUALITY_MIN, PNG_OPTIMIZATION_DEFAULT, PNG_OPTIMIZATION_MAX,
-    PNG_OPTIMIZATION_MIN, ZSTD_LEVEL,
+    JPEG_QUALITY_MAX, JPEG_QUALITY_MIN, MEDIA_SNIFF_BYTES, PNG_OPTIMIZATION_DEFAULT,
+    PNG_OPTIMIZATION_MAX, PNG_OPTIMIZATION_MIN, ZSTD_LEVEL,
 };
 use crate::db::now_epoch_ms;
 use crate::error::{AppError, AppResult};
@@ -76,6 +76,15 @@ struct GenericCompressionData {
     compressible_mime_types: Vec<String>,
     compressible_extensions: Vec<String>,
     skip_extensions: Vec<String>,
+    /// Extensions of archive/encrypted containers (the archive subset
+    /// of `skip_extensions`): a file wearing one of these is never
+    /// zstd-compressed, even when its sniffed MIME is a compressible
+    /// type (FR-C7 fail-closed — the name claims a container, so the
+    /// bytes are not treated as plain text). Only these veto a
+    /// compressible MIME; the other skip-list extensions (media,
+    /// documents) do not, because the MIME allow-lists already decide
+    /// those and magic wins over the name.
+    archive_extensions: Vec<String>,
     /// MIME types that are archives, already-compressed containers, or
     /// encrypted payloads: zstd must never be applied to them (FR-C7,
     /// FR-C15). The list is data, not code, because the set of archive
@@ -411,6 +420,35 @@ fn saving_is_worth_keeping(original_len: usize, compressed_len: usize) -> bool {
 // zstd gating (FR-C7, FR-C15)
 // ---------------------------------------------------------------------------
 
+/// Whether bytes look like plain text: valid UTF-8 with no control
+/// characters other than tab / LF / CR. Used only when no MIME was
+/// sniffed — `infer` has no `text/plain` matcher, so plain text
+/// otherwise arrives undetected and could never be zstd-compressed.
+/// Binary that merely happens to be valid UTF-8 with control bytes
+/// in it is not claimed as text. Only the first [`MEDIA_SNIFF_BYTES`]
+/// are inspected, matching the classifier's sniff window.
+fn looks_like_plain_text(input: &[u8]) -> bool {
+    if input.is_empty() {
+        return false;
+    }
+    let sniff_len = input.len().min(MEDIA_SNIFF_BYTES);
+    // A multi-byte character split by the sniff boundary is not
+    // invalid input: only the complete prefix is judged.
+    let text = match std::str::from_utf8(&input[..sniff_len]) {
+        Ok(text) => text,
+        Err(err) if err.error_len().is_none() => {
+            match std::str::from_utf8(&input[..err.valid_up_to()]) {
+                Ok(text) => text,
+                Err(_) => return false,
+            }
+        }
+        Err(_) => return false,
+    };
+    !text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+}
+
 /// Decide whether zstd level 3 may be applied to a file, from its
 /// detected MIME type (magic-first) and extension. Media, archives and
 /// encrypted/opaque types are never compressed; only the allow-lists in
@@ -437,8 +475,14 @@ pub fn decide_zstd(
         {
             return Ok(false);
         }
+        // A file wearing an archive/encrypted extension fails closed
+        // even when its sniffed MIME is compressible (FR-C7): the name
+        // claims a container, so the bytes are not treated as plain
+        // text. Only archive extensions veto here — a compressible MIME
+        // wins over any other extension, so text wearing a `.pdf` (or
+        // `.jpg`) name still compresses; magic wins over the name.
         if let Some(ext) = &extension
-            && data.skip_extensions.iter().any(|skip| skip == ext)
+            && data.archive_extensions.iter().any(|archive| archive == ext)
         {
             return Ok(false);
         }
@@ -459,10 +503,14 @@ pub fn decide_zstd(
         return Ok(false);
     }
     match extension {
+        // Extension fallback when no MIME was sniffed: the extension
+        // must be on the compressible list, and a skipped extension
+        // never passes even if it were ever added to that list.
         Some(ext) => Ok(data
             .compressible_extensions
             .iter()
-            .any(|allowed| allowed == &ext)),
+            .any(|allowed| allowed == &ext)
+            && !data.skip_extensions.iter().any(|skip| skip == &ext)),
         None => Ok(false),
     }
 }
@@ -909,10 +957,12 @@ pub fn encode_image(
 /// filename extension (for the zstd gate's extension fallback).
 /// WebP/AVIF uploads are stored as-is (FR-C2); non-image files go
 /// through the zstd gate (FR-C7); anything else is kept as-is with a
-/// note key explaining why. Never re-encodes an already-compressed
-/// upload more than once per version: the caller (job handler) runs this
-/// at most once per version and skips versions that already have a
-/// report (FR-C10).
+/// note key explaining why. Plain text with no sniffed MIME is treated
+/// as `text/plain` (see [`looks_like_plain_text`]) — `infer` has no
+/// text matcher, so without this no text file could ever compress.
+/// Never re-encodes an already-compressed upload more than once per
+/// version: the caller (job handler) runs this at most once per
+/// version and skips versions that already have a report (FR-C10).
 pub fn compress_bytes(
     input: &[u8],
     detected_mime: Option<&str>,
@@ -927,6 +977,18 @@ pub fn compress_bytes(
             "compression.note.preset_off",
         ));
     }
+    // No sniffed MIME: plain text is the one type `infer` cannot
+    // recognise, so sniff the content itself. The sniff lives here,
+    // not in `media::detect`: upload-time classification deliberately
+    // leaves `detected_mime` NULL for text (downloads fall back to
+    // `application/octet-stream` until Stream 4 classifies), so the
+    // classifier must not claim text — but the compressor still has
+    // to recognise it, or the zstd path is dead for every text file.
+    let detected_mime = match detected_mime {
+        Some(mime) => Some(mime),
+        None if looks_like_plain_text(input) => Some("text/plain"),
+        None => None,
+    };
     let Some(mime) = detected_mime else {
         return Ok(CompressedOutcome::kept_as_is(
             CompressionMode::Off,
@@ -1300,6 +1362,12 @@ mod tests {
         assert!(!decide_zstd(Some("application/pdf"), Some("pdf"), 2048).expect("gate"));
         // A text file wearing an archive extension fails closed.
         assert!(!decide_zstd(Some("text/plain"), Some("zip"), 2048).expect("gate"));
+        // …but text wearing a non-archive extension still compresses:
+        // the sniffed MIME wins over the name (a `.pdf` that is really
+        // text is text, and only archive extensions veto a
+        // compressible MIME).
+        assert!(decide_zstd(Some("text/plain"), Some("pdf"), 2048).expect("gate"));
+        assert!(decide_zstd(Some("text/plain"), Some("jpg"), 2048).expect("gate"));
         // Tiny inputs are never worth a zstd frame.
         assert!(
             !decide_zstd(
@@ -1322,6 +1390,30 @@ mod tests {
         assert!(compressed.len() < input.len());
         let restored = decompress_generic(&compressed).expect("zstd decompress");
         assert_eq!(restored, input);
+    }
+
+    #[test]
+    fn text_with_no_sniffed_mime_is_still_compressed() {
+        // `infer` has no `text/plain` matcher, so plain text arrives
+        // with no detected MIME — even wearing a `.pdf` name, the
+        // content sniff must recognise it and zstd must compress it.
+        let text = "The quick brown fox jumps over the lazy dog.\n".repeat(64);
+        let outcome = compress_bytes(text.as_bytes(), None, Some("pdf"), &balanced_settings())
+            .expect("text compress");
+        assert_eq!(outcome.mode, CompressionMode::Lossless);
+        let output = outcome.output.expect("zstd output");
+        assert_eq!(
+            decompress_generic(&output).expect("zstd round-trip"),
+            text.as_bytes()
+        );
+
+        // Binary with no sniffed MIME still fails closed as unknown.
+        let binary = vec![0xFF, 0xFE, 0x00, 0x41, 0x89, 0x50, 0x4E, 0x47];
+        let outcome = compress_bytes(&binary, None, Some("bin"), &balanced_settings())
+            .expect("binary compress");
+        assert_eq!(outcome.mode, CompressionMode::Off);
+        assert!(outcome.output.is_none());
+        assert_eq!(outcome.note_key, Some("compression.note.unknown_type"));
     }
 
     #[test]

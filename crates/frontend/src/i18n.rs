@@ -45,7 +45,10 @@ impl Locale {
         }
     }
 
-    /// Text direction for the `<html dir>` attribute.
+    /// Text direction for the `<html dir>` attribute. Only used on
+    /// wasm32 (`apply_locale_to_document`); kept for the host unit
+    /// tests as well.
+    #[cfg(any(target_arch = "wasm32", test))]
     pub fn dir(&self) -> &'static str {
         match self {
             Self::En => "ltr",
@@ -54,6 +57,9 @@ impl Locale {
     }
 
     /// Parse a language code; unknown codes fall back to English.
+    /// Only used on wasm32 (`stored_locale`); kept for the host unit
+    /// tests as well.
+    #[cfg(any(target_arch = "wasm32", test))]
     pub fn from_code(code: &str) -> Self {
         match code {
             "ar" => Self::Ar,

@@ -41,7 +41,6 @@ pub fn SettingsPage() -> impl IntoView {
 
     // Load the current profile + quota once.
     {
-        let session = session;
         spawn_local(async move {
             if let Ok(me) = get_me().await {
                 session.set(Some(me.clone()));

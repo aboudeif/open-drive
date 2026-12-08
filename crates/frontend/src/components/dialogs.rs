@@ -125,7 +125,6 @@ pub fn MoveDialog(
 
     // Load all folders once (flat list; names disambiguate in the UI).
     {
-        let folders = folders;
         spawn_local(async move {
             if let Ok(list) = list_files(None, None, false, None).await {
                 folders.set(
@@ -241,7 +240,6 @@ pub fn VersionsDialog(
     let file_id = file.id.clone();
 
     {
-        let versions = versions;
         let file_id = file_id.clone();
         spawn_local(async move {
             match list_versions(&file_id).await {
