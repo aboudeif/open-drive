@@ -23,6 +23,7 @@ use std::sync::OnceLock;
 
 use leptos::prelude::*;
 
+#[cfg(target_arch = "wasm32")]
 use crate::constants::LOCALE_STORAGE_KEY;
 
 /// Supported UI locales.

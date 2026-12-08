@@ -129,9 +129,9 @@ pub const PNG_LEVEL_MAXIMUM: u8 = 4;
 /// localStorage key for the persisted UI locale (not user-facing copy).
 pub const LOCALE_STORAGE_KEY: &str = "open-drive-locale";
 
-/// localStorage key for the persisted UI language name (unused; the locale
-/// code in [`LOCALE_STORAGE_KEY`] is the single source of truth).
-/// Kept out on purpose: one key, one home (NFR-C4).
+// localStorage key for the persisted UI language name (unused; the locale
+// code in `LOCALE_STORAGE_KEY` is the single source of truth).
+// Kept out on purpose: one key, one home (NFR-C4).
 
 /// Bytes per kibibyte, used by human-readable size formatting.
 pub const BYTES_PER_KIB: u64 = 1024;

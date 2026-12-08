@@ -766,13 +766,14 @@ pub async fn list_comments(
         }
     };
 
-    let mut query = sqlx::QueryBuilder::new(
-        "SELECT * FROM comments WHERE file_id = ? AND parent_comment_id IS NULL",
-    );
-    // Note: QueryBuilder binds positionally; the file_id bind below is
-    // the first `?`. The builder is seeded with the SQL above, so bind
-    // the file id first.
+    let mut query = sqlx::QueryBuilder::new("SELECT * FROM comments WHERE file_id = ");
+    // Note: `push_bind` appends the `?` placeholder itself, so no
+    // literal `?` may appear in a QueryBuilder fragment — one written
+    // here would add a second placeholder with no bind and every list
+    // would fail with a bind-count error (500). The file-id bind below
+    // fills the placeholder `push_bind` appends.
     query.push_bind(file_id);
+    query.push(" AND parent_comment_id IS NULL");
     if !include_deleted {
         query.push(" AND deleted_at IS NULL");
     }
