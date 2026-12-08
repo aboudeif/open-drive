@@ -2457,7 +2457,6 @@ dependencies = [
 name = "open-drive-core"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "argon2",
  "async-trait",
  "axum",
