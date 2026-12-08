@@ -36,13 +36,22 @@ pub fn routes(_state: AppState) -> Router<AppState> {
 /// Query string for `GET /v1/search`: the raw user query plus the
 /// shared cursor-pagination parameters (FR-F8: `page_size` default 100,
 /// max 1000, opaque `page_token`).
+///
+/// The pagination fields are inlined here, deliberately NOT
+/// `#[serde(flatten)] PageParams`: `serde_urlencoded` cannot
+/// deserialize a flattened struct that contains numeric fields
+/// (serde#1183 — buffered values arrive as strings, so `page_size=1`
+/// fails to parse as `u32` and axum rejects the request with 400
+/// before the handler runs). Inlining keeps every field a direct
+/// query-string key, which `serde_urlencoded` parses natively.
 #[derive(Debug, Deserialize)]
 pub struct SearchQuery {
     /// Raw user query; sanitised by the search service before `MATCH`.
     pub q: String,
-    /// Cursor pagination parameters.
-    #[serde(flatten)]
-    pub page: PageParams,
+    /// Requested page size; defaults and clamps per FR-F8.
+    pub page_size: Option<u32>,
+    /// Opaque cursor from a previous response's `next_page_token`.
+    pub page_token: Option<String>,
 }
 
 /// Response body: one page of hits plus the cursor for the next page
@@ -60,7 +69,11 @@ async fn search_handler(
     user: CurrentUser,
     Query(params): Query<SearchQuery>,
 ) -> AppResult<Json<SearchResponse>> {
-    let cursor = match &params.page.page_token {
+    let page = PageParams {
+        page_size: params.page_size,
+        page_token: params.page_token,
+    };
+    let cursor = match &page.page_token {
         Some(token) => Some(SearchCursor::decode(token)?),
         None => None,
     };
@@ -68,7 +81,7 @@ async fn search_handler(
         &state.db,
         &user.as_actor(),
         &params.q,
-        params.page.page_size(),
+        page.page_size(),
         cursor,
     )
     .await?;

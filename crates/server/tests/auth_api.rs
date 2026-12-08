@@ -12,15 +12,6 @@
 //! relies on: a valid credential inserts `CurrentUser` into request
 //! extensions; without one the extractor answers 401.
 
-#[path = "../src/state.rs"]
-mod state;
-
-#[path = "../src/routes/auth.rs"]
-mod auth;
-
-#[path = "../src/routes/auth_api.rs"]
-mod auth_api;
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,14 +26,16 @@ use axum::routing::get;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use open_drive::routes::auth::CurrentUser;
+use open_drive::routes::auth_api::{auth_middleware, routes};
+use open_drive::state::AppState;
 use open_drive_core::config::Config;
 use open_drive_core::db::{Db, now_epoch_ms};
 use open_drive_core::storage::LocalBlobStore;
-use state::AppState;
 
 /// Test-only probe handler: proves the auth middleware inserted
 /// `CurrentUser` (the Stream 5 contract).
-async fn probe(user: auth::CurrentUser) -> Json<Value> {
+async fn probe(user: CurrentUser) -> Json<Value> {
     Json(json!({ "user_id": user.id, "is_admin": user.is_admin }))
 }
 
@@ -67,7 +60,7 @@ async fn test_state() -> AppState {
     );
     let config = Arc::new(Config::from_map(&vars).expect("test config"));
     let db = Db::connect(&config).await.expect("migrations must run");
-    AppState::new(config, db, LocalBlobStore::new(PathBuf::from(blob_path)))
+    AppState::new(config, db, LocalBlobStore::new(blob_path))
 }
 
 /// The app under test: the auth router plus the probe route behind the
@@ -79,9 +72,9 @@ async fn test_app() -> (Router, AppState) {
             .route("/probe", get(probe))
             .layer(middleware::from_fn_with_state(
                 state.clone(),
-                auth_api::auth_middleware,
+                auth_middleware,
             ));
-    let app = auth_api::routes(state.clone())
+    let app = routes(state.clone())
         .merge(probe_router)
         .with_state(state.clone());
     (app, state)

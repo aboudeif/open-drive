@@ -77,13 +77,23 @@ pub fn routes(state: AppState) -> Router<AppState> {
 
 /// List query: folder + category filters plus cursor pagination.
 /// `trash=true` lists trashed items instead of live ones.
+///
+/// The pagination fields are inlined here, deliberately NOT
+/// `#[serde(flatten)] PageParams`: `serde_urlencoded` cannot
+/// deserialize a flattened struct that contains numeric fields
+/// (serde#1183 — buffered values arrive as strings, so `page_size=2`
+/// fails to parse as `u32` and axum rejects the request with 400
+/// before the handler runs). Inlining keeps every field a direct
+/// query-string key, which `serde_urlencoded` parses natively.
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
     pub parent_id: Option<String>,
     pub category: Option<String>,
     pub trash: Option<bool>,
-    #[serde(flatten)]
-    pub page: PageParams,
+    /// Requested page size; defaults and clamps per FR-F8.
+    pub page_size: Option<u32>,
+    /// Opaque cursor from a previous response's `next_page_token`.
+    pub page_token: Option<String>,
 }
 
 async fn list_files_handler(
@@ -91,13 +101,17 @@ async fn list_files_handler(
     user: CurrentUser,
     Query(query): Query<ListQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let pagination = PageParams {
+        page_size: query.page_size,
+        page_token: query.page_token,
+    };
     let page = list_children(
         &state.db,
         &user.as_actor(),
         query.parent_id.as_deref(),
         query.category.as_deref(),
         query.trash.unwrap_or(false),
-        &query.page,
+        &pagination,
     )
     .await?;
     Ok(Json(serde_json::to_value(page)?))
