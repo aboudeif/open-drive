@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use open_drive_core::BlobStore;
 use open_drive_core::config::Config;
 use open_drive_core::db::Db;
 use open_drive_core::hash::hash_bytes;
@@ -354,7 +355,7 @@ async fn extract_job_entry_point_indexes_a_text_file() {
     let bytes = b"job dispatched text content";
     let hash = hash_bytes(bytes);
     fx.blobs
-        .put(&hash, Box::pin(&bytes[..]))
+        .put(&hash, Box::pin(std::io::Cursor::new(bytes.to_vec())))
         .await
         .expect("put blob");
     sqlx::query("INSERT INTO blobs (hash, size_bytes, ref_count, created_at) VALUES (?, ?, 1, 0)")

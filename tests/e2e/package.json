@@ -1,1 +1,1 @@
-{"description":"Playwright end-to-end tests for the Open Drive web UI (Stream 7)","devDependencies":{"@playwright/test":"1.65.2"},"name":"open-drive-e2e","private":true,"scripts":{"test":"playwright test"},"version":"0.1.0"}
+{"description":"Playwright end-to-end tests for the Open Drive web UI (Stream 7)","devDependencies":{"@playwright/test":"1.65.2"},"name":"open-drive-e2e","private":true,"scripts":{"test":"playwright test"},"type":"module","version":"0.1.0"}

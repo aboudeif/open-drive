@@ -129,12 +129,12 @@ async fn export_handler(
     Query(query): Query<ExportQuery>,
 ) -> Response {
     let meta = request_meta(&headers);
-    let format = match query.format.as_deref().unwrap_or(DEFAULT_EXPORT_FORMAT) {
-        value => match ExportFormat::from_db_value(value) {
+    let format =
+        match ExportFormat::from_db_value(query.format.as_deref().unwrap_or(DEFAULT_EXPORT_FORMAT))
+        {
             Ok(format) => format,
             Err(err) => return error_response(err),
-        },
-    };
+        };
     let filters = LogFilters {
         actor_id: query.actor_id,
         action: query.action,

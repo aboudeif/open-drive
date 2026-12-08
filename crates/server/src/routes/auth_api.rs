@@ -221,10 +221,10 @@ fn session_token_from_headers(headers: &HeaderMap) -> Option<String> {
     let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in cookie.split(';') {
         let part = part.trim();
-        if let Some(token) = part.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
-            if !token.is_empty() {
-                return Some(token.to_string());
-            }
+        if let Some(token) = part.strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+            && !token.is_empty()
+        {
+            return Some(token.to_string());
         }
     }
     None

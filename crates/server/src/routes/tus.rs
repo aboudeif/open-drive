@@ -152,10 +152,10 @@ fn tus_headers() -> HeaderMap {
 /// Set a header, ignoring values that cannot parse (all values here are
 /// server-generated and ASCII).
 fn set_header(headers: &mut HeaderMap, name: &str, value: &str) {
-    if let Ok(value) = HeaderValue::from_str(value) {
-        if let Ok(name) = axum::http::header::HeaderName::from_bytes(name.as_bytes()) {
-            headers.insert(name, value);
-        }
+    if let Ok(value) = HeaderValue::from_str(value)
+        && let Ok(name) = axum::http::header::HeaderName::from_bytes(name.as_bytes())
+    {
+        headers.insert(name, value);
     }
 }
 

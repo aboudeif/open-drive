@@ -161,10 +161,10 @@ async fn allowed_origins_for_request(
         let key_hash = sha256_hex(key.as_bytes());
         return origins_for_key_hash(db, &key_hash).await;
     }
-    if let Some(token) = bearer_token(headers) {
-        if let Some(key_id) = upload_jwt_api_key_id(&token) {
-            return origins_for_key_id(db, &key_id).await;
-        }
+    if let Some(token) = bearer_token(headers)
+        && let Some(key_id) = upload_jwt_api_key_id(&token)
+    {
+        return origins_for_key_id(db, &key_id).await;
     }
     Ok(HashSet::new())
 }

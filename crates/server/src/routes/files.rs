@@ -251,10 +251,7 @@ pub(crate) async fn serve_download(
 }
 
 /// Read one header value as `&str`, if present and valid.
-fn header_value<'a>(
-    headers: &'a HeaderMap,
-    name: axum::http::header::HeaderName,
-) -> Option<&'a str> {
+fn header_value(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Option<&str> {
     headers.get(name)?.to_str().ok()
 }
 
