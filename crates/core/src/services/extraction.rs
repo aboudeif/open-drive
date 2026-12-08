@@ -470,15 +470,15 @@ fn xml_text_nodes(xml: &str) -> Result<String, quick_xml::Error> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(event)) => {
-                open.push(event.name().as_ref().to_vec());
+                open.push(event.name().into_inner().to_vec());
             }
             Ok(Event::End(event)) => {
-                let name = event.name();
+                let name_bytes: &[u8] = event.name().into_inner();
                 match open.pop() {
-                    Some(open_name) if open_name == name.as_ref() => {}
+                    Some(open_name) if open_name.as_slice() == name_bytes => {}
                     _ => {
                         return Err(IllFormedError::UnmatchedEndTag(
-                            String::from_utf8_lossy(name.as_ref()).into_owned(),
+                            String::from_utf8_lossy(name_bytes).into_owned(),
                         )
                         .into());
                     }
