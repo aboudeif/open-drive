@@ -4,7 +4,14 @@
 -- triggers below are the cheap enforcement (FR-L4).
 -- file_id deliberately has NO foreign key: the row must survive permanent
 -- file deletion (FR-F6/FR-L2); identity survives via the name/path
--- snapshots. version_id is SET NULL when its version is pruned.
+-- snapshots. version_id likewise has NO foreign key, for the same
+-- reason plus a mechanical one: the append-only BEFORE UPDATE trigger
+-- below aborts ANY update of this table — including the FK action
+-- `ON DELETE SET NULL` on versions, which SQLite implements as an
+-- UPDATE of the child row. With the FK in place, deleting any version
+-- an event references (permanent file delete, version pruning) fails
+-- the whole statement. Events are historical snapshots, so a dangling
+-- version_id is acceptable, exactly like file_id.
 -- prev_hash / entry_hash exist from day one (nullable in MVP) so
 -- hash-chaining can be enabled later without a migration (FR-L9).
 CREATE TABLE IF NOT EXISTS activity_events (
@@ -20,7 +27,7 @@ CREATE TABLE IF NOT EXISTS activity_events (
     occurred_at INTEGER NOT NULL,
     file_name_snapshot TEXT,
     file_path_snapshot TEXT,
-    version_id TEXT REFERENCES versions (id) ON DELETE SET NULL,
+    version_id TEXT,
     details TEXT NOT NULL DEFAULT '{}',
     correlation_id TEXT,
     target_type TEXT,

@@ -494,7 +494,7 @@ async fn overwrite_versions_dedup_and_stale_rename_is_409() {
     let (first_result, second_result) = tokio::join!(first_call, second_call);
     let mut statuses = [first_result.0, second_result.0];
     statuses.sort();
-    assert_eq!(statuses, [StatusCode::CONFLICT, StatusCode::OK]);
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
     let (status, versions) = call_json(
         &app.app,
         Method::GET,
