@@ -403,10 +403,15 @@ fn extract_ooxml(bytes: &[u8], kind: OoxmlKind) -> Result<String, ExtractError> 
     }
     let mut part_names: Vec<String> = Vec::new();
     for index in 0..archive.len() {
-        // zip 9.4.1 returns the entry name as `Result<Cow<str>, ZipError>`
-        // (verified from the round-3 compiler error, not the docs page).
+        // zip 9.4.1 `name_for_index` returns
+        // `Option<Result<Cow<str>, ZipError>>`: `None` for an
+        // out-of-range index, `Err` for an unreadable name. Both map
+        // to `ExtractError::Corrupt` (verified from the round-3 and
+        // round-4 compiler errors — the two halves of this call each
+        // failed alone, so both unwraps are needed).
         let name = archive
             .name_for_index(index)
+            .ok_or(ExtractError::Corrupt)?
             .map_err(|_| ExtractError::Corrupt)?;
         if is_wanted_part(kind, &name) {
             part_names.push(name.into_owned());

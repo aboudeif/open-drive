@@ -204,7 +204,7 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
                 </p>
             </Show>
 
-            <Show when=move || gallery fallback=|| view! {
+            <Show when=move || gallery fallback=move || view! {
                 <FileTable
                     items=items
                     trash=trash

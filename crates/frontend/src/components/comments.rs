@@ -100,6 +100,12 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
 
     let remaining = move || COMMENT_MAX_CHARS.saturating_sub(new_body.get().chars().count());
     let my_id = move || session.get().map(|user| user.id);
+    // The thread list sits inside a `<Show>` whose children closure
+    // must stay `Fn`: passing the plain `String` prop into the `<For>`
+    // children would move it out of that closure on first call. A
+    // `RwSignal` handle is `Copy`, so the children copy the handle
+    // and read the id per thread instead.
+    let file_id_for_list = RwSignal::new(file_id.clone());
 
     view! {
         <section class="comments" aria-label=move || tr("comments.title") data-testid="comments-panel">
@@ -119,7 +125,7 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
                             comments=comments
                             unread_ids=unread_ids
                             my_id=my_id()
-                            file_id=file_id.clone()
+                            file_id=file_id_for_list.get_untracked()
                             on_changed=load
                         />
                     </For>
