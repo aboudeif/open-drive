@@ -85,10 +85,7 @@ async fn get_thumbnail(
         .ok_or(AppError::NotFound)?;
     Ok((
         StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("image/png"),
-        )],
+        [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
         bytes,
     ))
 }

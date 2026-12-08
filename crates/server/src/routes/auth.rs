@@ -11,8 +11,8 @@
 //! uses that path.
 
 use axum::extract::FromRequestParts;
-use axum::http::request::Parts;
 use axum::http::HeaderMap;
+use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use open_drive_core::error::AppError;
 use open_drive_core::services::{Actor, RequestMeta};
@@ -94,7 +94,10 @@ pub async fn test_auth_middleware(
             .get("x-test-admin")
             .and_then(|value| value.to_str().ok())
             == Some("true");
-        request.extensions_mut().insert(CurrentUser { id: user_id, is_admin });
+        request.extensions_mut().insert(CurrentUser {
+            id: user_id,
+            is_admin,
+        });
     }
     next.run(request).await
 }

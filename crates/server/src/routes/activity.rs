@@ -25,6 +25,9 @@ use open_drive_core::types::PageParams;
 
 use super::auth::{CurrentUser, error_response, request_meta};
 
+/// Default export format when the `format` query parameter is absent.
+const DEFAULT_EXPORT_FORMAT: &str = "csv";
+
 /// Build the activity router.
 pub fn routes(_state: AppState) -> Router<AppState> {
     Router::new()
@@ -126,7 +129,7 @@ async fn export_handler(
     Query(query): Query<ExportQuery>,
 ) -> Response {
     let meta = request_meta(&headers);
-    let format = match query.format.as_deref().unwrap_or("csv") {
+    let format = match query.format.as_deref().unwrap_or(DEFAULT_EXPORT_FORMAT) {
         value => match ExportFormat::from_str(value) {
             Ok(format) => format,
             Err(err) => return error_response(err),

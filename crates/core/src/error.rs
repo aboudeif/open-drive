@@ -115,6 +115,13 @@ impl IntoResponse for AppError {
     }
 }
 
+impl From<sqlx::migrate::MigrateError> for AppError {
+    fn from(err: sqlx::migrate::MigrateError) -> Self {
+        tracing::error!(error = %err, "database migration error");
+        Self::Internal
+    }
+}
+
 impl From<sqlx::Error> for AppError {
     fn from(err: sqlx::Error) -> Self {
         tracing::error!(error = %err, "database error");
@@ -171,10 +178,7 @@ mod tests {
             AppError::PayloadTooLarge.status_code(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
-        assert_eq!(
-            AppError::OffsetMismatch.status_code(),
-            StatusCode::CONFLICT
-        );
+        assert_eq!(AppError::OffsetMismatch.status_code(), StatusCode::CONFLICT);
         assert_eq!(
             AppError::RateLimited.status_code(),
             StatusCode::TOO_MANY_REQUESTS

@@ -43,11 +43,12 @@
 use std::collections::HashSet;
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 use base64::Engine;
 
+use open_drive_core::config::SECS_PER_DAY;
 use open_drive_core::db::Db;
 use open_drive_core::hash::sha256_hex;
 
@@ -58,11 +59,7 @@ const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, HEAD, DELETE, OPTIONS";
 
 /// Request headers the preflight response allows: auth, tus, and the
 /// idempotency header.
-const CORS_ALLOW_HEADERS: &str =
-    "Authorization, Content-Type, X-API-Key, Upload-Length, Upload-Offset, Upload-Metadata, Tus-Resumable, Idempotency-Key";
-
-/// Preflight cache lifetime in seconds (24 hours), as a header value.
-const CORS_MAX_AGE_SECS: &str = "86400";
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-API-Key, Upload-Length, Upload-Offset, Upload-Metadata, Tus-Resumable, Idempotency-Key";
 
 /// Path prefix of the share-preview embed, which sets its own CSP
 /// `frame-ancestors` value (see the module docs) instead of the app default.
@@ -72,11 +69,7 @@ const PREVIEW_PATH_PREFIX: &str = "/s/";
 ///
 /// Wired in `app.rs` with
 /// `middleware::from_fn_with_state(state.clone(), dynamic_cors)`.
-pub async fn dynamic_cors(
-    State(state): State<AppState>,
-    request: Request,
-    next: Next,
-) -> Response {
+pub async fn dynamic_cors(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let Some(origin) = request
         .headers()
         .get(header::ORIGIN)
@@ -143,7 +136,9 @@ async fn preflight(db: &Db, origin: &str) -> Option<Response> {
             .headers_mut()
             .insert(header::ACCESS_CONTROL_ALLOW_HEADERS, headers);
     }
-    if let Ok(max_age) = HeaderValue::from_str(CORS_MAX_AGE_SECS) {
+    // Preflight cache lifetime: one day, derived from `SECS_PER_DAY`
+    // (config.rs) rather than a re-stated literal.
+    if let Ok(max_age) = HeaderValue::from_str(&SECS_PER_DAY.to_string()) {
         response
             .headers_mut()
             .insert(header::ACCESS_CONTROL_MAX_AGE, max_age);
@@ -220,12 +215,11 @@ async fn origins_for_key_id(
     db: &Db,
     key_id: &str,
 ) -> open_drive_core::error::AppResult<HashSet<String>> {
-    let origins: Option<String> = sqlx::query_scalar(
-        "SELECT origins FROM api_keys WHERE id = ? AND revoked_at IS NULL",
-    )
-    .bind(key_id)
-    .fetch_optional(db.pool())
-    .await?;
+    let origins: Option<String> =
+        sqlx::query_scalar("SELECT origins FROM api_keys WHERE id = ? AND revoked_at IS NULL")
+            .bind(key_id)
+            .fetch_optional(db.pool())
+            .await?;
     Ok(origins.map(|raw| parse_origins(&raw)).unwrap_or_default())
 }
 
@@ -235,10 +229,7 @@ async fn all_key_origins(db: &Db) -> open_drive_core::error::AppResult<HashSet<S
         sqlx::query_scalar("SELECT origins FROM api_keys WHERE revoked_at IS NULL")
             .fetch_all(db.pool())
             .await?;
-    Ok(rows
-        .iter()
-        .flat_map(|raw| parse_origins(raw))
-        .collect())
+    Ok(rows.iter().flat_map(|raw| parse_origins(raw)).collect())
 }
 
 /// Split a comma-separated `origins` column value into an origin set.
@@ -260,10 +251,9 @@ fn set_allow_origin(response: &mut Response, origin: &str) {
         response
             .headers_mut()
             .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
-        response.headers_mut().append(
-            header::VARY,
-            HeaderValue::from_static("Origin"),
-        );
+        response
+            .headers_mut()
+            .append(header::VARY, HeaderValue::from_static("Origin"));
     }
 }
 
@@ -304,18 +294,12 @@ mod tests {
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(r#"{"api_key_id":"key-1","kind":"upload"}"#);
         let token = format!("eyJhbGciOiJIUzI1NiJ9.{payload}.signature");
-        assert_eq!(
-            upload_jwt_api_key_id(&token).as_deref(),
-            Some("key-1")
-        );
+        assert_eq!(upload_jwt_api_key_id(&token).as_deref(), Some("key-1"));
         assert_eq!(upload_jwt_api_key_id("not-a-jwt"), None);
         assert_eq!(upload_jwt_api_key_id("a.b"), None);
-        let no_claim = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(r#"{"kind":"upload"}"#);
-        assert_eq!(
-            upload_jwt_api_key_id(&format!("h.{no_claim}.s")),
-            None
-        );
+        let no_claim =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"kind":"upload"}"#);
+        assert_eq!(upload_jwt_api_key_id(&format!("h.{no_claim}.s")), None);
     }
 
     #[test]

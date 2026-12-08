@@ -39,11 +39,7 @@ pub type ByteStream = Pin<Box<dyn Stream<Item = AppResult<Bytes>> + Send>>;
 pub trait BlobStore: Send + Sync {
     /// Store bytes from a streaming reader under `hash`. Returns the
     /// number of bytes stored.
-    async fn put(
-        &self,
-        hash: &str,
-        reader: Pin<Box<dyn AsyncRead + Send>>,
-    ) -> AppResult<u64>;
+    async fn put(&self, hash: &str, reader: Pin<Box<dyn AsyncRead + Send>>) -> AppResult<u64>;
 
     /// Open a blob for streaming reads. `Ok(None)` means "no such blob".
     async fn get(&self, hash: &str) -> AppResult<Option<ByteStream>>;
@@ -52,12 +48,7 @@ pub trait BlobStore: Send + Sync {
     /// `start..=end` (both inclusive), as in an HTTP `Range` header.
     /// `Ok(None)` means "no such blob". Callers must guarantee
     /// `start <= end`; a violated bound is a validation error.
-    async fn get_range(
-        &self,
-        hash: &str,
-        start: u64,
-        end: u64,
-    ) -> AppResult<Option<ByteStream>>;
+    async fn get_range(&self, hash: &str, start: u64, end: u64) -> AppResult<Option<ByteStream>>;
 
     /// Delete a blob. Deleting a missing blob is a success (idempotent).
     async fn delete(&self, hash: &str) -> AppResult<()>;
@@ -85,11 +76,7 @@ impl LocalBlobStore {
         if hash.len() != BLAKE3_HEX_LEN || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err(AppError::validation_failed("blob.invalid_hash"));
         }
-        Ok(self
-            .root
-            .join(&hash[..2])
-            .join(&hash[2..4])
-            .join(hash))
+        Ok(self.root.join(&hash[..2]).join(&hash[2..4]).join(hash))
     }
 
     /// The root directory (exposed for backup/snapshot tooling, FR-O3).
@@ -100,11 +87,7 @@ impl LocalBlobStore {
 
 #[async_trait]
 impl BlobStore for LocalBlobStore {
-    async fn put(
-        &self,
-        hash: &str,
-        mut reader: Pin<Box<dyn AsyncRead + Send>>,
-    ) -> AppResult<u64> {
+    async fn put(&self, hash: &str, mut reader: Pin<Box<dyn AsyncRead + Send>>) -> AppResult<u64> {
         let path = self.path_for(hash)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).await?;
@@ -138,12 +121,7 @@ impl BlobStore for LocalBlobStore {
         }
     }
 
-    async fn get_range(
-        &self,
-        hash: &str,
-        start: u64,
-        end: u64,
-    ) -> AppResult<Option<ByteStream>> {
+    async fn get_range(&self, hash: &str, start: u64, end: u64) -> AppResult<Option<ByteStream>> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         if start > end {
             return Err(AppError::validation_failed("blob.invalid_range"));

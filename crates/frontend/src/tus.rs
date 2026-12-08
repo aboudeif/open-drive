@@ -17,7 +17,6 @@
 //! Upload-metadata keys are ASSUMED (`filename`, `parent_id`; NEED N8).
 
 use leptos::prelude::*;
-use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::api::{
@@ -26,7 +25,7 @@ use crate::api::{
 };
 use crate::constants::{
     API_BASE, TUS_CHUNK_BYTES, TUS_COMPLETION_POLL_ATTEMPTS, TUS_COMPLETION_POLL_INTERVAL_MS,
-    TUS_MAX_ATTEMPTS, TUS_RETRY_BASE_DELAY_MS, TUS_RETRY_MAX_DELAY_MS,
+    TUS_MAX_ATTEMPTS, TUS_RETRY_BASE_DELAY_MS, TUS_RETRY_MAX_DELAY_MS, TUS_RETRY_MAX_EXPONENT,
 };
 
 /// tus protocol version header value.
@@ -81,8 +80,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 /// Not a secret: a timestamp plus a random part.
 fn idempotency_key() -> String {
     let now = js_sys::Date::now() as u64;
-    let random =
-        (js_sys::Math::random() * crate::constants::IDEMPOTENCY_RANDOM_SCALE) as u64;
+    let random = (js_sys::Math::random() * crate::constants::IDEMPOTENCY_RANDOM_SCALE) as u64;
     format!("{now}-{random}")
 }
 
@@ -209,11 +207,7 @@ pub async fn tus_upload(
         code: "generic".to_string(),
     })?;
     // The upload id is the last path segment of the Location URL.
-    let upload_id = location
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_string();
+    let upload_id = location.rsplit('/').next().unwrap_or_default().to_string();
     let upload_url = if location.starts_with('/') {
         location.clone()
     } else {
@@ -243,7 +237,7 @@ pub async fn tus_upload(
                 }
                 status.set(TusStatus::Resuming);
                 let delay = TUS_RETRY_BASE_DELAY_MS
-                    .saturating_mul(1 << attempts.min(5))
+                    .saturating_mul(1 << attempts.min(TUS_RETRY_MAX_EXPONENT))
                     .min(TUS_RETRY_MAX_DELAY_MS);
                 sleep_ms(delay).await;
                 offset = head_offset(&upload_url).await?;
@@ -287,7 +281,7 @@ async fn patch_chunk(
     let blob = file
         .slice_with_f64_and_f64(start as f64, end as f64)
         .map_err(|_| ApiError::network())?;
-    let buffer = JsFuture::from(blob.array_buffer().map_err(|_| ApiError::network())?)
+    let buffer = JsFuture::from(blob.array_buffer())
         .await
         .map_err(|_| ApiError::network())?;
     let bytes = js_sys::Uint8Array::new(&buffer);

@@ -24,13 +24,13 @@
 pub mod activity;
 pub mod auth_service;
 pub mod comments;
-pub mod extraction;
-pub mod search;
 pub mod compression;
+pub mod extraction;
 pub mod files;
 pub mod job_handlers;
 pub mod media;
 pub mod notifications;
+pub mod search;
 pub mod shares;
 pub mod tus;
 pub mod versions;

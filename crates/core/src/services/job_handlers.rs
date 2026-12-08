@@ -15,7 +15,7 @@
 //! Both jobs run after upload completes, never on the request path
 //! (FR-C8, NFR-P3). CPU-heavy encodes run inside
 //! [`jobs::run_blocking`] (never blocking the async runtime), behind a
-//! semaphore capped at [`JOB_CONCURRENCY_COMPRESS`] and a timeout of
+//! semaphore capped at [`crate::config::JOB_CONCURRENCY_COMPRESS`] and a timeout of
 //! [`JOB_TIMEOUT_SECS_DEFAULT`]. The UI shows the original size
 //! immediately; the compressed size + saving appear when the job
 //! finishes and writes its [`CompressionReport`].
@@ -34,18 +34,16 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::audit::{ActivityEvent, ActorKind};
-use crate::config::{
-    COMPRESSION_MAX_INPUT_BYTES, Config, JOB_CONCURRENCY_COMPRESS, JOB_TIMEOUT_SECS_DEFAULT,
-};
+use crate::config::{COMPRESSION_MAX_INPUT_BYTES, Config, JOB_TIMEOUT_SECS_DEFAULT};
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 use crate::hash::hash_bytes;
 use crate::jobs::{Job, JobHandler, JobKind, run_blocking};
-use crate::services::extraction::{ExtractCtx, ExtractPayload, handle_extract_text};
 use crate::services::compression::{
     CompressedOutcome, CompressionMode, build_report, compress_bytes, find_report_for_version,
     resolve_preset, store_report_tx,
 };
+use crate::services::extraction::{ExtractCtx, ExtractPayload, handle_extract_text};
 use crate::services::media::{
     Detection, FileCategory, ThumbnailStore, detect, extract_metadata, file_extension,
     generate_thumbnails, to_classification,
@@ -201,15 +199,28 @@ async fn handle_compress(payload: Value, ctx: &JobCtx) -> AppResult<()> {
         }
     };
     let extension = file_extension(&file.name);
-    let permit = ctx.compress_permits.clone().acquire_owned().await.map_err(|_| {
-        tracing::error!("compress semaphore closed");
-        AppError::Internal
-    })?;
+    let permit = ctx
+        .compress_permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            tracing::error!("compress semaphore closed");
+            AppError::Internal
+        })?;
     let timeout = Duration::from_secs(JOB_TIMEOUT_SECS_DEFAULT);
+    // The blocking closure below moves `settings`; the report built
+    // after it needs the same settings, so clone for the closure.
+    let settings_for_job = settings.clone();
     let outcome = tokio::time::timeout(
         timeout,
         run_blocking(move || {
-            let outcome = compress_bytes(&bytes, detected_mime.as_deref(), extension.as_deref(), &settings)?;
+            let outcome = compress_bytes(
+                &bytes,
+                detected_mime.as_deref(),
+                extension.as_deref(),
+                &settings_for_job,
+            )?;
             Ok(outcome)
         }),
     )
@@ -230,7 +241,11 @@ async fn handle_compress(payload: Value, ctx: &JobCtx) -> AppResult<()> {
     let compressed_blob_hash = match &outcome.output {
         Some(output) => {
             let hash = hash_bytes(output);
-            ctx.blobs.put(&hash, Box::pin(&output[..])).await?;
+            // `put` takes an owned `'static` reader, so the bytes are
+            // cloned into a `Cursor` instead of borrowed from `outcome`.
+            ctx.blobs
+                .put(&hash, Box::pin(std::io::Cursor::new(output.clone())))
+                .await?;
             Some(hash)
         }
         None => None,
@@ -249,12 +264,8 @@ async fn handle_compress(payload: Value, ctx: &JobCtx) -> AppResult<()> {
     // (FR-L2, NFR-R1). Only real compression work is logged; Off /
     // already-optimized outcomes are visible in the report itself.
     if !matches!(report.mode, CompressionMode::Off) {
-        let mut event = ActivityEvent::file_action(
-            &file.owner_id,
-            "file.compressed",
-            &file.id,
-            &file.name,
-        );
+        let mut event =
+            ActivityEvent::file_action(&file.owner_id, "file.compressed", &file.id, &file.name);
         event.actor_kind = ActorKind::System;
         event.actor_id = None;
         event.version_id = Some(payload.version_id.clone());
@@ -313,15 +324,13 @@ async fn handle_thumbnails(payload: Value, ctx: &JobCtx) -> AppResult<()> {
         return Ok(());
     }
     let timeout = Duration::from_secs(JOB_TIMEOUT_SECS_DEFAULT);
-    let thumbnails = tokio::time::timeout(
-        timeout,
-        run_blocking(move || generate_thumbnails(&bytes)),
-    )
-    .await
-    .map_err(|_| {
-        tracing::error!(file_id = %file.id, "thumbnails job timed out");
-        AppError::Internal
-    })??;
+    let thumbnails =
+        tokio::time::timeout(timeout, run_blocking(move || generate_thumbnails(&bytes)))
+            .await
+            .map_err(|_| {
+                tracing::error!(file_id = %file.id, "thumbnails job timed out");
+                AppError::Internal
+            })??;
     for (size_px, png_bytes) in thumbnails {
         store.put(&file.id, size_px, &png_bytes).await?;
     }
@@ -350,11 +359,7 @@ async fn read_blob_bytes(ctx: &JobCtx, blob_hash: &str, expected_size: u64) -> A
     if expected_size > COMPRESSION_MAX_INPUT_BYTES {
         return Err(AppError::PayloadTooLarge);
     }
-    let mut stream = ctx
-        .blobs
-        .get(blob_hash)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let mut stream = ctx.blobs.get(blob_hash).await?.ok_or(AppError::NotFound)?;
     let mut bytes = Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0));
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
@@ -367,31 +372,29 @@ async fn read_blob_bytes(ctx: &JobCtx, blob_hash: &str, expected_size: u64) -> A
 }
 
 async fn fetch_version(ctx: &JobCtx, version_id: &str) -> AppResult<Option<VersionRow>> {
-    Ok(sqlx::query_as(
-        "SELECT file_id, blob_hash, size_bytes FROM versions WHERE id = ?",
+    Ok(
+        sqlx::query_as("SELECT file_id, blob_hash, size_bytes FROM versions WHERE id = ?")
+            .bind(version_id)
+            .fetch_optional(ctx.db.pool())
+            .await?,
     )
-    .bind(version_id)
-    .fetch_optional(ctx.db.pool())
-    .await?)
 }
 
 async fn fetch_file(ctx: &JobCtx, file_id: &str) -> AppResult<Option<FileRow>> {
-    Ok(sqlx::query_as(
-        "SELECT id, owner_id, name, detected_mime FROM files WHERE id = ?",
+    Ok(
+        sqlx::query_as("SELECT id, owner_id, name, detected_mime FROM files WHERE id = ?")
+            .bind(file_id)
+            .fetch_optional(ctx.db.pool())
+            .await?,
     )
-    .bind(file_id)
-    .fetch_optional(ctx.db.pool())
-    .await?)
 }
 
 async fn fetch_user(ctx: &JobCtx, user_id: &str) -> AppResult<UserRow> {
-    sqlx::query_as(
-        "SELECT compression_preset, settings FROM users WHERE id = ?",
-    )
-    .bind(user_id)
-    .fetch_optional(ctx.db.pool())
-    .await?
-    .ok_or(AppError::NotFound)
+    sqlx::query_as("SELECT compression_preset, settings FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(ctx.db.pool())
+        .await?
+        .ok_or(AppError::NotFound)
 }
 
 /// [`JobHandler`] adapter for kind `compress`.
@@ -482,9 +485,8 @@ mod tests {
             .enable_all()
             .build()
             .expect("test runtime");
-        let config = Arc::new(
-            Config::from_map(&std::collections::HashMap::new()).expect("test config"),
-        );
+        let config =
+            Arc::new(Config::from_map(&std::collections::HashMap::new()).expect("test config"));
         let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:");
         let ctx = JobCtx::new(
             config,
@@ -500,9 +502,8 @@ mod tests {
 
     #[test]
     fn handler_kinds_match_the_queue_contract() {
-        let config = Arc::new(
-            Config::from_map(&std::collections::HashMap::new()).expect("test config"),
-        );
+        let config =
+            Arc::new(Config::from_map(&std::collections::HashMap::new()).expect("test config"));
         let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:");
         let ctx = JobCtx::new(
             config,
@@ -513,9 +514,6 @@ mod tests {
             CompressionJobHandler::new(ctx.clone()).kind(),
             JobKind::Compress
         );
-        assert_eq!(
-            ThumbnailJobHandler::new(ctx).kind(),
-            JobKind::Thumbnails
-        );
+        assert_eq!(ThumbnailJobHandler::new(ctx).kind(), JobKind::Thumbnails);
     }
 }

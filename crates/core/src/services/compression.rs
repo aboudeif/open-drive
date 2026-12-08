@@ -41,8 +41,8 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 
 use crate::config::{
     COMPRESSION_MIN_SAVING_PERCENT, GENERIC_COMPRESS_MIN_BYTES, JPEG_QUALITY_DEFAULT,
-    JPEG_QUALITY_MAX, JPEG_QUALITY_MAXIMUM_MIN, JPEG_QUALITY_MIN, PNG_OPTIMIZATION_DEFAULT,
-    PNG_OPTIMIZATION_MAX, PNG_OPTIMIZATION_MAXIMUM, PNG_OPTIMIZATION_MIN, ZSTD_LEVEL,
+    JPEG_QUALITY_MAX, JPEG_QUALITY_MIN, PNG_OPTIMIZATION_DEFAULT, PNG_OPTIMIZATION_MAX,
+    PNG_OPTIMIZATION_MIN, ZSTD_LEVEL,
 };
 use crate::db::now_epoch_ms;
 use crate::error::{AppError, AppResult};
@@ -76,6 +76,12 @@ struct GenericCompressionData {
     compressible_mime_types: Vec<String>,
     compressible_extensions: Vec<String>,
     skip_extensions: Vec<String>,
+    /// MIME types that are archives, already-compressed containers, or
+    /// encrypted payloads: zstd must never be applied to them (FR-C7,
+    /// FR-C15). The list is data, not code, because the set of archive
+    /// formats is a fact about file formats, not a tunable preset; it
+    /// lives in the data file with the other gating lists.
+    archive_mime_types: Vec<String>,
 }
 
 /// The parsed presets data file.
@@ -94,8 +100,20 @@ pub fn load_presets() -> AppResult<PresetsFile> {
             "compression.presets_version_mismatch",
         ));
     }
-    for name in ["off", "lossless", "balanced", "maximum"] {
-        if !file.presets.iter().any(|entry| entry.name == name) {
+    // The expected preset names come from the `CompressionPreset` enum
+    // (the single source of truth for preset names), never a re-listed
+    // literal array.
+    for preset in [
+        CompressionPreset::Off,
+        CompressionPreset::Lossless,
+        CompressionPreset::Balanced,
+        CompressionPreset::Maximum,
+    ] {
+        if !file
+            .presets
+            .iter()
+            .any(|entry| entry.name == preset.as_str())
+        {
             return Err(AppError::validation_failed(
                 "compression.presets_missing_preset",
             ));
@@ -103,25 +121,6 @@ pub fn load_presets() -> AppResult<PresetsFile> {
     }
     Ok(file)
 }
-
-/// MIME types that are archives, already-compressed containers, or
-/// encrypted payloads: zstd must never be applied to them (FR-C7, FR-C15).
-/// The list is code, not data, because it is a safety rule, not a tunable
-/// preset; the tunable allow-lists live in the data file.
-const ARCHIVE_MIME_TYPES: [&str; 12] = [
-    "application/zip",
-    "application/gzip",
-    "application/x-gzip",
-    "application/x-tar",
-    "application/x-7z-compressed",
-    "application/x-xz",
-    "application/x-bzip2",
-    "application/zstd",
-    "application/vnd.rar",
-    "application/x-rar-compressed",
-    "application/java-archive",
-    "application/x-compressed",
-];
 
 // ---------------------------------------------------------------------------
 // Preset names and resolved settings
@@ -183,10 +182,7 @@ pub fn parse_user_settings(settings_json: Option<&str>) -> AppResult<UserCompres
         return Ok(UserCompressionSettings::default());
     }
     let value: Value = serde_json::from_str(raw)?;
-    let target = value
-        .get("compression")
-        .cloned()
-        .unwrap_or(value);
+    let target = value.get("compression").cloned().unwrap_or(value);
     Ok(serde_json::from_value(target).unwrap_or_default())
 }
 
@@ -206,10 +202,7 @@ pub struct ResolvedPreset {
 }
 
 /// Resolve a preset name + user settings into concrete values.
-pub fn resolve_preset(
-    preset_name: &str,
-    settings_json: Option<&str>,
-) -> AppResult<ResolvedPreset> {
+pub fn resolve_preset(preset_name: &str, settings_json: Option<&str>) -> AppResult<ResolvedPreset> {
     let preset = CompressionPreset::from_str(preset_name)?;
     let file = load_presets()?;
     let entry = file
@@ -431,13 +424,14 @@ pub fn decide_zstd(
     let extension = extension.map(|ext| ext.trim_start_matches('.').to_ascii_lowercase());
     if let Some(mime) = detected_mime {
         let mime = mime.to_ascii_lowercase();
-        if mime.starts_with("image/")
-            || mime.starts_with("audio/")
-            || mime.starts_with("video/")
-        {
+        if mime.starts_with("image/") || mime.starts_with("audio/") || mime.starts_with("video/") {
             return Ok(false);
         }
-        if ARCHIVE_MIME_TYPES.contains(&mime.as_str()) {
+        if data
+            .archive_mime_types
+            .iter()
+            .any(|archive| archive == &mime)
+        {
             return Ok(false);
         }
         if let Some(ext) = &extension {
@@ -645,9 +639,10 @@ pub fn check_image_limits(width: u32, height: u32) -> AppResult<()> {
 /// Decode image bytes after enforcing the pixel/byte limits from the
 /// header only (never decode first and check later).
 fn decode_image_checked(bytes: &[u8]) -> AppResult<image::DynamicImage> {
-    let reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(map_image_error)?;
+    // `with_guessed_format` returns `io::Result` (not `ImageResult`),
+    // so its error converts through `From<std::io::Error>` instead of
+    // the image-error mapper.
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let (width, height) = reader.into_dimensions().map_err(map_image_error)?;
     check_image_limits(width, height)?;
     image::load_from_memory(bytes).map_err(map_image_error)
@@ -682,7 +677,6 @@ fn encode_jpeg_mozjpeg(
     encoder.set_quality(f32::from(quality));
     encoder.set_progressive_mode();
     encoder.set_optimize_scans(true);
-    encoder.set_mem_dest();
     for (index, component) in encoder.components_mut().iter_mut().enumerate() {
         let factor = if index == 0 {
             JPEG_LUMA_SUBSAMPLE
@@ -692,11 +686,18 @@ fn encode_jpeg_mozjpeg(
         component.h_samp_factor = factor;
         component.v_samp_factor = factor;
     }
-    encoder.start_compress();
+    // mozjpeg 0.10 takes the output writer in `start_compress`
+    // (there is no `set_mem_dest` / `data_to_vec` any more); markers
+    // and scanlines live on the started compressor, and `finish`
+    // returns the writer holding the encoded bytes.
+    let mut started = encoder.start_compress(Vec::new())?;
     if let Some(exif) = exif_app1 {
-        encoder.write_marker(Marker::APP1, exif);
+        started.write_marker(Marker::APP(1), exif);
     }
     if let Some(profile) = icc_profile {
+        // ICC profiles are re-embedded as APP2 segments with 1-based
+        // chunk numbers, matching what this codebase's extractor
+        // expects (see `extract_icc_profile`).
         let total_chunks = profile
             .chunks(ICC_CHUNK_DATA_LEN)
             .count()
@@ -710,18 +711,12 @@ fn encode_jpeg_mozjpeg(
             segment.push((index + 1) as u8);
             segment.push(total_chunks as u8);
             segment.extend_from_slice(chunk);
-            encoder.write_marker(Marker::APP2, &segment);
+            started.write_marker(Marker::APP(2), &segment);
         }
     }
-    if !encoder.write_scanlines(rgb) {
-        return Err(AppError::Internal);
-    }
-    encoder.finish_compress();
-    let output = encoder.data_to_vec().map_err(|()| {
-        tracing::error!("mozjpeg produced no output buffer");
-        AppError::Internal
-    })?;
-    Ok(output.to_vec())
+    started.write_scanlines(rgb)?;
+    let output = started.finish()?;
+    Ok(output)
 }
 
 /// Lossless-only JPEG (FR-C3): keep the file byte-identical.
@@ -815,7 +810,7 @@ impl TargetImageFormat {
 /// quality setting. This function always fails closed; if lossy WebP is
 /// ever needed, use the `webp` crate (libwebp bindings) with a test
 /// asserting the lossy output chunk type (VP8 vs VP8L).
-pub fn encode_webp_lossy(_bytes: &[u8], _quality: u8) -> AppResult<Vec<u8>> {
+pub fn encode_webp_lossy(_bytes: &[u8], _quality: u8) -> AppResult<CompressedOutcome> {
     Err(AppError::validation_failed(
         "compression.webp_lossy_unsupported",
     ))
@@ -939,14 +934,12 @@ pub fn compress_bytes(
     };
     if let Some(format) = TargetImageFormat::from_mime(mime) {
         return match format {
-            TargetImageFormat::Webp | TargetImageFormat::Avif => {
-                Ok(CompressedOutcome::kept_as_is(
-                    CompressionMode::Off,
-                    None,
-                    None,
-                    "compression.note.format_stored_as_is",
-                ))
-            }
+            TargetImageFormat::Webp | TargetImageFormat::Avif => Ok(CompressedOutcome::kept_as_is(
+                CompressionMode::Off,
+                None,
+                None,
+                "compression.note.format_stored_as_is",
+            )),
             _ => encode_image(input, format, settings),
         };
     }
@@ -1035,17 +1028,16 @@ const REPORT_COLUMNS: &str = "file_id, version_id, preset, quality, png_level, \
     metadata_stripped, icc_preserved, summary_key, details";
 
 /// Fetch the latest compression report for a file, if any.
-pub async fn find_report(
-    pool: &SqlitePool,
-    file_id: &str,
-) -> AppResult<Option<CompressionReport>> {
-    let row: Option<CompressionReportRow> = sqlx::query_as(&format!(
-        "SELECT {REPORT_COLUMNS} FROM compression_reports \
-         WHERE file_id = ? ORDER BY created_at DESC, version_id DESC LIMIT 1"
-    ))
-    .bind(file_id)
-    .fetch_optional(pool)
-    .await?;
+pub async fn find_report(pool: &SqlitePool, file_id: &str) -> AppResult<Option<CompressionReport>> {
+    // Built with `QueryBuilder` (not `format!`): the column list is a
+    // static fragment and the value is a bound parameter, so no
+    // string-concatenated SQL ever reaches the driver.
+    let mut builder = sqlx::QueryBuilder::new("SELECT ");
+    builder.push(REPORT_COLUMNS);
+    builder.push(" FROM compression_reports WHERE file_id = ");
+    builder.push_bind(file_id);
+    builder.push(" ORDER BY created_at DESC, version_id DESC LIMIT 1");
+    let row: Option<CompressionReportRow> = builder.build_query_as().fetch_optional(pool).await?;
     row.map(CompressionReportRow::into_report).transpose()
 }
 
@@ -1055,14 +1047,13 @@ pub async fn find_report_for_version(
     file_id: &str,
     version_id: &str,
 ) -> AppResult<Option<CompressionReport>> {
-    let row: Option<CompressionReportRow> = sqlx::query_as(&format!(
-        "SELECT {REPORT_COLUMNS} FROM compression_reports \
-         WHERE file_id = ? AND version_id = ?"
-    ))
-    .bind(file_id)
-    .bind(version_id)
-    .fetch_optional(pool)
-    .await?;
+    let mut builder = sqlx::QueryBuilder::new("SELECT ");
+    builder.push(REPORT_COLUMNS);
+    builder.push(" FROM compression_reports WHERE file_id = ");
+    builder.push_bind(file_id);
+    builder.push(" AND version_id = ");
+    builder.push_bind(version_id);
+    let row: Option<CompressionReportRow> = builder.build_query_as().fetch_optional(pool).await?;
     row.map(CompressionReportRow::into_report).transpose()
 }
 
@@ -1124,6 +1115,7 @@ pub async fn store_report(pool: &SqlitePool, report: &CompressionReport) -> AppR
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{JPEG_QUALITY_MAXIMUM_MIN, PNG_OPTIMIZATION_MAXIMUM};
 
     /// Test-only image width in pixels.
     const TEST_IMAGE_WIDTH: u32 = 32;
@@ -1163,10 +1155,7 @@ mod tests {
         let dynamic = image::DynamicImage::ImageRgb8(image);
         let mut buf = Cursor::new(Vec::new());
         dynamic
-            .write_to(
-                &mut buf,
-                image::ImageFormat::Jpeg,
-            )
+            .write_to(&mut buf, image::ImageFormat::Jpeg)
             .expect("fixture JPEG must encode");
         buf.into_inner()
     }
@@ -1309,12 +1298,14 @@ mod tests {
         // A text file wearing an archive extension fails closed.
         assert!(!decide_zstd(Some("text/plain"), Some("zip"), 2048).expect("gate"));
         // Tiny inputs are never worth a zstd frame.
-        assert!(!decide_zstd(
-            Some("text/plain"),
-            Some("txt"),
-            GENERIC_COMPRESS_MIN_BYTES - 1
-        )
-        .expect("gate"));
+        assert!(
+            !decide_zstd(
+                Some("text/plain"),
+                Some("txt"),
+                GENERIC_COMPRESS_MIN_BYTES - 1
+            )
+            .expect("gate")
+        );
         // No mime and no extension fails closed.
         assert!(!decide_zstd(None, None, 2048).expect("gate"));
     }
@@ -1322,7 +1313,8 @@ mod tests {
     #[test]
     fn zstd_round_trips_losslessly() {
         let input = b"open-drive compresses text losslessly, \
-            and the same sentence repeats ".repeat(64);
+            and the same sentence repeats "
+            .repeat(64);
         let compressed = compress_generic(&input).expect("zstd compress");
         assert!(compressed.len() < input.len());
         let restored = decompress_generic(&compressed).expect("zstd decompress");
@@ -1367,7 +1359,14 @@ mod tests {
             .expect("lossless jpeg");
         assert_eq!(outcome.mode, CompressionMode::Lossless);
         assert!(outcome.output.is_none());
-        let report = build_report("file-1", "version-1", &settings, jpeg.len() as u64, &outcome, None);
+        let report = build_report(
+            "file-1",
+            "version-1",
+            &settings,
+            jpeg.len() as u64,
+            &outcome,
+            None,
+        );
         assert_eq!(report.compressed_size_bytes, jpeg.len() as u64);
         assert_eq!(report.saving_percent(), Some(0.0));
         assert_eq!(
@@ -1375,10 +1374,7 @@ mod tests {
             serde_json::json!("compression.note.jpeg_lossless_passthrough")
         );
         // The passthrough helper itself is byte-identical.
-        assert_eq!(
-            encode_jpeg_lossless(&jpeg).expect("passthrough"),
-            jpeg
-        );
+        assert_eq!(encode_jpeg_lossless(&jpeg).expect("passthrough"), jpeg);
     }
 
     #[test]
@@ -1410,12 +1406,22 @@ mod tests {
     #[test]
     fn webp_and_avif_uploads_are_stored_as_is() {
         let bytes = vec![0u8; 2048];
-        let outcome = compress_bytes(&bytes, Some("image/webp"), Some("webp"), &balanced_settings())
-            .expect("webp stored as-is");
+        let outcome = compress_bytes(
+            &bytes,
+            Some("image/webp"),
+            Some("webp"),
+            &balanced_settings(),
+        )
+        .expect("webp stored as-is");
         assert_eq!(outcome.mode, CompressionMode::Off);
         assert!(outcome.output.is_none());
-        let outcome = compress_bytes(&bytes, Some("image/avif"), Some("avif"), &balanced_settings())
-            .expect("avif stored as-is");
+        let outcome = compress_bytes(
+            &bytes,
+            Some("image/avif"),
+            Some("avif"),
+            &balanced_settings(),
+        )
+        .expect("avif stored as-is");
         assert_eq!(outcome.mode, CompressionMode::Off);
     }
 

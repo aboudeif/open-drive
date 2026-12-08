@@ -10,12 +10,11 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{ApiError, SearchResult, search, sleep_ms};
 use crate::constants::SEARCH_DEBOUNCE_MS;
-use crate::i18n::{tr, tr_params, use_locale};
+use crate::i18n::{tr, tr_params};
 
 /// Search page.
 #[component]
 pub fn SearchPage() -> impl IntoView {
-    let locale = use_locale();
     let query: RwSignal<String> = RwSignal::new(String::new());
     let results: RwSignal<Vec<SearchResult>> = RwSignal::new(Vec::new());
     let next_token: RwSignal<Option<String>> = RwSignal::new(None);
@@ -24,25 +23,27 @@ pub fn SearchPage() -> impl IntoView {
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let generation: RwSignal<u64> = RwSignal::new(0);
 
-    let run_search = std::rc::Rc::new(move |query_text: String, token: Option<String>, reset: bool| {
-        searching.set(true);
-        spawn_local(async move {
-            match search(&query_text, token.as_deref()).await {
-                Ok(list) => {
-                    error.set(None);
-                    next_token.set(list.next_page_token);
-                    if reset {
-                        results.set(list.items);
-                    } else {
-                        results.update(|current| current.extend(list.items));
+    let run_search = std::rc::Rc::new(
+        move |query_text: String, token: Option<String>, reset: bool| {
+            searching.set(true);
+            spawn_local(async move {
+                match search(&query_text, token.as_deref()).await {
+                    Ok(list) => {
+                        error.set(None);
+                        next_token.set(list.next_page_token);
+                        if reset {
+                            results.set(list.items);
+                        } else {
+                            results.update(|current| current.extend(list.items));
+                        }
+                        searched.set(true);
                     }
-                    searched.set(true);
+                    Err(err) => error.set(Some(err)),
                 }
-                Err(err) => error.set(Some(err)),
-            }
-            searching.set(false);
-        });
-    });
+                searching.set(false);
+            });
+        },
+    );
 
     let on_input = move |ev: leptos::ev::Event| {
         let value = event_target_value(&ev);
@@ -88,7 +89,7 @@ pub fn SearchPage() -> impl IntoView {
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
             <Show
@@ -101,7 +102,6 @@ pub fn SearchPage() -> impl IntoView {
                 <p>
                     {move || tr_params(
                         "search.results",
-                        locale.get(),
                         &[("count", &results.get().len().to_string())],
                     )}
                 </p>

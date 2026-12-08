@@ -29,7 +29,7 @@ pub fn Nav() -> impl IntoView {
     view! {
         <header class="app-header">
             <nav class="nav" aria-label=move || tr("nav.label")>
-                <A href="/" class="brand">{move || tr("app.title")}</A>
+                <A href="/" attr:class="brand">{move || tr("app.title")}</A>
                 <ul class="nav-links">
                     <li><A href="/files">{move || tr("nav.files")}</A></li>
                     <li><A href="/images">{move || tr("nav.images")}</A></li>
@@ -56,7 +56,7 @@ pub fn Nav() -> impl IntoView {
                     <Show
                         when=move || session.get().is_some()
                         fallback=|| view! {
-                            <A href="/login" class="btn">{move || tr("nav.login")}</A>
+                            <A href="/login" attr:class="btn">{move || tr("nav.login")}</A>
                         }
                     >
                         <span class="session-email">

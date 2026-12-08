@@ -16,25 +16,26 @@ use crate::api::{
     post_comment, post_reply, use_session,
 };
 use crate::constants::COMMENT_MAX_CHARS;
-use crate::i18n::{tr, use_locale};
+use crate::i18n::tr;
 
 /// Comments panel for one file.
 #[component]
 pub fn CommentsPanel(file_id: String) -> impl IntoView {
-    let locale = use_locale();
     let session = use_session();
     let comments: RwSignal<Vec<Comment>> = RwSignal::new(Vec::new());
-    /// Ids newer than the read marker, in list order (FR-M5). Computed
-    /// at load: everything after `last_read_comment_id`, or everything
-    /// when no marker exists yet.
+    // Ids newer than the read marker, in list order (FR-M5). Computed
+    // at load: everything after `last_read_comment_id`, or everything
+    // when no marker exists yet.
     let unread_ids: RwSignal<Vec<String>> = RwSignal::new(Vec::new());
     let new_body: RwSignal<String> = RwSignal::new(String::new());
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let file_id_for_load = file_id.clone();
 
-    // `Rc` so the initial call, the submit handler and every thread's
-    // `on_changed` can each own a handle to the same loader.
-    let load = std::rc::Rc::new(move || {
+    // `Callback` (Copy, `Send + Sync`) so the initial call, the submit
+    // handler and every thread's `on_changed` can each own a handle to
+    // the same loader, and the loader converts into the `Callback<()>`
+    // `on_changed` prop with no `Rc` in the view's children closure.
+    let load: Callback<()> = Callback::new(move || {
         let file_id = file_id_for_load.clone();
         spawn_local(async move {
             match list_comments(&file_id).await {
@@ -48,8 +49,11 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
                             let _ = mark_comments_read(&file_id, &newest_id).await;
                         });
                     }
-                    let ids: Vec<String> =
-                        response.comments.iter().map(|comment| comment.id.clone()).collect();
+                    let ids: Vec<String> = response
+                        .comments
+                        .iter()
+                        .map(|comment| comment.id.clone())
+                        .collect();
                     let unread: Vec<String> = match &response.last_read_comment_id {
                         None => ids,
                         Some(last) => match ids.iter().position(|id| id == last) {
@@ -64,10 +68,12 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
             }
         });
     });
-    load();
+    load.run(());
 
-    let load_for_submit = load.clone();
-    let submit = move |_| {
+    // `Callback` for the same reason as `load` above: the submit
+    // button sits inside the panel view, whose children closure must
+    // stay `Fn`, so the handler owns a `Copy` handle, not the closure.
+    let submit = Callback::new(move |_| {
         let body = new_body.get();
         if body.trim().is_empty() || body.chars().count() > COMMENT_MAX_CHARS {
             error.set(Some(ApiError {
@@ -82,12 +88,12 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
                 Ok(_) => {
                     new_body.set(String::new());
                     error.set(None);
-                    load_for_submit();
+                    load.run(());
                 }
                 Err(err) => error.set(Some(err)),
             }
         });
-    };
+    });
 
     let remaining = move || COMMENT_MAX_CHARS.saturating_sub(new_body.get().chars().count());
     let my_id = move || session.get().map(|user| user.id);
@@ -101,7 +107,7 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
             >
                 <ul class="comment-threads">
                     <For
-                        each=move || comments.get().into_iter().filter(|comment| comment.parent_comment_id.is_none()).collect::<Vec<Comment>>()
+                        each={move || comments.get().into_iter().filter(|comment| comment.parent_comment_id.is_none()).collect::<Vec<Comment>>()}
                         key=|comment| comment.id.clone()
                         let:thread
                     >
@@ -111,10 +117,7 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
                             unread_ids=unread_ids
                             my_id=my_id()
                             file_id=file_id.clone()
-                            on_changed={
-                                let reload = load.clone();
-                                move || reload()
-                            }
+                            on_changed=load
                         />
                     </For>
                 </ul>
@@ -132,13 +135,13 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
                 <p class="hint">
                     {move || tr("comments.mention_hint")} " · " {remaining()} " / " {COMMENT_MAX_CHARS}
                 </p>
-                <button type="button" class="btn btn-primary" data-testid="comment-submit" on:click=submit>
+                <button type="button" class="btn btn-primary" data-testid="comment-submit" on:click=move |_| submit.run(())>
                     {move || tr("comments.send")}
                 </button>
             </div>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
         </section>
@@ -167,7 +170,10 @@ fn CommentThread(
     let is_resolved = thread.resolved;
     let thread_for_view = thread.clone();
 
-    let submit_reply = move |_| {
+    // `Callback` (Copy, `Send + Sync`) for the same reason as the
+    // resolve action below: the reply button sits inside a `Show`,
+    // whose children closure must stay `Fn`.
+    let submit_reply = Callback::new(move |_| {
         let body = reply_body.get();
         if body.trim().is_empty() || body.chars().count() > COMMENT_MAX_CHARS {
             return;
@@ -185,9 +191,14 @@ fn CommentThread(
                 on_changed.run(());
             }
         });
-    };
+    });
 
-    let resolve = std::rc::Rc::new(move |action: &'static str| {
+    // One `Callback` for both actions (`Callback` is `Copy`, so each
+    // button handler owns its own handle). The previous `Rc` closure
+    // made the thread view's children closure neither `Fn` (each
+    // handler moved the `Rc` out of it) nor `Send`/`Sync` (`Rc` is
+    // neither), which Leptos 0.8 requires of component children.
+    let resolve_action: Callback<&'static str> = Callback::new(move |action: &'static str| {
         let file_id = file_id_for_resolve.clone();
         let thread_id = thread_id_for_resolve.clone();
         let on_changed = on_changed;
@@ -200,14 +211,15 @@ fn CommentThread(
             }
         });
     });
-    let resolve_action = resolve.clone();
-    let reopen_action = resolve.clone();
+    let reopen_action = resolve_action;
 
     let replies = move || {
         comments
             .get()
             .into_iter()
-            .filter(|comment| comment.parent_comment_id.as_deref() == Some(thread_for_replies.id.as_str()))
+            .filter(|comment| {
+                comment.parent_comment_id.as_deref() == Some(thread_for_replies.id.as_str())
+            })
             .collect::<Vec<Comment>>()
     };
     view! {
@@ -243,7 +255,7 @@ fn CommentThread(
                     type="button"
                     class="btn"
                     data-testid="comment-resolve"
-                    on:click=move |_| resolve_action("resolve")
+                    on:click=move |_| resolve_action.run("resolve")
                 >{move || tr("comments.resolve")}</button>
             </Show>
             <Show when=move || is_resolved fallback=|| view! { <></> }>
@@ -251,7 +263,7 @@ fn CommentThread(
                     type="button"
                     class="btn"
                     data-testid="comment-reopen"
-                    on:click=move |_| reopen_action("reopen")
+                    on:click=move |_| reopen_action.run("reopen")
                 >{move || tr("comments.reopen")}</button>
             </Show>
             <Show when=move || replying.get() fallback=|| view! { <></> }>
@@ -265,7 +277,7 @@ fn CommentThread(
                             on:input=move |ev| reply_body.set(event_target_value(&ev))
                         />
                     </label>
-                    <button type="button" class="btn btn-primary" data-testid="comment-reply-submit" on:click=submit_reply>
+                    <button type="button" class="btn btn-primary" data-testid="comment-reply-submit" on:click=move |_| submit_reply.run(())>
                         {move || tr("comments.send")}
                     </button>
                     <button type="button" class="btn" on:click=move |_| replying.set(false)>
@@ -287,10 +299,8 @@ fn CommentRow(
     unread_ids: RwSignal<Vec<String>>,
     #[prop(into)] on_changed: Callback<()>,
 ) -> impl IntoView {
-    let locale = use_locale();
     let editing: RwSignal<bool> = RwSignal::new(false);
-    let edit_body: RwSignal<String> =
-        RwSignal::new(comment.body.clone().unwrap_or_default());
+    let edit_body: RwSignal<String> = RwSignal::new(comment.body.clone().unwrap_or_default());
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let is_author = my_id.as_deref() == Some(comment.author_id.as_str());
     let is_deleted = comment.deleted;
@@ -389,7 +399,7 @@ fn CommentRow(
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
         </div>

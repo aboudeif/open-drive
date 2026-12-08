@@ -9,12 +9,11 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{ApiError, login, register, use_session};
 use crate::constants::PASSWORD_MAX_CHARS;
-use crate::i18n::{tr, use_locale};
+use crate::i18n::tr;
 
 /// Login page.
 #[component]
 pub fn LoginPage() -> impl IntoView {
-    let locale = use_locale();
     let session = use_session();
     let navigate = use_navigate();
     let email: RwSignal<String> = RwSignal::new(String::new());
@@ -75,7 +74,7 @@ pub fn LoginPage() -> impl IntoView {
             </p>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
         </main>
@@ -85,7 +84,6 @@ pub fn LoginPage() -> impl IntoView {
 /// Registration page.
 #[component]
 pub fn RegisterPage() -> impl IntoView {
-    let locale = use_locale();
     let session = use_session();
     let navigate = use_navigate();
     let email: RwSignal<String> = RwSignal::new(String::new());
@@ -159,7 +157,7 @@ pub fn RegisterPage() -> impl IntoView {
             </p>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
         </main>

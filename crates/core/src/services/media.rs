@@ -28,9 +28,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::calendar::days_from_civil;
 use crate::config::{
     IMAGE_BYTES_PER_PIXEL_RGBA, MAX_DECODED_BYTES, MAX_IMAGE_PIXELS, MEDIA_SNIFF_BYTES,
-    THUMBNAIL_DIR_NAME, THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX,
+    MILLIS_PER_SECOND, SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MINUTE, THUMBNAIL_DIR_NAME,
+    THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX,
 };
 use crate::error::{AppError, AppResult};
 
@@ -243,18 +245,13 @@ pub fn parse_exif_datetime(text: &str) -> Option<i64> {
         return None;
     }
     let days = days_from_civil(year, month, day);
-    let seconds = days * SECONDS_PER_DAY + hour * SECONDS_PER_HOUR + minute * SECONDS_PER_MINUTE + second;
+    let seconds = days * SECS_PER_DAY as i64
+        + hour * SECS_PER_HOUR as i64
+        + minute * SECS_PER_MINUTE as i64
+        + second;
     Some(seconds * MILLIS_PER_SECOND)
 }
 
-/// Seconds in one day.
-const SECONDS_PER_DAY: i64 = 86_400;
-/// Seconds in one hour.
-const SECONDS_PER_HOUR: i64 = 3_600;
-/// Seconds in one minute.
-const SECONDS_PER_MINUTE: i64 = 60;
-/// Milliseconds in one second.
-const MILLIS_PER_SECOND: i64 = 1_000;
 /// Largest valid hour (23).
 const MAX_HOUR: i64 = 23;
 /// Largest valid minute (59).
@@ -262,35 +259,25 @@ const MAX_MINUTE: i64 = 59;
 /// Largest valid second (60: a leap second).
 const MAX_SECOND: i64 = 60;
 
-/// Days from 1970-01-01 to a civil date (Howard Hinnant's algorithm).
-/// Seconds in a day / hour / minute are the literal constants of the
-/// algorithm itself, documented here, not business tunables.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    const DAYS_PER_ERA: i64 = 146_097;
-    const DAYS_PER_YEAR: i64 = 365;
-    const DAYS_OFFSET: i64 = 719_468;
-    let year_adj = if month <= 2 { year - 1 } else { year };
-    let era = if year_adj >= 0 {
-        year_adj
-    } else {
-        year_adj - 399
-    } / 400;
-    let year_of_era = year_adj - era * 400;
-    let month_prime = (month + 9) % 12;
-    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
-    let day_of_era =
-        year_of_era * DAYS_PER_YEAR + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * DAYS_PER_ERA + day_of_era - DAYS_OFFSET
-}
-
 /// Audio tags + duration, read-only (`lofty`). Any parse failure yields
 /// empty metadata; a corrupt audio file must not fail its upload.
 pub fn extract_audio_metadata(bytes: &[u8]) -> FileMetadata {
+    use lofty::file::{AudioFile, TaggedFileExt};
     use lofty::tag::Accessor;
     let mut metadata = FileMetadata::default();
-    let mut cursor = Cursor::new(bytes);
-    let tagged = match lofty::read_from(&mut cursor) {
-        Ok(tagged) => tagged,
+    let cursor = Cursor::new(bytes);
+    // lofty 0.26 reads from a `Probe`, not from a bare reader:
+    // `guess_file_type` identifies the container, `read` parses it.
+    // Either failure yields empty metadata, as before.
+    let mut probe = lofty::Probe::new(cursor);
+    let tagged = match probe.guess_file_type() {
+        Ok(probe) => match probe.read() {
+            Ok(tagged) => tagged,
+            Err(err) => {
+                tracing::debug!(error = %err, "no usable audio metadata");
+                return metadata;
+            }
+        },
         Err(err) => {
             tracing::debug!(error = %err, "no usable audio metadata");
             return metadata;
@@ -371,10 +358,7 @@ impl ThumbnailStore {
         {
             return Err(AppError::validation_failed("media.invalid_file_id"));
         }
-        Ok(self
-            .root
-            .join(file_id)
-            .join(format!("{size_px}.png")))
+        Ok(self.root.join(file_id).join(format!("{size_px}.png")))
     }
 
     /// Store one thumbnail's PNG bytes (atomic rename via a temp file,
@@ -429,9 +413,10 @@ impl ThumbnailStore {
 /// inside a `long_edge_px` square, preserving aspect ratio. CPU work:
 /// call from `spawn_blocking`, never on the async runtime (FR-C8).
 pub fn generate_thumbnail_png(bytes: &[u8], long_edge_px: u32) -> AppResult<Vec<u8>> {
-    let reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(map_image_error)?;
+    // `with_guessed_format` returns `io::Result` (not `ImageResult`),
+    // so its error converts through `From<std::io::Error>` instead of
+    // the image-error mapper.
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let (width, height) = reader.into_dimensions().map_err(map_image_error)?;
     check_thumbnail_limits(width, height)?;
     let image = image::load_from_memory(bytes).map_err(map_image_error)?;
@@ -599,10 +584,7 @@ mod tests {
 
     #[test]
     fn exif_datetime_parses_to_known_epoch_values() {
-        assert_eq!(
-            parse_exif_datetime("1970:01:01 00:00:00"),
-            Some(0)
-        );
+        assert_eq!(parse_exif_datetime("1970:01:01 00:00:00"), Some(0));
         assert_eq!(
             parse_exif_datetime(EXIF_YEAR_2000),
             Some(YEAR_2000_EPOCH_MS)
@@ -619,7 +601,10 @@ mod tests {
         assert_eq!(metadata.artist, None);
         assert_eq!(metadata.title, None);
         if let Some(duration) = metadata.duration_secs {
-            assert!((duration - 1.0).abs() < 0.1, "duration {duration} should be ~1s");
+            assert!(
+                (duration - 1.0).abs() < 0.1,
+                "duration {duration} should be ~1s"
+            );
         }
     }
 

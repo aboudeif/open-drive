@@ -14,17 +14,17 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use axum::Router;
 use open_drive::routes::auth::test_auth_middleware;
 use open_drive::routes::files::routes as files_routes;
 use open_drive::routes::tus::routes as tus_routes;
 use open_drive::state::AppState;
 use open_drive_core::config::Config;
-use open_drive_core::db::{now_epoch_ms, Db};
+use open_drive_core::db::{Db, now_epoch_ms};
 use open_drive_core::storage::LocalBlobStore;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const OWNER_ID: &str = "user-owner";
@@ -132,7 +132,11 @@ async fn call_raw(
         None => Body::empty(),
     };
     let request = builder.body(request_body).expect("build request");
-    let response = app.clone().oneshot(request).await.expect("app must respond");
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("app must respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -155,9 +159,7 @@ async fn call_multipart(
     let mut body: Vec<u8> = Vec::new();
     if let Some(parent) = parent_id {
         body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-        body.extend_from_slice(
-            b"Content-Disposition: form-data; name=\"parent_id\"\r\n\r\n",
-        );
+        body.extend_from_slice(b"Content-Disposition: form-data; name=\"parent_id\"\r\n\r\n");
         body.extend_from_slice(parent.as_bytes());
         body.extend_from_slice(b"\r\n");
     }
@@ -179,7 +181,11 @@ async fn call_multipart(
         )
         .body(Body::from(body))
         .expect("build request");
-    let response = app.clone().oneshot(request).await.expect("app must respond");
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("app must respond");
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
@@ -226,7 +232,11 @@ async fn folders_nest_and_bad_names_are_rejected() {
             Some(json!({"kind": "folder", "name": bad, "parent_id": top_id})),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "name {bad:?} must fail");
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "name {bad:?} must fail"
+        );
     }
     // Another user's folder is invisible.
     seed_user(&app.db, OTHER_ID).await;
@@ -250,7 +260,8 @@ async fn multipart_upload_download_and_range() {
     let app = test_app().await;
     seed_user(&app.db, OWNER_ID).await;
     let content = b"range-test contents, seekable";
-    let (status, file) = call_multipart(&app.app, "/v1/files", OWNER_ID, "hello.txt", content, None).await;
+    let (status, file) =
+        call_multipart(&app.app, "/v1/files", OWNER_ID, "hello.txt", content, None).await;
     assert_eq!(status, StatusCode::CREATED);
     let file_id = file["id"].as_str().expect("file id").to_string();
     assert_eq!(file["current_version"], 1);
@@ -369,7 +380,9 @@ async fn listings_paginate_with_cursors_without_dupes() {
         for item in page["items"].as_array().expect("items") {
             seen.push(item["id"].as_str().expect("id").to_string());
         }
-        token = page["next_page_token"].as_str().map(|value| value.to_string());
+        token = page["next_page_token"]
+            .as_str()
+            .map(|value| value.to_string());
         if token.is_none() {
             break;
         }
@@ -470,7 +483,13 @@ async fn overwrite_versions_dedup_and_stale_rename_is_409() {
     // wins, the other is a 409 (no silent last-write-wins).
     let uri = format!("/v1/files/{file_id}");
     let body = json!({"name": "race.txt", "base_version": 2});
-    let first_call = call_json(&app.app, Method::PATCH, &uri, Some(OWNER_ID), Some(body.clone()));
+    let first_call = call_json(
+        &app.app,
+        Method::PATCH,
+        &uri,
+        Some(OWNER_ID),
+        Some(body.clone()),
+    );
     let second_call = call_json(&app.app, Method::PATCH, &uri, Some(OWNER_ID), Some(body));
     let (first_result, second_result) = tokio::join!(first_call, second_call);
     let mut statuses = [first_result.0, second_result.0];

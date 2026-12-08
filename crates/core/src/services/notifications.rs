@@ -145,13 +145,13 @@ pub async fn list_notifications(
     }
     query.push(" ORDER BY created_at DESC, id DESC LIMIT ");
     query.push_bind(i64::from(page_size) + 1);
-    let rows: Vec<NotificationRow> = query
-        .build_query_as()
-        .fetch_all(db.pool())
-        .await?;
+    let rows: Vec<NotificationRow> = query.build_query_as().fetch_all(db.pool()).await?;
     let has_more = rows.len() > page_size as usize;
-    let items: Vec<NotificationView> =
-        rows.into_iter().take(page_size as usize).map(NotificationRow::into_view).collect();
+    let items: Vec<NotificationView> = rows
+        .into_iter()
+        .take(page_size as usize)
+        .map(NotificationRow::into_view)
+        .collect();
     let next_page_token = if has_more {
         items.last().map(|last| {
             Cursor {
@@ -171,12 +171,11 @@ pub async fn list_notifications(
 
 /// Number of unread notifications for a user.
 pub async fn unread_count(db: &Db, user_id: &str) -> AppResult<i64> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0",
-    )
-    .bind(user_id)
-    .fetch_one(db.pool())
-    .await?;
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0")
+            .bind(user_id)
+            .fetch_one(db.pool())
+            .await?;
     Ok(count)
 }
 
@@ -197,13 +196,12 @@ pub async fn mark_notification_read(
     .rows_affected();
     if affected == 0 {
         // Distinguish "already read" (fine, idempotent) from "not yours".
-        let exists: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM notifications WHERE id = ? AND user_id = ?",
-        )
-        .bind(notification_id)
-        .bind(user_id)
-        .fetch_one(db.pool())
-        .await?;
+        let exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM notifications WHERE id = ? AND user_id = ?")
+                .bind(notification_id)
+                .bind(user_id)
+                .fetch_one(db.pool())
+                .await?;
         if exists == 0 {
             return Err(AppError::NotFound);
         }
@@ -213,11 +211,12 @@ pub async fn mark_notification_read(
 
 /// Mark all of the caller's notifications read.
 pub async fn mark_all_read(db: &Db, user_id: &str) -> AppResult<u64> {
-    let affected = sqlx::query("UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0")
-        .bind(user_id)
-        .execute(db.pool())
-        .await?
-        .rows_affected();
+    let affected =
+        sqlx::query("UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0")
+            .bind(user_id)
+            .execute(db.pool())
+            .await?
+            .rows_affected();
     Ok(affected)
 }
 

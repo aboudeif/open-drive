@@ -239,7 +239,8 @@ async fn resolve_mention_targets(
         .await?;
         if let Some(user_id) = found {
             // Access check only: a mention never grants access (FR-M2).
-            let is_owner = super::file_owner_id(db, file_id).await?.as_deref() == Some(user_id.as_str());
+            let is_owner =
+                super::file_owner_id(db, file_id).await?.as_deref() == Some(user_id.as_str());
             let is_admin = super::user_is_admin(db, &user_id).await?;
             if (is_owner || is_admin) && !targets.contains(&user_id) {
                 targets.push(user_id);
@@ -378,7 +379,14 @@ pub async fn create_comment(
         now_ms,
     )
     .await?;
-    store_mentions(&mut tx, &comment_id, file_id, &actor.user_id, &mention_targets).await?;
+    store_mentions(
+        &mut tx,
+        &comment_id,
+        file_id,
+        &actor.user_id,
+        &mention_targets,
+    )
+    .await?;
     if let Some(owner_id) = owner_id {
         notify_user(
             &mut tx,
@@ -402,7 +410,9 @@ pub async fn create_comment(
     );
     audit_record(&mut tx, &event).await?;
     tx.commit().await?;
-    let row = find_comment_row(db, &comment_id).await?.ok_or(AppError::Internal)?;
+    let row = find_comment_row(db, &comment_id)
+        .await?
+        .ok_or(AppError::Internal)?;
     Ok(row.into_view())
 }
 
@@ -442,7 +452,8 @@ pub async fn create_reply(
         }
         let currently_resolved = parent.resolved != 0;
         let new_resolved = resolve_transition(currently_resolved, action)?;
-        let is_owner = super::file_owner_id(db, file_id).await?.as_deref() == Some(actor.user_id.as_str());
+        let is_owner =
+            super::file_owner_id(db, file_id).await?.as_deref() == Some(actor.user_id.as_str());
         let may_moderate = actor.is_admin || is_owner || parent.author_id == actor.user_id;
         if !may_moderate {
             return Err(AppError::Forbidden);
@@ -464,7 +475,11 @@ pub async fn create_reply(
         .bind(parent_comment_id)
         .execute(&mut *tx)
         .await?;
-        let event_action = if new_resolved { "comment.resolved" } else { "comment.reopened" };
+        let event_action = if new_resolved {
+            "comment.resolved"
+        } else {
+            "comment.reopened"
+        };
         let event = comment_event(
             event_action,
             actor,
@@ -477,7 +492,9 @@ pub async fn create_reply(
         );
         audit_record(&mut tx, &event).await?;
         tx.commit().await?;
-        let row = find_comment_row(db, parent_comment_id).await?.ok_or(AppError::Internal)?;
+        let row = find_comment_row(db, parent_comment_id)
+            .await?
+            .ok_or(AppError::Internal)?;
         return Ok(row.into_view());
     }
 
@@ -504,7 +521,14 @@ pub async fn create_reply(
         now_ms,
     )
     .await?;
-    store_mentions(&mut tx, &comment_id, file_id, &actor.user_id, &mention_targets).await?;
+    store_mentions(
+        &mut tx,
+        &comment_id,
+        file_id,
+        &actor.user_id,
+        &mention_targets,
+    )
+    .await?;
     // Reply notification: the parent comment's author (FR-M6).
     notify_user(
         &mut tx,
@@ -527,7 +551,9 @@ pub async fn create_reply(
     );
     audit_record(&mut tx, &event).await?;
     tx.commit().await?;
-    let row = find_comment_row(db, &comment_id).await?.ok_or(AppError::Internal)?;
+    let row = find_comment_row(db, &comment_id)
+        .await?
+        .ok_or(AppError::Internal)?;
     Ok(row.into_view())
 }
 
@@ -560,15 +586,13 @@ pub async fn edit_comment(
     let now_ms = now_epoch_ms();
     let (file_name, file_path) = file_snapshot(db, file_id).await?;
     let mut tx = db.pool().begin().await?;
-    sqlx::query(
-        "UPDATE comments SET body = ?, edited_at = ?, updated_at = ? WHERE id = ?",
-    )
-    .bind(&body)
-    .bind(now_ms)
-    .bind(now_ms)
-    .bind(comment_id)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE comments SET body = ?, edited_at = ?, updated_at = ? WHERE id = ?")
+        .bind(&body)
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(comment_id)
+        .execute(&mut *tx)
+        .await?;
     let event = comment_event(
         "comment.edited",
         actor,
@@ -581,7 +605,9 @@ pub async fn edit_comment(
     );
     audit_record(&mut tx, &event).await?;
     tx.commit().await?;
-    let row = find_comment_row(db, comment_id).await?.ok_or(AppError::Internal)?;
+    let row = find_comment_row(db, comment_id)
+        .await?
+        .ok_or(AppError::Internal)?;
     Ok(row.into_view())
 }
 
@@ -604,26 +630,27 @@ pub async fn delete_comment(
     if comment.file_id != file_id {
         return Err(AppError::NotFound);
     }
-    let is_owner = super::file_owner_id(db, file_id).await?.as_deref() == Some(actor.user_id.as_str());
+    let is_owner =
+        super::file_owner_id(db, file_id).await?.as_deref() == Some(actor.user_id.as_str());
     let is_moderator = actor.is_admin || is_owner;
     if comment.author_id != actor.user_id && !is_moderator {
         return Err(AppError::Forbidden);
     }
     if comment.deleted_at.is_some() {
-        let row = find_comment_row(db, comment_id).await?.ok_or(AppError::Internal)?;
+        let row = find_comment_row(db, comment_id)
+            .await?
+            .ok_or(AppError::Internal)?;
         return Ok(row.into_view());
     }
     let now_ms = now_epoch_ms();
     let (file_name, file_path) = file_snapshot(db, file_id).await?;
     let mut tx = db.pool().begin().await?;
-    sqlx::query(
-        "UPDATE comments SET deleted_at = ?, body = '', updated_at = ? WHERE id = ?",
-    )
-    .bind(now_ms)
-    .bind(now_ms)
-    .bind(comment_id)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE comments SET deleted_at = ?, body = '', updated_at = ? WHERE id = ?")
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(comment_id)
+        .execute(&mut *tx)
+        .await?;
     let event = comment_event(
         "comment.deleted",
         actor,
@@ -639,7 +666,9 @@ pub async fn delete_comment(
     );
     audit_record(&mut tx, &event).await?;
     tx.commit().await?;
-    let row = find_comment_row(db, comment_id).await?.ok_or(AppError::Internal)?;
+    let row = find_comment_row(db, comment_id)
+        .await?
+        .ok_or(AppError::Internal)?;
     Ok(row.into_view())
 }
 
@@ -655,13 +684,12 @@ pub async fn mark_comments_read(
     last_read_comment_id: &str,
 ) -> AppResult<()> {
     require_file_access(db, actor, file_id).await?;
-    let created_at: Option<i64> = sqlx::query_scalar(
-        "SELECT created_at FROM comments WHERE id = ? AND file_id = ?",
-    )
-    .bind(last_read_comment_id)
-    .bind(file_id)
-    .fetch_optional(db.pool())
-    .await?;
+    let created_at: Option<i64> =
+        sqlx::query_scalar("SELECT created_at FROM comments WHERE id = ? AND file_id = ?")
+            .bind(last_read_comment_id)
+            .bind(file_id)
+            .fetch_optional(db.pool())
+            .await?;
     let Some(created_at) = created_at else {
         return Err(AppError::NotFound);
     };
@@ -709,17 +737,19 @@ pub async fn list_comments(
     .fetch_optional(db.pool())
     .await?;
     let unread_count: i64 = match &marker {
-        Some((Some(last_at), _)) => sqlx::query_scalar(
-            "SELECT COUNT(*) FROM comments WHERE file_id = ? AND created_at > ?",
-        )
-        .bind(file_id)
-        .bind(last_at)
-        .fetch_one(db.pool())
-        .await?,
-        _ => sqlx::query_scalar("SELECT COUNT(*) FROM comments WHERE file_id = ?")
-            .bind(file_id)
-            .fetch_one(db.pool())
-            .await?,
+        Some((Some(last_at), _)) => {
+            sqlx::query_scalar("SELECT COUNT(*) FROM comments WHERE file_id = ? AND created_at > ?")
+                .bind(file_id)
+                .bind(last_at)
+                .fetch_one(db.pool())
+                .await?
+        }
+        _ => {
+            sqlx::query_scalar("SELECT COUNT(*) FROM comments WHERE file_id = ?")
+                .bind(file_id)
+                .fetch_one(db.pool())
+                .await?
+        }
     };
 
     let mut query = sqlx::QueryBuilder::new(

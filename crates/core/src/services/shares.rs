@@ -33,7 +33,7 @@ use crate::audit::{ActivityEvent, ActorKind, Outcome, record as audit_record};
 use crate::auth::{generate_token_hex, hash_password, verify_password};
 use crate::config::{
     Config, MILLIS_PER_DAY, MILLIS_PER_SECOND, PAGE_SIZE_DEFAULT, PASSWORD_MAX_CHARS,
-    PASSWORD_MIN_CHARS, SHARE_LABEL_MAX_CHARS, SHARE_TOKEN_BYTES,
+    PASSWORD_MIN_CHARS, SHARE_LABEL_MAX_CHARS, SHARE_ROLE_DEFAULT, SHARE_TOKEN_BYTES,
 };
 use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
@@ -170,7 +170,11 @@ impl ShareRow {
     fn into_share(self, include_token: bool) -> AppResult<Share> {
         Ok(Share {
             id: self.id,
-            token: if include_token { Some(self.token) } else { None },
+            token: if include_token {
+                Some(self.token)
+            } else {
+                None
+            },
             file_id: self.file_id,
             folder_id: self.folder_id,
             role: ShareRole::from_str(&self.role)?,
@@ -438,12 +442,11 @@ async fn find_share_row_by_id(db: &Db, share_id: &str) -> AppResult<Option<Share
 
 async fn share_item_view(db: &Db, share: &Share) -> AppResult<ShareItemView> {
     if let Some(file_id) = &share.file_id {
-        let row: Option<(String, Option<String>, String)> = sqlx::query_as(
-            "SELECT name, detected_mime, category FROM files WHERE id = ?",
-        )
-        .bind(file_id)
-        .fetch_optional(db.pool())
-        .await?;
+        let row: Option<(String, Option<String>, String)> =
+            sqlx::query_as("SELECT name, detected_mime, category FROM files WHERE id = ?")
+                .bind(file_id)
+                .fetch_optional(db.pool())
+                .await?;
         let (name, detected_mime, category) =
             row.unwrap_or_else(|| ("".to_string(), None, "other".to_string()));
         return Ok(ShareItemView {
@@ -455,11 +458,10 @@ async fn share_item_view(db: &Db, share: &Share) -> AppResult<ShareItemView> {
         });
     }
     let folder_id = share.folder_id.clone().unwrap_or_default();
-    let row: Option<String> =
-        sqlx::query_scalar("SELECT name FROM folders WHERE id = ?")
-            .bind(&folder_id)
-            .fetch_optional(db.pool())
-            .await?;
+    let row: Option<String> = sqlx::query_scalar("SELECT name FROM folders WHERE id = ?")
+        .bind(&folder_id)
+        .fetch_optional(db.pool())
+        .await?;
     Ok(ShareItemView {
         id: folder_id,
         kind: "folder".to_string(),
@@ -770,7 +772,8 @@ pub async fn unlock_share(
     }
     let session_token = generate_token_hex(SHARE_TOKEN_BYTES);
     let session_id = Id::new().to_string();
-    let session_expires_at = now_ms + (config.share_session_lifetime_secs as i64) * MILLIS_PER_SECOND;
+    let session_expires_at =
+        now_ms + (config.share_session_lifetime_secs as i64) * MILLIS_PER_SECOND;
     sqlx::query(
         "INSERT INTO share_sessions (id, share_id, session_token_hash, expires_at, created_at) \
          VALUES (?, ?, ?, ?, ?)",
@@ -1240,7 +1243,7 @@ mod tests {
         let base = CreateShareRequest {
             file_id: Some("f-1".to_string()),
             folder_id: None,
-            role: "viewer".to_string(),
+            role: SHARE_ROLE_DEFAULT.to_string(),
             password: None,
             expires_at: None,
             download_limit: None,
@@ -1272,9 +1275,12 @@ mod tests {
         req.download_limit = Some(0);
         assert!(validate_create_request(&config, &req, now).is_err());
         // Valid request resolves the default expiry (FR-S5).
-        let (role, expires_at) = validate_create_request(&config, &base, now)
-            .expect("valid request");
+        let (role, expires_at) =
+            validate_create_request(&config, &base, now).expect("valid request");
         assert_eq!(role, ShareRole::Viewer);
-        assert_eq!(expires_at, now + (config.share_default_expiry_days as i64) * MILLIS_PER_DAY);
+        assert_eq!(
+            expires_at,
+            now + (config.share_default_expiry_days as i64) * MILLIS_PER_DAY
+        );
     }
 }

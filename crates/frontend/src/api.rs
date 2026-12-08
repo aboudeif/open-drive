@@ -81,7 +81,7 @@ impl ApiError {
         }
     }
 
-    fn network() -> Self {
+    pub(crate) fn network() -> Self {
         Self {
             status: 0,
             code: "network_error".to_string(),
@@ -588,10 +588,8 @@ pub fn query_string(pairs: &[(&str, &str)]) -> String {
 pub async fn sleep_ms(ms: u64) {
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
         if let Some(window) = web_sys::window() {
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                &resolve,
-                ms as i32,
-            );
+            let _ =
+                window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms as i32);
         }
     });
     let _ = JsFuture::from(promise).await;
@@ -614,17 +612,17 @@ async fn fetch_raw(
     content_type: Option<&str>,
 ) -> Result<(u16, String), ApiError> {
     let mut opts = RequestInit::new();
-    opts.method(method);
-    opts.credentials(RequestCredentials::Include);
+    opts.set_method(method);
+    opts.set_credentials(RequestCredentials::Include);
     if let Some(content_type) = content_type {
         let headers = Headers::new().map_err(|_| ApiError::network())?;
         headers
             .set("Content-Type", content_type)
             .map_err(|_| ApiError::network())?;
-        opts.headers(&headers);
+        opts.set_headers(&headers);
     }
     if let Some(body) = body {
-        opts.body(Some(&body));
+        opts.set_body(Some(&body));
     }
     let request = Request::new_with_str_and_init(url, &opts).map_err(|_| ApiError::network())?;
     let window = web_sys::window().ok_or_else(ApiError::network)?;
@@ -688,17 +686,19 @@ pub async fn fetch_response(
     body: Option<wasm_bindgen::JsValue>,
 ) -> Result<Response, ApiError> {
     let mut opts = RequestInit::new();
-    opts.method(method);
-    opts.credentials(RequestCredentials::Include);
+    opts.set_method(method);
+    opts.set_credentials(RequestCredentials::Include);
     if !headers.is_empty() {
         let header_map = Headers::new().map_err(|_| ApiError::network())?;
         for (name, value) in headers {
-            header_map.set(name, value).map_err(|_| ApiError::network())?;
+            header_map
+                .set(name, value)
+                .map_err(|_| ApiError::network())?;
         }
-        opts.headers(&header_map);
+        opts.set_headers(&header_map);
     }
     if let Some(body) = body {
-        opts.body(Some(&body));
+        opts.set_body(Some(&body));
     }
     let request = Request::new_with_str_and_init(url, &opts).map_err(|_| ApiError::network())?;
     let window = web_sys::window().ok_or_else(ApiError::network)?;
@@ -743,10 +743,8 @@ pub async fn list_files(
     trash: bool,
     page_token: Option<&str>,
 ) -> Result<ListResponse<FileItem>, ApiError> {
-    let mut pairs: Vec<(String, String)> = vec![(
-        "page_size".to_string(),
-        PAGE_SIZE_DEFAULT.to_string(),
-    )];
+    let mut pairs: Vec<(String, String)> =
+        vec![("page_size".to_string(), PAGE_SIZE_DEFAULT.to_string())];
     if let Some(parent_id) = parent_id {
         pairs.push(("parent_id".to_string(), parent_id.to_string()));
     }
@@ -914,7 +912,12 @@ pub async fn revoke_share(share_id: &str) -> Result<(), ApiError> {
 
 /// Public share metadata (no auth; doc 03 §5).
 pub async fn get_share(token: &str) -> Result<ShareInfo, ApiError> {
-    fetch_json::<ShareInfo>("GET", &format!("{API_BASE}/shares/{}", url_encode(token)), None).await
+    fetch_json::<ShareInfo>(
+        "GET",
+        &format!("{API_BASE}/shares/{}", url_encode(token)),
+        None,
+    )
+    .await
 }
 
 /// Unlock a password-protected share (doc 03 §5). Returns the share
@@ -1024,7 +1027,11 @@ pub async fn post_reply(
 }
 
 /// Edit a comment (author only; sets `edited_at`, doc 02 FR-M4).
-pub async fn edit_comment(file_id: &str, comment_id: &str, body: &str) -> Result<Comment, ApiError> {
+pub async fn edit_comment(
+    file_id: &str,
+    comment_id: &str,
+    body: &str,
+) -> Result<Comment, ApiError> {
     let payload = serde_json::json!({ "body": body });
     fetch_json::<Comment>(
         "PATCH",
@@ -1208,14 +1215,14 @@ pub async fn list_activity(
         .map(|(key, value)| format!("{}={}", url_encode(key), url_encode(value)))
         .collect::<Vec<String>>()
         .join("&");
-    let page = fetch_json::<ServerLogPage>(
-        "GET",
-        &format!("{API_BASE}/activity?{query}"),
-        None,
-    )
-    .await?;
+    let page =
+        fetch_json::<ServerLogPage>("GET", &format!("{API_BASE}/activity?{query}"), None).await?;
     Ok(ListResponse {
-        items: page.rows.into_iter().map(ServerLogRow::into_event).collect(),
+        items: page
+            .rows
+            .into_iter()
+            .map(ServerLogRow::into_event)
+            .collect(),
         next_page_token: page.next_page_token,
     })
 }
@@ -1256,7 +1263,11 @@ pub async fn search(
 
 /// Register with email + password (doc 02 FR-A1). The server returns
 /// `{"user": ...}`; the inner profile is returned.
-pub async fn register(email: &str, password: &str, display_name: &str) -> Result<UserProfile, ApiError> {
+pub async fn register(
+    email: &str,
+    password: &str,
+    display_name: &str,
+) -> Result<UserProfile, ApiError> {
     let body = serde_json::json!({
         "email": email,
         "password": password,
@@ -1304,8 +1315,7 @@ pub async fn change_password(current: &str, new: &str) -> Result<(), ApiError> {
 /// The signed-in user; 401 when anonymous. Used as the session check.
 /// The server returns `{"user": ...}`; the inner profile is returned.
 pub async fn get_me() -> Result<UserProfile, ApiError> {
-    let response =
-        fetch_json::<UserResponse>("GET", &format!("{API_BASE}/users/me"), None).await?;
+    let response = fetch_json::<UserResponse>("GET", &format!("{API_BASE}/users/me"), None).await?;
     Ok(response.user)
 }
 
@@ -1317,12 +1327,8 @@ pub async fn update_me(patch: &SettingsPatch) -> Result<UserProfile, ApiError> {
         status: 0,
         code: "generic".to_string(),
     })?;
-    let response = fetch_json::<UserResponse>(
-        "PATCH",
-        &format!("{API_BASE}/users/me"),
-        Some(&body),
-    )
-    .await?;
+    let response =
+        fetch_json::<UserResponse>("PATCH", &format!("{API_BASE}/users/me"), Some(&body)).await?;
     Ok(response.user)
 }
 

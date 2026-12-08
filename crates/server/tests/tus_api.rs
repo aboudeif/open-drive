@@ -14,16 +14,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use axum::Router;
 use base64::Engine;
 use open_drive::routes::auth::test_auth_middleware;
 use open_drive::routes::files::routes as files_routes;
 use open_drive::routes::tus::routes as tus_routes;
 use open_drive::state::AppState;
 use open_drive_core::config::Config;
-use open_drive_core::db::{now_epoch_ms, Db};
+use open_drive_core::db::{Db, now_epoch_ms};
 use open_drive_core::services::auth_service::{ApiKeyAuth, AuthService, RateLimiter};
 use open_drive_core::storage::LocalBlobStore;
 use serde_json::Value;
@@ -81,7 +81,12 @@ async fn test_app() -> TestApp {
     let app = app
         .layer(axum::middleware::from_fn(test_auth_middleware))
         .with_state(state);
-    TestApp { app, db, config, dir }
+    TestApp {
+        app,
+        db,
+        config,
+        dir,
+    }
 }
 
 async fn seed_user(db: &Db, id: &str) {
@@ -121,11 +126,7 @@ async fn seed_folder(db: &Db, id: &str, owner_id: &str, name: &str) {
 /// `ApiKeyAuth` directly). The JWT secret is the test config's
 /// `test-only-secret-key`, so the route verifies it.
 async fn mint_upload_token(app: &TestApp, owner_id: &str, folder_id: &str) -> String {
-    let auth = AuthService::new(
-        app.db.clone(),
-        app.config.clone(),
-        RateLimiter::new(),
-    );
+    let auth = AuthService::new(app.db.clone(), app.config.clone(), RateLimiter::new());
     let key = ApiKeyAuth {
         key_id: "test-key".to_string(),
         owner_id: owner_id.to_string(),
@@ -157,7 +158,11 @@ async fn tus_call(
         builder = builder.header(*name, value.clone());
     }
     let request = builder.body(Body::from(body)).expect("build request");
-    let response = app.clone().oneshot(request).await.expect("app must respond");
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("app must respond");
     let status = response.status();
     let response_headers = response.headers().clone();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -180,7 +185,8 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 /// "kill" in the 1 GB test just stops sending; the resume regenerates
 /// the same bytes from the index).
 fn chunk_bytes(index: u64) -> Vec<u8> {
-    let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ index.wrapping_add(1).wrapping_mul(0x2545_F491_4F6C_DD1D);
+    let mut state =
+        0x9E37_79B9_7F4A_7C15u64 ^ index.wrapping_add(1).wrapping_mul(0x2545_F491_4F6C_DD1D);
     let mut out = Vec::with_capacity(CHUNK_SIZE);
     while out.len() < CHUNK_SIZE {
         // xorshift64*.
@@ -261,7 +267,13 @@ async fn options_advertises_tus_and_head_reports_offset() {
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(header(&headers, "tus-version"), Some("1.0.0"));
     let extensions = header(&headers, "tus-extension").expect("extensions");
-    for extension in ["creation", "creation-with-upload", "termination", "expiration", "checksum"] {
+    for extension in [
+        "creation",
+        "creation-with-upload",
+        "termination",
+        "expiration",
+        "checksum",
+    ] {
         assert!(extensions.contains(extension), "missing {extension}");
     }
     assert_eq!(header(&headers, "tus-checksum-algorithm"), Some("sha256"));
@@ -426,7 +438,9 @@ async fn creation_with_upload_completes_in_one_request() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    let file_id = header(&headers, "x-file-id").expect("x-file-id").to_string();
+    let file_id = header(&headers, "x-file-id")
+        .expect("x-file-id")
+        .to_string();
     let (status, headers, bytes) = tus_call(
         &app.app,
         Method::GET,
@@ -653,7 +667,10 @@ async fn tus_upload_jwt_full_flow_promotes_into_minted_folder() {
         None,
         &[
             ("tus-resumable", "1.0.0".to_string()),
-            ("content-type", "application/offset+octet-stream".to_string()),
+            (
+                "content-type",
+                "application/offset+octet-stream".to_string(),
+            ),
             ("upload-offset", "0".to_string()),
             ("authorization", auth),
         ],
@@ -662,19 +679,17 @@ async fn tus_upload_jwt_full_flow_promotes_into_minted_folder() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    let file_id: Option<String> =
-        sqlx::query_scalar("SELECT file_id FROM uploads WHERE id = ?")
-            .bind(&upload_id)
-            .fetch_one(app.db.pool())
-            .await
-            .expect("session row");
+    let file_id: Option<String> = sqlx::query_scalar("SELECT file_id FROM uploads WHERE id = ?")
+        .bind(&upload_id)
+        .fetch_one(app.db.pool())
+        .await
+        .expect("session row");
     let file_id = file_id.expect("completed upload has a file id");
-    let folder_id: Option<String> =
-        sqlx::query_scalar("SELECT folder_id FROM files WHERE id = ?")
-            .bind(&file_id)
-            .fetch_one(app.db.pool())
-            .await
-            .expect("file row");
+    let folder_id: Option<String> = sqlx::query_scalar("SELECT folder_id FROM files WHERE id = ?")
+        .bind(&file_id)
+        .fetch_one(app.db.pool())
+        .await
+        .expect("file row");
     assert_eq!(folder_id.as_deref(), Some("folder-target"));
     let _ = std::fs::remove_dir_all(&app.dir);
 }

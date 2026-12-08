@@ -11,7 +11,7 @@ mod stream4_common;
 use axum::http::StatusCode;
 use open_drive_core::services::media::ThumbnailStore;
 use stream4_common::{
-    file_classification, gradient_jpeg, gradient_png, run_job, seed_fixture, seed_file,
+    file_classification, gradient_jpeg, gradient_png, run_job, seed_file, seed_fixture,
     seed_version, stream4_app, thumbnail_via_api, wav_bytes, zip_bytes,
 };
 
@@ -29,8 +29,7 @@ async fn thumbnail_endpoint_serves_both_sizes_and_enforces_access() {
     let store = ThumbnailStore::from_blob_root(&app.dir.join("blobs"));
 
     // Grid size: 200, PNG, bytes equal the stored derived file.
-    let (status, headers, bytes) =
-        thumbnail_via_api(&app, "file-2", Some(256), Some(OWNER)).await;
+    let (status, headers, bytes) = thumbnail_via_api(&app, "file-2", Some(256), Some(OWNER)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["content-type"], "image/png");
     let stored_grid = store
@@ -143,7 +142,10 @@ async fn audio_metadata_extracted_and_no_thumbnail_generated() {
     assert_eq!(row.category, "audio");
     assert_eq!(row.mime_mismatch, 0);
     let duration = row.duration_secs.expect("WAV duration must be stored");
-    assert!((duration - 1.0).abs() < 0.1, "duration {duration} should be ~1s");
+    assert!(
+        (duration - 1.0).abs() < 0.1,
+        "duration {duration} should be ~1s"
+    );
 
     // Audio gets no thumbnail.
     let (status, _, _) = thumbnail_via_api(&app, "file-3", Some(256), Some(OWNER)).await;

@@ -13,7 +13,7 @@ use crate::api::{
     update_file,
 };
 use crate::constants::MAX_NAME_CHARS;
-use crate::i18n::{tr, use_locale};
+use crate::i18n::tr;
 
 /// Generic dialog shell: overlay + labelled dialog + Escape to close.
 #[component]
@@ -58,7 +58,6 @@ pub fn RenameDialog(
     #[prop(into)] on_close: Callback<()>,
     #[prop(into)] on_renamed: Callback<()>,
 ) -> impl IntoView {
-    let locale = use_locale();
     let name: RwSignal<String> = RwSignal::new(file.name.clone());
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let file_id = file.id.clone();
@@ -100,7 +99,7 @@ pub fn RenameDialog(
             </label>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
             <button type="button" class="btn btn-primary" data-testid="rename-submit" on:click=submit>
@@ -118,7 +117,6 @@ pub fn MoveDialog(
     #[prop(into)] on_close: Callback<()>,
     #[prop(into)] on_moved: Callback<()>,
 ) -> impl IntoView {
-    let locale = use_locale();
     let folders: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
     let destination: RwSignal<Option<String>> = RwSignal::new(None);
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
@@ -175,7 +173,7 @@ pub fn MoveDialog(
             </label>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
             <button type="button" class="btn btn-primary" data-testid="move-submit" on:click=submit>
@@ -193,7 +191,6 @@ pub fn DeleteDialog(
     #[prop(into)] on_close: Callback<()>,
     #[prop(into)] on_deleted: Callback<()>,
 ) -> impl IntoView {
-    let locale = use_locale();
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let file_id = file.id.clone();
     let file_name = file.name.clone();
@@ -222,7 +219,7 @@ pub fn DeleteDialog(
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
             <button type="button" class="btn btn-danger" data-testid="delete-confirm" on:click=submit>
@@ -239,7 +236,6 @@ pub fn VersionsDialog(
     #[prop(into)] on_close: Callback<()>,
     #[prop(into)] on_restored: Callback<()>,
 ) -> impl IntoView {
-    let locale = use_locale();
     let versions: RwSignal<Vec<crate::api::FileVersion>> = RwSignal::new(Vec::new());
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let file_id = file.id.clone();
@@ -277,7 +273,7 @@ pub fn VersionsDialog(
             </ul>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
         </Dialog>
@@ -309,7 +305,10 @@ fn VersionRestoreButton(
 
 /// Trash restore button (used by the trash view).
 #[component]
-pub fn TrashRestoreButton(file: FileItem, #[prop(into)] on_restored: Callback<()>) -> impl IntoView {
+pub fn TrashRestoreButton(
+    file: FileItem,
+    #[prop(into)] on_restored: Callback<()>,
+) -> impl IntoView {
     let file_id = file.id.clone();
     let restore = move |_| {
         let file_id = file_id.clone();

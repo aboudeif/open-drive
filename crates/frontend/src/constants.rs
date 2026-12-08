@@ -63,6 +63,12 @@ pub const TUS_MAX_ATTEMPTS: u32 = 5;
 /// Base delay in milliseconds for tus retry backoff (exponential).
 pub const TUS_RETRY_BASE_DELAY_MS: u64 = 1000;
 
+/// Maximum exponent for tus retry backoff: the delay multiplier is
+/// `1 << attempts` capped at `1 << TUS_RETRY_MAX_EXPONENT`, so the
+/// backoff never grows past `TUS_RETRY_BASE_DELAY_MS * 32` (before the
+/// separate `TUS_RETRY_MAX_DELAY_MS` ceiling).
+pub const TUS_RETRY_MAX_EXPONENT: u32 = 5;
+
 /// Ceiling in milliseconds for tus retry backoff.
 pub const TUS_RETRY_MAX_DELAY_MS: u64 = 30_000;
 
@@ -142,6 +148,15 @@ pub const SECONDS_PER_MINUTE: u64 = 60;
 /// Milliseconds in one day (unit conversion, not a business value).
 pub const MILLIS_PER_DAY: i64 = 86_400_000;
 
+/// Milliseconds in one hour (unit conversion, not a business value).
+pub const MILLIS_PER_HOUR: i64 = 3_600_000;
+
+/// Milliseconds in one minute (unit conversion, not a business value).
+pub const MILLIS_PER_MINUTE: i64 = 60_000;
+
+/// Milliseconds in one second (unit conversion, not a business value).
+pub const MILLIS_PER_SECOND: i64 = 1_000;
+
 /// Scale for the random part of a client-generated idempotency key
 /// (see `tus.rs`): a uniform integer in `[0, 1_000_000_000)`.
 pub const IDEMPOTENCY_RANDOM_SCALE: f64 = 1_000_000_000.0;
@@ -169,3 +184,20 @@ pub const SHARE_ROLES: [&str; 3] = ["viewer", "editor", "uploader"];
 
 /// Compression presets, in display order (doc 02 FR-C1).
 pub const COMPRESSION_PRESETS: [&str; 4] = ["off", "lossless", "balanced", "maximum"];
+
+/// Default compression preset (MIRROR of core `COMPRESSION_PRESET_DEFAULT`,
+/// doc 02 FR-C2): the preset a fresh settings page starts on, and the
+/// fallback when the server returns no preset.
+pub const COMPRESSION_PRESET_DEFAULT: &str = "balanced";
+
+/// Default share role (MIRROR of core `SHARE_ROLE_DEFAULT`, doc 02
+/// FR-S1): the role a fresh share dialog starts on.
+pub const SHARE_ROLE_DEFAULT: &str = "viewer";
+
+/// Whether to strip metadata on re-encode by default (MIRROR of core
+/// `STRIP_METADATA_DEFAULT`, doc 02 FR-C2).
+pub const STRIP_METADATA_DEFAULT: bool = true;
+
+/// Whether to keep the original file alongside the compressed copy by
+/// default (MIRROR of core `KEEP_ORIGINAL_DEFAULT`, doc 02 FR-C2).
+pub const KEEP_ORIGINAL_DEFAULT: bool = true;

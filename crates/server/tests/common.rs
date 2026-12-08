@@ -186,7 +186,11 @@ pub async fn call_raw(
         None => Body::empty(),
     };
     let request = builder.body(request_body).expect("build request");
-    let response = app.clone().oneshot(request).await.expect("app must respond");
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("app must respond");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -207,12 +211,10 @@ pub async fn count_events(db: &Db, event_type: &str, target_id: Option<&str>) ->
         .fetch_one(db.pool())
         .await
         .expect("count events"),
-        None => sqlx::query_scalar(
-            "SELECT COUNT(*) FROM activity_events WHERE event_type = ?",
-        )
-        .bind(event_type)
-        .fetch_one(db.pool())
-        .await
-        .expect("count events"),
+        None => sqlx::query_scalar("SELECT COUNT(*) FROM activity_events WHERE event_type = ?")
+            .bind(event_type)
+            .fetch_one(db.pool())
+            .await
+            .expect("count events"),
     }
 }

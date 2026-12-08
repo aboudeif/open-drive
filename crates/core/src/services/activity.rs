@@ -30,12 +30,14 @@ use std::sync::{Arc, OnceLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::audit::{ActivityEvent, ActorKind, Outcome, record as audit_record, is_known_action};
-use crate::config::{ACTIVITY_ARCHIVE_MAX_ROWS_PER_RUN, ACTIVITY_EXPORT_MAX_ROWS, Config, MILLIS_PER_DAY};
+use super::{Actor, RequestMeta, require_file_access};
+use crate::audit::{ActivityEvent, ActorKind, Outcome, is_known_action, record as audit_record};
+use crate::config::{
+    ACTIVITY_ARCHIVE_MAX_ROWS_PER_RUN, ACTIVITY_EXPORT_MAX_ROWS, Config, MILLIS_PER_DAY,
+};
 use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::jobs::{Job, JobHandler, JobKind};
-use super::{Actor, RequestMeta, require_file_access};
 
 /// Columns of the activity export (FR-L7). Data, not code (NFR-C5):
 /// the CSV header and the JSON objects both use this order.
@@ -262,67 +264,20 @@ impl ActivityCursor {
             .get("seq")
             .and_then(Value::as_i64)
             .ok_or_else(|| AppError::validation_failed("pagination.invalid_token"))?;
-        Ok(Self { occurred_at_ms, seq })
+        Ok(Self {
+            occurred_at_ms,
+            seq,
+        })
     }
 }
 
-// --- UTC calendar-day conversion (Howard Hinnant's civil-from-days
-// algorithm, public domain). All constants below are named parts of
-// that algorithm, not business values (NFR-C1).
-/// Days from 0000-03-01 (the algorithm's epoch) to 1970-01-01.
-const CIVIL_EPOCH_DAY_OFFSET: i64 = 719_468;
-/// Days in one 400-year era.
-const ERA_DAYS: i64 = 146_097;
-/// Years in one era.
-const ERA_YEARS: i64 = 400;
-/// Days in a 4-year cycle (used in the year-of-era correction).
-const FOUR_YEAR_CYCLE_DAYS: i64 = 1_460;
-/// Days in a 100-year cycle (used in the year-of-era correction).
-const HUNDRED_YEAR_CYCLE_DAYS: i64 = 36_524;
-/// Days in a 400-year cycle minus one (used in the correction).
-const ERA_DAYS_MINUS_ONE: i64 = 146_096;
-/// Days in a common year.
-const COMMON_YEAR_DAYS: i64 = 365;
-/// Numerator factor mapping day-of-year to a March-based month.
-const MONTH_NUMERATOR: i64 = 5;
-/// Denominator mapping day-of-year to a March-based month.
-const MONTH_DENOMINATOR: i64 = 153;
-/// Offset in the month mapping formula.
-const MONTH_FORMULA_OFFSET: i64 = 2;
-/// March-based month index below which the month is Jan/Feb of the
-/// following civil year.
-const MARCH_BASED_MONTH_THRESHOLD: i64 = 10;
-/// Offset from a March-based month index to a January-based month.
-const MONTH_INDEX_OFFSET: i64 = 3;
-/// Offset from a March-based month index to a September-based month.
-const LATE_MONTH_INDEX_OFFSET: i64 = 9;
-/// January-based month number at or below which the year rolls over.
-const YEAR_ROLLOVER_MONTH: i64 = 2;
-
 /// UTC calendar day (`YYYY-MM-DD`) for epoch milliseconds. Pure
-/// function, unit tested below.
+/// function, unit tested below. The conversion is Howard Hinnant's
+/// civil-from-days algorithm, shared in [`crate::calendar`].
 pub fn day_string(occurred_at_ms: i64) -> String {
     let days = occurred_at_ms.div_euclid(MILLIS_PER_DAY);
-    let shifted = days + CIVIL_EPOCH_DAY_OFFSET;
-    let era = shifted.div_euclid(ERA_DAYS);
-    let day_of_era = shifted.rem_euclid(ERA_DAYS);
-    let year_of_era = (day_of_era
-        - day_of_era / FOUR_YEAR_CYCLE_DAYS
-        + day_of_era / HUNDRED_YEAR_CYCLE_DAYS
-        - day_of_era / ERA_DAYS_MINUS_ONE)
-        / COMMON_YEAR_DAYS;
-    let year = year_of_era + era * ERA_YEARS;
-    let day_of_year = day_of_era
-        - (COMMON_YEAR_DAYS * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (MONTH_NUMERATOR * day_of_year + MONTH_FORMULA_OFFSET) / MONTH_DENOMINATOR;
-    let day = day_of_year - (MONTH_DENOMINATOR * month_prime + MONTH_FORMULA_OFFSET) / MONTH_NUMERATOR + 1;
-    let month = if month_prime < MARCH_BASED_MONTH_THRESHOLD {
-        month_prime + MONTH_INDEX_OFFSET
-    } else {
-        month_prime - LATE_MONTH_INDEX_OFFSET
-    };
-    let civil_year = if month <= YEAR_ROLLOVER_MONTH { year + 1 } else { year };
-    format!("{civil_year:04}-{month:02}-{day:02}")
+    let (year, month, day) = crate::calendar::civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 /// Event categories from the catalogue data file (NFR-C5: the catalogue
@@ -331,7 +286,7 @@ pub fn day_string(occurred_at_ms: i64) -> String {
 fn catalogue_categories() -> &'static serde_json::Map<String, Value> {
     static CATALOGUE: OnceLock<serde_json::Map<String, Value>> = OnceLock::new();
     CATALOGUE.get_or_init(|| {
-        let raw = include_str!("../data/event-catalogue.json");
+        let raw = include_str!("../../data/event-catalogue.json");
         let parsed: Value = serde_json::from_str(raw).expect("event catalogue must be valid JSON");
         parsed
             .get("categories")
@@ -366,7 +321,7 @@ pub fn category_actions(category: &str) -> AppResult<Vec<String>> {
     Ok(actions)
 }
 
-fn apply_cursor(query: &mut sqlx::QueryBuilder<'_, sqlx::Sqlite>, cursor: &Option<ActivityCursor>) {
+fn apply_cursor(query: &mut sqlx::QueryBuilder<sqlx::Sqlite>, cursor: &Option<ActivityCursor>) {
     if let Some(cursor) = cursor {
         query.push(" AND (occurred_at < ");
         query.push_bind(cursor.occurred_at_ms);
@@ -405,9 +360,7 @@ pub async fn list_file_timeline(
     cursor: Option<ActivityCursor>,
 ) -> AppResult<TimelinePage> {
     require_file_access(db, actor, file_id).await?;
-    let mut query = sqlx::QueryBuilder::new(
-        "SELECT * FROM activity_events WHERE file_id = ",
-    );
+    let mut query = sqlx::QueryBuilder::new("SELECT * FROM activity_events WHERE file_id = ");
     query.push_bind(file_id);
     if let Some(category) = category {
         let actions = category_actions(category)?;
@@ -459,8 +412,7 @@ pub async fn list_log(
     page_size: u32,
     cursor: Option<ActivityCursor>,
 ) -> AppResult<LogPage> {
-    let mut query =
-        sqlx::QueryBuilder::new("SELECT * FROM activity_events WHERE 1 = 1");
+    let mut query = sqlx::QueryBuilder::new("SELECT * FROM activity_events WHERE 1 = 1");
     if actor.is_admin {
         if let Some(actor_id) = &filters.actor_id {
             query.push(" AND actor_id = ");
@@ -516,7 +468,9 @@ impl ExportFormat {
         match value {
             "csv" => Ok(Self::Csv),
             "json" => Ok(Self::Json),
-            _ => Err(AppError::validation_failed("activity.unknown_export_format")),
+            _ => Err(AppError::validation_failed(
+                "activity.unknown_export_format",
+            )),
         }
     }
 
@@ -595,12 +549,8 @@ pub fn rows_to_csv(rows: &[LogRowView]) -> String {
     out
 }
 
-async fn fetch_log_rows_for_export(
-    db: &Db,
-    filters: &LogFilters,
-) -> AppResult<Vec<LogRowView>> {
-    let mut query =
-        sqlx::QueryBuilder::new("SELECT * FROM activity_events WHERE 1 = 1");
+async fn fetch_log_rows_for_export(db: &Db, filters: &LogFilters) -> AppResult<Vec<LogRowView>> {
+    let mut query = sqlx::QueryBuilder::new("SELECT * FROM activity_events WHERE 1 = 1");
     if let Some(actor_id) = &filters.actor_id {
         query.push(" AND actor_id = ");
         query.push_bind(actor_id);
@@ -709,9 +659,8 @@ pub async fn archive_expired_activity(
     meta: &RequestMeta,
 ) -> AppResult<ArchiveReport> {
     let now_ms = now_epoch_ms();
-    let cutoff = cutoff_ms.unwrap_or_else(|| {
-        now_ms - (config.activity_retention_days as i64) * MILLIS_PER_DAY
-    });
+    let cutoff = cutoff_ms
+        .unwrap_or_else(|| now_ms - (config.activity_retention_days as i64) * MILLIS_PER_DAY);
     let rows: Vec<LogRow> = sqlx::query_as(
         "SELECT * FROM activity_events WHERE occurred_at < ? \
          ORDER BY seq ASC LIMIT ?",
@@ -869,13 +818,11 @@ impl JobHandler for ArchiveLogHandler {
     }
 
     async fn handle(&self, job: &Job) -> AppResult<()> {
-        let payload: ArchiveLogPayload =
-            serde_json::from_value(job.payload.clone()).unwrap_or(ArchiveLogPayload {
-                cutoff_ms: None,
-            });
+        let payload: ArchiveLogPayload = serde_json::from_value(job.payload.clone())
+            .unwrap_or(ArchiveLogPayload { cutoff_ms: None });
         let meta = RequestMeta::new(None, None, Some(job.id.clone()));
-        let report = archive_expired_activity(&self.db, &self.config, payload.cutoff_ms, &meta)
-            .await?;
+        let report =
+            archive_expired_activity(&self.db, &self.config, payload.cutoff_ms, &meta).await?;
         tracing::info!(
             archived = report.archived_count,
             cutoff_ms = report.cutoff_ms,
@@ -887,9 +834,7 @@ impl JobHandler for ArchiveLogHandler {
 
 /// Enqueue an `archive_log` job (empty payload: the config retention
 /// window applies). The job worker picks it up via [`ArchiveLogHandler`].
-pub async fn enqueue_archive_log(
-    queue: &crate::jobs::JobQueue,
-) -> AppResult<String> {
+pub async fn enqueue_archive_log(queue: &crate::jobs::JobQueue) -> AppResult<String> {
     queue.enqueue(JobKind::ArchiveLog, json!({})).await
 }
 
@@ -961,8 +906,14 @@ mod tests {
 
     #[test]
     fn export_format_parsing_and_metadata() {
-        assert_eq!(ExportFormat::from_str("csv").expect("csv"), ExportFormat::Csv);
-        assert_eq!(ExportFormat::from_str("json").expect("json"), ExportFormat::Json);
+        assert_eq!(
+            ExportFormat::from_str("csv").expect("csv"),
+            ExportFormat::Csv
+        );
+        assert_eq!(
+            ExportFormat::from_str("json").expect("json"),
+            ExportFormat::Json
+        );
         assert!(ExportFormat::from_str("xml").is_err());
         assert_eq!(ExportFormat::Csv.extension(), "csv");
         assert_eq!(ExportFormat::Json.content_type(), "application/json");

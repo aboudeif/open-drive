@@ -11,13 +11,12 @@ use leptos_router::hooks::use_params_map;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{ApiError, ShareInfo, get_share, unlock_share, upload_to_share};
-use crate::i18n::{tr, use_locale};
+use crate::i18n::tr;
 
 /// Public share preview. No nav shell: anonymous visitors get only the
 /// shared item (FR-S4).
 #[component]
 pub fn SharePreviewPage() -> impl IntoView {
-    let locale = use_locale();
     let params = use_params_map();
     let token = move || params.get().get("token").unwrap_or_default().to_string();
     let info: RwSignal<Option<ShareInfo>> = RwSignal::new(None);
@@ -26,9 +25,9 @@ pub fn SharePreviewPage() -> impl IntoView {
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let loading: RwSignal<bool> = RwSignal::new(true);
     let uploaded: RwSignal<bool> = RwSignal::new(false);
-    /// The unlock session token (from a successful unlock). It is
-    /// attached to the share info so the content URLs and the file-drop
-    /// upload can carry it; anonymous visitors have no session cookie.
+    // The unlock session token (from a successful unlock). It is
+    // attached to the share info so the content URLs and the file-drop
+    // upload can carry it; anonymous visitors have no session cookie.
     let session_token: RwSignal<Option<String>> = RwSignal::new(None);
 
     let load = move || {
@@ -53,7 +52,10 @@ pub fn SharePreviewPage() -> impl IntoView {
     };
     load();
 
-    let unlock = move |_| {
+    // `Callback` (Copy, `Send + Sync`): the unlock button sits inside
+    // a `Show`, whose children closure must stay `Fn`, so the handler
+    // owns a `Copy` handle rather than the closure itself.
+    let unlock = Callback::new(move |_| {
         let token = token();
         let password_value = password.get();
         spawn_local(async move {
@@ -69,7 +71,7 @@ pub fn SharePreviewPage() -> impl IntoView {
                 Err(err) => error.set(Some(err)),
             }
         });
-    };
+    });
 
     view! {
         <main class="share-preview" data-testid="share-preview">
@@ -79,7 +81,7 @@ pub fn SharePreviewPage() -> impl IntoView {
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
             <Show when=move || needs_password.get() fallback=|| view! { <></> }>
@@ -95,7 +97,7 @@ pub fn SharePreviewPage() -> impl IntoView {
                             on:input=move |ev| password.set(event_target_value(&ev))
                         />
                     </label>
-                    <button type="button" class="btn btn-primary" data-testid="share-unlock" on:click=unlock>
+                    <button type="button" class="btn btn-primary" data-testid="share-unlock" on:click=move |_| unlock.run(())>
                         {move || tr("share.unlock")}
                     </button>
                 </div>
@@ -126,22 +128,22 @@ fn ShareContent(share: ShareInfo, token: String, uploaded: RwSignal<bool>) -> im
     view! {
         <div class="share-content">
             <Show when=move || has_label fallback=|| view! { <></> }>
-                <p class="share-label">{label}</p>
+                <p class="share-label">{label.clone()}</p>
             </Show>
             <p class="share-role">{move || tr(&role_key)}</p>
 
             <Show when=move || is_uploader fallback=|| view! {
                 <ShareFileView
-                    file=file
+                    file=file.clone()
                     hide_download=hide_download
-                    role=role
-                    token=token_for_view
-                    session_token=session_for_view
+                    role=role.clone()
+                    token=token_for_view.clone()
+                    session_token=session_for_view.clone()
                 />
             }>
                 <p>{move || tr("share.upload_here")}</p>
                 <p class="hint">{move || tr("share.uploader_hint")}</p>
-                <ShareDrop token=token uploaded=uploaded session=session_token />
+                <ShareDrop token=token.clone() uploaded=uploaded session=session_token.clone() />
             </Show>
             <Show when=move || uploaded.get() fallback=|| view! { <></> }>
                 <p class="success" role="status">{move || tr("upload.complete")}</p>
@@ -165,6 +167,7 @@ fn ShareFileView(
     session_token: Option<String>,
 ) -> impl IntoView {
     let has_file = file.is_some();
+    let is_editor = role == "editor";
     view! {
         <div class="share-file">
             <Show
@@ -193,17 +196,17 @@ fn ShareFileView(
                         <div>
                             <p class="file-name">{name.clone()}</p>
                             <Show when=move || is_image fallback=|| view! { <></> }>
-                                <img src=preview_src alt=name data-testid="share-preview-image" />
+                                <img src=preview_src.clone() alt=name.clone() data-testid="share-preview-image" />
                             </Show>
                             <Show when=move || is_audio fallback=|| view! { <></> }>
-                                <audio controls preload="metadata" data-testid="share-preview-audio" src=audio_src />
+                                <audio controls preload="metadata" data-testid="share-preview-audio" src=audio_src.clone() />
                             </Show>
                             <Show when=move || !hide_download fallback=|| view! { <></> }>
-                                <a class="btn" href=download_href download data-testid="share-download">
+                                <a class="btn" href=download_href.clone() download data-testid="share-download">
                                     {move || tr("files.download")}
                                 </a>
                             </Show>
-                            <Show when=move || role == "editor" fallback=|| view! { <></> }>
+                            <Show when=move || is_editor fallback=|| view! { <></> }>
                                 <p class="hint">{move || tr("share.editor_hint")}</p>
                             </Show>
                         </div>
@@ -219,7 +222,6 @@ fn ShareFileView(
 /// `session` is the unlock session token for password-protected links.
 #[component]
 fn ShareDrop(token: String, uploaded: RwSignal<bool>, session: Option<String>) -> impl IntoView {
-    let locale = use_locale();
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
     let token_for_pick = token.clone();
@@ -259,7 +261,7 @@ fn ShareDrop(token: String, uploaded: RwSignal<bool>, session: Option<String>) -
             </label>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
         </div>

@@ -74,12 +74,13 @@ async fn test_state() -> AppState {
 /// auth middleware.
 async fn test_app() -> (Router, AppState) {
     let state = test_state().await;
-    let probe_router: Router<AppState> = Router::new()
-        .route("/probe", get(probe))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth_api::auth_middleware,
-        ));
+    let probe_router: Router<AppState> =
+        Router::new()
+            .route("/probe", get(probe))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                auth_api::auth_middleware,
+            ));
     let app = auth_api::routes(state.clone())
         .merge(probe_router)
         .with_state(state.clone());
@@ -101,7 +102,9 @@ async fn call(
     let request = if let Some(body) = body {
         request
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(serde_json::to_string(&body).expect("serialise body")))
+            .body(Body::from(
+                serde_json::to_string(&body).expect("serialise body"),
+            ))
             .expect("request")
     } else {
         request.body(Body::empty()).expect("request")
@@ -232,10 +235,12 @@ async fn register_login_logout_flow() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
-    assert!(headers
-        .get(header::SET_COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains("Max-Age=0")));
+    assert!(
+        headers
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("Max-Age=0"))
+    );
 
     // The old cookie no longer authenticates.
     let (status, _, _) = call(
@@ -262,7 +267,11 @@ async fn register_login_logout_flow() {
     .await;
     assert_eq!(status, StatusCode::OK, "login body: {body}");
     assert!(session_cookie(&headers).is_some());
-    assert!(body["access_token"].as_str().is_some_and(|token| !token.is_empty()));
+    assert!(
+        body["access_token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty())
+    );
 }
 
 #[tokio::test]
@@ -304,7 +313,10 @@ async fn wrong_password_rejected_rate_limited_and_logged() {
     .fetch_one(state.db.pool())
     .await
     .expect("count failures");
-    assert!(failures >= 5, "expected at least 5 failure events, got {failures}");
+    assert!(
+        failures >= 5,
+        "expected at least 5 failure events, got {failures}"
+    );
 }
 
 #[tokio::test]
@@ -442,7 +454,11 @@ async fn api_key_create_list_revoke_and_mint() {
     assert_eq!(body["items"].as_array().expect("items").len(), 1);
     assert_eq!(body["items"][0]["name"].as_str(), Some("CI key"));
     assert!(body["items"][0].get("key").is_none());
-    assert!(!serde_json::to_string(&body).expect("serialise").contains(&raw_key));
+    assert!(
+        !serde_json::to_string(&body)
+            .expect("serialise")
+            .contains(&raw_key)
+    );
 
     // Mint with the key: works.
     let (status, body, _) = call(
@@ -599,17 +615,13 @@ async fn full_api_key_never_appears_outside_the_creation_response() {
         ("GET", "/v1/users/me/quota"),
         ("GET", "/v1/api-keys"),
     ] {
-        let (status, body, _) = call(
-            &app,
-            method,
-            uri,
-            None,
-            &[("cookie", cookie_hdr.as_str())],
-        )
-        .await;
+        let (status, body, _) =
+            call(&app, method, uri, None, &[("cookie", cookie_hdr.as_str())]).await;
         assert_eq!(status, StatusCode::OK, "body: {body}");
         assert!(
-            !serde_json::to_string(&body).expect("serialise").contains(&raw_key),
+            !serde_json::to_string(&body)
+                .expect("serialise")
+                .contains(&raw_key),
             "{method} {uri} leaked the API key"
         );
     }
@@ -626,6 +638,10 @@ async fn full_api_key_never_appears_outside_the_creation_response() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert!(!serde_json::to_string(&body).expect("serialise").contains(&raw_key));
+    assert!(
+        !serde_json::to_string(&body)
+            .expect("serialise")
+            .contains(&raw_key)
+    );
     assert!(!api_jwt.contains(&raw_key));
 }

@@ -31,8 +31,11 @@ use serde_json::json;
 use sqlx::SqlitePool;
 
 use crate::audit::{ActivityEvent, Outcome};
-use crate::config::{MAX_NAME_CHARS, MEDIA_SNIFF_BYTES, ROOT_FOLDER_NAME, TRASH_RETENTION_DAYS};
-use crate::db::{now_epoch_ms, Db};
+use crate::config::{
+    MAX_NAME_CHARS, MEDIA_SNIFF_BYTES, MILLIS_PER_SECOND, PAGE_OVERFETCH_ROWS, ROOT_FOLDER_NAME,
+    SECS_PER_DAY, TRASH_RETENTION_DAYS,
+};
+use crate::db::{Db, SQLITE_UNIQUE_CONSTRAINT_CODE, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::hash::BLAKE3_HEX_LEN;
 use crate::jobs::{JobKind, JobQueue};
@@ -43,18 +46,17 @@ use super::compression::find_report_for_version;
 use super::versions::current_usage_bytes;
 use super::{Actor, RequestMeta, file_snapshot, folder_snapshot};
 
-/// Seconds in one day (unit conversion for the trash-retention window).
-const SECS_PER_DAY: u64 = 86_400;
-/// Milliseconds in one second (unit conversion).
-const MS_PER_SEC: i64 = 1000;
 /// Milliseconds in the trash-retention window (FR-F6, [`TRASH_RETENTION_DAYS`]).
-const TRASH_RETENTION_MS: i64 = TRASH_RETENTION_DAYS as i64 * SECS_PER_DAY as i64 * MS_PER_SEC;
+const TRASH_RETENTION_MS: i64 =
+    TRASH_RETENTION_DAYS as i64 * SECS_PER_DAY as i64 * MILLIS_PER_SECOND;
 /// Retries for a version insert that loses a race on the
-/// `UNIQUE (file_id, version)` constraint (SQLite error code 2067).
+/// `UNIQUE (file_id, version)` constraint (see
+/// [`SQLITE_UNIQUE_CONSTRAINT_CODE`]).
 /// A retry re-reads `MAX(version)` inside a fresh transaction.
+/// This is a different retry budget from the background-job retry
+/// budget `JOB_MAX_ATTEMPTS` in `config.rs`: the two share the value 3
+/// by coincidence, not by design — do not merge them.
 const VERSION_INSERT_MAX_ATTEMPTS: u32 = 3;
-/// SQLite extended error code for a unique-constraint violation.
-const SQLITE_UNIQUE_CONSTRAINT_CODE: &str = "2067";
 
 /// Validate a file or folder name (FR-F1): non-empty, at most
 /// [`MAX_NAME_CHARS`] characters, no path separators, no NUL, and never
@@ -310,20 +312,24 @@ const FILE_COLUMNS: &str = "f.id, f.folder_id, f.owner_id, f.name, \
     v.version AS current_version, f.metadata_version AS version, v.size_bytes AS size_bytes, \
     f.is_deleted, f.deleted_at, f.created_at, f.updated_at";
 /// Join fragment for the current version of a file row.
-const FILE_VERSION_JOIN: &str =
-    "FROM files f LEFT JOIN versions v ON v.id = f.current_version_id";
+const FILE_VERSION_JOIN: &str = "FROM files f LEFT JOIN versions v ON v.id = f.current_version_id";
 
 /// Fetch one file (owned by `actor`, not deleted) with its current
 /// version. `NotFound` when it does not exist or belongs to someone else.
 pub async fn get_file(db: &Db, actor: &Actor, file_id: &str) -> AppResult<FileDto> {
-    let row: Option<FileRow> = sqlx::query_as(&format!(
-        "SELECT {FILE_COLUMNS} {FILE_VERSION_JOIN} \
-         WHERE f.id = ? AND f.owner_id = ? AND f.is_deleted = 0"
-    ))
-    .bind(file_id)
-    .bind(&actor.user_id)
-    .fetch_optional(db.pool())
-    .await?;
+    // Built with `QueryBuilder` (not `format!`): the column/join
+    // fragments are static and the values are bound parameters, so no
+    // string-concatenated SQL ever reaches the driver.
+    let mut builder = sqlx::QueryBuilder::new("SELECT ");
+    builder.push(FILE_COLUMNS);
+    builder.push(" ");
+    builder.push(FILE_VERSION_JOIN);
+    builder.push(" WHERE f.id = ");
+    builder.push_bind(file_id);
+    builder.push(" AND f.owner_id = ");
+    builder.push_bind(&actor.user_id);
+    builder.push(" AND f.is_deleted = 0");
+    let row: Option<FileRow> = builder.build_query_as().fetch_optional(db.pool()).await?;
     row.map(FileDto::from).ok_or(AppError::NotFound)
 }
 
@@ -348,14 +354,15 @@ pub(crate) async fn get_file_any_state(
     owner_id: &str,
     file_id: &str,
 ) -> AppResult<Option<FileDto>> {
-    let row: Option<FileRow> = sqlx::query_as(&format!(
-        "SELECT {FILE_COLUMNS} {FILE_VERSION_JOIN} \
-         WHERE f.id = ? AND f.owner_id = ?"
-    ))
-    .bind(file_id)
-    .bind(owner_id)
-    .fetch_optional(pool)
-    .await?;
+    let mut builder = sqlx::QueryBuilder::new("SELECT ");
+    builder.push(FILE_COLUMNS);
+    builder.push(" ");
+    builder.push(FILE_VERSION_JOIN);
+    builder.push(" WHERE f.id = ");
+    builder.push_bind(file_id);
+    builder.push(" AND f.owner_id = ");
+    builder.push_bind(owner_id);
+    let row: Option<FileRow> = builder.build_query_as().fetch_optional(pool).await?;
     Ok(row.map(FileDto::from))
 }
 
@@ -534,102 +541,64 @@ pub async fn list_children(
     };
     let page_size = page.page_size();
     let cursor = page.cursor()?;
-    let fetch = i64::from(page_size) + 1;
-    let folder_deleted = if trash { "is_deleted != 0" } else { "is_deleted = 0" };
+    let fetch = i64::from(page_size) + PAGE_OVERFETCH_ROWS;
+    // The deleted predicate is chosen from two static literals by the
+    // `trash` flag — never from user input — and pushed as a fragment.
+    let folder_deleted = if trash {
+        "is_deleted != 0"
+    } else {
+        "is_deleted = 0"
+    };
     let file_deleted = if trash {
         "f.is_deleted != 0"
     } else {
         "f.is_deleted = 0"
     };
 
-    let mut folders: Vec<FolderRow> = match &cursor {
-        Some(cursor) => {
-            sqlx::query_as(&format!(
-                "SELECT * FROM folders WHERE owner_id = ? AND parent_id = ? AND {folder_deleted} \
-                 AND (created_at < ? OR (created_at = ? AND id < ?)) \
-                 ORDER BY created_at DESC, id DESC LIMIT ?",
-            ))
-            .bind(&actor.user_id)
-            .bind(&parent.id)
-            .bind(cursor.created_at_ms)
-            .bind(cursor.created_at_ms)
-            .bind(&cursor.id)
-            .bind(fetch)
-            .fetch_all(db.pool())
-            .await?
-        }
-        None => {
-            sqlx::query_as(&format!(
-                "SELECT * FROM folders WHERE owner_id = ? AND parent_id = ? AND {folder_deleted} \
-                 ORDER BY created_at DESC, id DESC LIMIT ?",
-            ))
-            .bind(&actor.user_id)
-            .bind(&parent.id)
-            .bind(fetch)
-            .fetch_all(db.pool())
-            .await?
-        }
-    };
-    let mut files: Vec<FileRow> = match (&cursor, category) {
-        (Some(cursor), Some(category)) => {
-            sqlx::query_as(&format!(
-                "SELECT {FILE_COLUMNS} {FILE_VERSION_JOIN} \
-                 WHERE f.owner_id = ? AND f.folder_id = ? AND {file_deleted} AND f.category = ? \
-                 AND (f.created_at < ? OR (f.created_at = ? AND f.id < ?)) \
-                 ORDER BY f.created_at DESC, f.id DESC LIMIT ?"
-            ))
-            .bind(&actor.user_id)
-            .bind(&parent.id)
-            .bind(category.as_str())
-            .bind(cursor.created_at_ms)
-            .bind(cursor.created_at_ms)
-            .bind(&cursor.id)
-            .bind(fetch)
-            .fetch_all(db.pool())
-            .await?
-        }
-        (Some(cursor), None) => {
-            sqlx::query_as(&format!(
-                "SELECT {FILE_COLUMNS} {FILE_VERSION_JOIN} \
-                 WHERE f.owner_id = ? AND f.folder_id = ? AND {file_deleted} \
-                 AND (f.created_at < ? OR (f.created_at = ? AND f.id < ?)) \
-                 ORDER BY f.created_at DESC, f.id DESC LIMIT ?"
-            ))
-            .bind(&actor.user_id)
-            .bind(&parent.id)
-            .bind(cursor.created_at_ms)
-            .bind(cursor.created_at_ms)
-            .bind(&cursor.id)
-            .bind(fetch)
-            .fetch_all(db.pool())
-            .await?
-        }
-        (None, Some(category)) => {
-            sqlx::query_as(&format!(
-                "SELECT {FILE_COLUMNS} {FILE_VERSION_JOIN} \
-                 WHERE f.owner_id = ? AND f.folder_id = ? AND {file_deleted} AND f.category = ? \
-                 ORDER BY f.created_at DESC, f.id DESC LIMIT ?"
-            ))
-            .bind(&actor.user_id)
-            .bind(&parent.id)
-            .bind(category.as_str())
-            .bind(fetch)
-            .fetch_all(db.pool())
-            .await?
-        }
-        (None, None) => {
-            sqlx::query_as(&format!(
-                "SELECT {FILE_COLUMNS} {FILE_VERSION_JOIN} \
-                 WHERE f.owner_id = ? AND f.folder_id = ? AND {file_deleted} \
-                 ORDER BY f.created_at DESC, f.id DESC LIMIT ?"
-            ))
-            .bind(&actor.user_id)
-            .bind(&parent.id)
-            .bind(fetch)
-            .fetch_all(db.pool())
-            .await?
-        }
-    };
+    let mut folder_builder = sqlx::QueryBuilder::new("SELECT * FROM folders WHERE owner_id = ");
+    folder_builder.push_bind(&actor.user_id);
+    folder_builder.push(" AND parent_id = ");
+    folder_builder.push_bind(&parent.id);
+    folder_builder.push(" AND ");
+    folder_builder.push(folder_deleted);
+    if let Some(cursor) = &cursor {
+        folder_builder.push(" AND (created_at < ");
+        folder_builder.push_bind(cursor.created_at_ms);
+        folder_builder.push(" OR (created_at = ");
+        folder_builder.push_bind(cursor.created_at_ms);
+        folder_builder.push(" AND id < ");
+        folder_builder.push_bind(&cursor.id);
+        folder_builder.push("))");
+    }
+    folder_builder.push(" ORDER BY created_at DESC, id DESC LIMIT ");
+    folder_builder.push_bind(fetch);
+    let mut folders: Vec<FolderRow> = folder_builder.build_query_as().fetch_all(db.pool()).await?;
+    let mut file_builder = sqlx::QueryBuilder::new("SELECT ");
+    file_builder.push(FILE_COLUMNS);
+    file_builder.push(" ");
+    file_builder.push(FILE_VERSION_JOIN);
+    file_builder.push(" WHERE f.owner_id = ");
+    file_builder.push_bind(&actor.user_id);
+    file_builder.push(" AND f.folder_id = ");
+    file_builder.push_bind(&parent.id);
+    file_builder.push(" AND ");
+    file_builder.push(file_deleted);
+    if let Some(category) = category {
+        file_builder.push(" AND f.category = ");
+        file_builder.push_bind(category.as_str());
+    }
+    if let Some(cursor) = &cursor {
+        file_builder.push(" AND (f.created_at < ");
+        file_builder.push_bind(cursor.created_at_ms);
+        file_builder.push(" OR (f.created_at = ");
+        file_builder.push_bind(cursor.created_at_ms);
+        file_builder.push(" AND f.id < ");
+        file_builder.push_bind(&cursor.id);
+        file_builder.push("))");
+    }
+    file_builder.push(" ORDER BY f.created_at DESC, f.id DESC LIMIT ");
+    file_builder.push_bind(fetch);
+    let mut files: Vec<FileRow> = file_builder.build_query_as().fetch_all(db.pool()).await?;
 
     let mut merged: Vec<ListItem> = Vec::new();
     merged.extend(folders.drain(..).map(|row| ListItem::Folder(row.into())));
@@ -981,13 +950,11 @@ pub async fn restore_file(
     }
     let now_ms = now_epoch_ms();
     let current_version_id = file.current_version_id.clone().ok_or(AppError::Conflict)?;
-    let is_marker: i64 = sqlx::query_scalar(
-        "SELECT is_delete_marker FROM versions WHERE id = ?",
-    )
-    .bind(&current_version_id)
-    .fetch_optional(db.pool())
-    .await?
-    .ok_or(AppError::Conflict)?;
+    let is_marker: i64 = sqlx::query_scalar("SELECT is_delete_marker FROM versions WHERE id = ?")
+        .bind(&current_version_id)
+        .fetch_optional(db.pool())
+        .await?
+        .ok_or(AppError::Conflict)?;
     let mut tx = db.pool().begin().await?;
     let mut restored_version_id: Option<String> = None;
     if is_marker != 0 {
@@ -1022,39 +989,36 @@ pub async fn restore_file(
         restored_version_id = Some(version_id);
     }
     let changed = match &restored_version_id {
-        Some(version_id) => {
-            sqlx::query(
-                "UPDATE files SET is_deleted = 0, deleted_at = NULL, current_version_id = ?, \
+        Some(version_id) => sqlx::query(
+            "UPDATE files SET is_deleted = 0, deleted_at = NULL, current_version_id = ?, \
                  metadata_version = metadata_version + 1, updated_at = ? \
                  WHERE id = ? AND current_version_id IS ?",
-            )
-            .bind(version_id)
-            .bind(now_ms)
-            .bind(file_id)
-            .bind(&current_version_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-        }
-        None => {
-            sqlx::query(
-                "UPDATE files SET is_deleted = 0, deleted_at = NULL, \
+        )
+        .bind(version_id)
+        .bind(now_ms)
+        .bind(file_id)
+        .bind(&current_version_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected(),
+        None => sqlx::query(
+            "UPDATE files SET is_deleted = 0, deleted_at = NULL, \
                  metadata_version = metadata_version + 1, updated_at = ? \
                  WHERE id = ? AND is_deleted = 1",
-            )
-            .bind(now_ms)
-            .bind(file_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-        }
+        )
+        .bind(now_ms)
+        .bind(file_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected(),
     };
     if changed == 0 {
         tx.rollback().await?;
         return Err(AppError::Conflict);
     }
     let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
-    let mut event = ActivityEvent::file_action(&actor.user_id, "file.restored", file_id, &file.name);
+    let mut event =
+        ActivityEvent::file_action(&actor.user_id, "file.restored", file_id, &file.name);
     event.file_name_snapshot = name_snapshot;
     event.file_path_snapshot = path_snapshot;
     event.version_id = restored_version_id;
@@ -1203,18 +1167,24 @@ pub async fn restore_folder(
     // not a marker. Re-flag exactly those, using the subtree ids
     // collected in Rust (SQLite does not allow WITH inside a subquery).
     if !ids.is_empty() {
-        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let query = format!(
-            "UPDATE files SET is_deleted = 1, deleted_at = ? WHERE id IN ( \
-                 SELECT f.id FROM files f JOIN versions v ON v.id = f.current_version_id \
-                 WHERE v.is_delete_marker = 1 AND f.folder_id IN ({placeholders}) \
-             )"
+        // Built with `QueryBuilder`: the `IN (...)` list holds one bound
+        // parameter per id — the count varies, but no id is ever
+        // interpolated into the SQL text.
+        let mut builder = sqlx::QueryBuilder::new("UPDATE files SET is_deleted = 1, deleted_at = ");
+        builder.push_bind(now_ms);
+        builder.push(
+            " WHERE id IN (SELECT f.id FROM files f JOIN versions v \
+             ON v.id = f.current_version_id \
+             WHERE v.is_delete_marker = 1 AND f.folder_id IN (",
         );
-        let mut query = sqlx::query(&query).bind(now_ms);
-        for id in &ids {
-            query = query.bind(id);
+        for (index, id) in ids.iter().enumerate() {
+            if index > 0 {
+                builder.push(", ");
+            }
+            builder.push_bind(id);
         }
-        query.execute(&mut *tx).await?;
+        builder.push("))");
+        builder.build().execute(&mut *tx).await?;
     }
     let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
     let mut event =
@@ -1264,11 +1234,10 @@ pub async fn permanently_delete_folder(
     apply_meta(&mut event, meta);
     crate::audit::record(&mut tx, &event).await?;
     for folder_id in &ids {
-        let file_ids: Vec<(String,)> =
-            sqlx::query_as("SELECT id FROM files WHERE folder_id = ?")
-                .bind(folder_id)
-                .fetch_all(&mut *tx)
-                .await?;
+        let file_ids: Vec<(String,)> = sqlx::query_as("SELECT id FROM files WHERE folder_id = ?")
+            .bind(folder_id)
+            .fetch_all(&mut *tx)
+            .await?;
         for (file_id,) in file_ids {
             decrement_file_refcounts(&mut tx, &file_id).await?;
         }
@@ -1342,9 +1311,7 @@ pub async fn load_download_variant(
         etag: format!("\"{blob_hash}\""),
     };
     if variant == Some("compressed") {
-        if let Some(report) =
-            find_report_for_version(db.pool(), file_id, &version_id).await?
-        {
+        if let Some(report) = find_report_for_version(db.pool(), file_id, &version_id).await? {
             if let Some(compressed_hash) = report.compressed_blob_hash {
                 target.blob_hash = compressed_hash.clone();
                 target.size_bytes = report.compressed_size_bytes;
@@ -1577,8 +1544,7 @@ async fn finalize_upload_inner(
     // No size cap is enforced here: the multipart route enforces
     // SMALL_UPLOAD_MAX_BYTES while streaming, and tus creation enforces
     // TUS_MAX_UPLOAD_BYTES — this function serves both paths.
-    let (blob_hash, sha256_hex, counted) =
-        hash_staging_file(staging_path).await?;
+    let (blob_hash, sha256_hex, counted) = hash_staging_file(staging_path).await?;
     if counted != declared_size {
         return Err(AppError::validation_failed("upload.size_mismatch"));
     }
@@ -1590,10 +1556,11 @@ async fn finalize_upload_inner(
     // Quota (FR-V4): a dedup hit consumes no new storage.
     let deduped = blobs.exists(&blob_hash).await?;
     let new_bytes = if deduped { 0 } else { counted };
-    let quota: Option<Option<i64>> = sqlx::query_scalar("SELECT quota_bytes FROM users WHERE id = ?")
-        .bind(&actor.user_id)
-        .fetch_optional(db.pool())
-        .await?;
+    let quota: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT quota_bytes FROM users WHERE id = ?")
+            .bind(&actor.user_id)
+            .fetch_optional(db.pool())
+            .await?;
     if let Some(Some(quota_bytes)) = quota {
         let quota_bytes = u64::try_from(quota_bytes).unwrap_or(0);
         let used = current_usage_bytes(db, &actor.user_id).await?;
@@ -2002,12 +1969,27 @@ mod tests {
             parse_range(Some("bytes=0-1000"), 100),
             RangeOutcome::Ranged { start: 0, end: 99 }
         );
-        assert_eq!(parse_range(Some("bytes=100-200"), 100), RangeOutcome::Unsatisfiable);
-        assert_eq!(parse_range(Some("bytes=50-10"), 100), RangeOutcome::Unsatisfiable);
-        assert_eq!(parse_range(Some("bytes=-0"), 100), RangeOutcome::Unsatisfiable);
-        assert_eq!(parse_range(Some("bytes=0-0"), 0), RangeOutcome::Unsatisfiable);
+        assert_eq!(
+            parse_range(Some("bytes=100-200"), 100),
+            RangeOutcome::Unsatisfiable
+        );
+        assert_eq!(
+            parse_range(Some("bytes=50-10"), 100),
+            RangeOutcome::Unsatisfiable
+        );
+        assert_eq!(
+            parse_range(Some("bytes=-0"), 100),
+            RangeOutcome::Unsatisfiable
+        );
+        assert_eq!(
+            parse_range(Some("bytes=0-0"), 0),
+            RangeOutcome::Unsatisfiable
+        );
         // Multi-range and garbage are ignored (full response), not 416.
-        assert_eq!(parse_range(Some("bytes=0-9,20-29"), 100), RangeOutcome::Full);
+        assert_eq!(
+            parse_range(Some("bytes=0-9,20-29"), 100),
+            RangeOutcome::Full
+        );
         assert_eq!(parse_range(Some("items=0-9"), 100), RangeOutcome::Full);
         assert_eq!(parse_range(Some("bytes=abc"), 100), RangeOutcome::Full);
     }
@@ -2040,7 +2022,16 @@ mod tests {
         let data = b"same bytes, uploaded twice";
         let first_path = write_staging(&dir, data).await;
         let first = finalize_upload(
-            &db, &blobs, &jobs, &actor(), &meta(), None, "a.txt", &first_path, data.len() as u64, None,
+            &db,
+            &blobs,
+            &jobs,
+            &actor(),
+            &meta(),
+            None,
+            "a.txt",
+            &first_path,
+            data.len() as u64,
+            None,
         )
         .await
         .expect("first upload");
@@ -2048,7 +2039,16 @@ mod tests {
         assert!(!first.deduped);
         let second_path = write_staging(&dir, data).await;
         let second = finalize_upload(
-            &db, &blobs, &jobs, &actor(), &meta(), None, "b.txt", &second_path, data.len() as u64, None,
+            &db,
+            &blobs,
+            &jobs,
+            &actor(),
+            &meta(),
+            None,
+            "b.txt",
+            &second_path,
+            data.len() as u64,
+            None,
         )
         .await
         .expect("second upload");
@@ -2078,39 +2078,85 @@ mod tests {
         let jobs = JobQueue::new(db.clone());
         let first_path = write_staging(&dir, b"version one").await;
         let first = finalize_upload(
-            &db, &blobs, &jobs, &actor(), &meta(), None, "doc.txt", &first_path,
-            b"version one".len() as u64, None,
+            &db,
+            &blobs,
+            &jobs,
+            &actor(),
+            &meta(),
+            None,
+            "doc.txt",
+            &first_path,
+            b"version one".len() as u64,
+            None,
         )
         .await
         .expect("v1");
         let second_path = write_staging(&dir, b"version two!").await;
         let second = finalize_upload(
-            &db, &blobs, &jobs, &actor(), &meta(), None, "doc.txt", &second_path,
-            b"version two!".len() as u64, None,
+            &db,
+            &blobs,
+            &jobs,
+            &actor(),
+            &meta(),
+            None,
+            "doc.txt",
+            &second_path,
+            b"version two!".len() as u64,
+            None,
         )
         .await
         .expect("v2");
         assert_eq!(first.file_id, second.file_id);
         assert!(!second.is_new_file);
-        let file = get_file(&db, &actor(), &first.file_id).await.expect("get file");
+        let file = get_file(&db, &actor(), &first.file_id)
+            .await
+            .expect("get file");
         assert_eq!(file.current_version, Some(2));
         // The metadata version is independent of the content version:
         // two content versions exist, but the metadata version is still
         // 1 (no rename/move yet). A stale base_version is a 409.
         assert_eq!(file.version, 1);
-        let stale = rename_or_move_file(&db, &actor(), &meta(), &first.file_id, Some("renamed.txt"), None, 0).await;
+        let stale = rename_or_move_file(
+            &db,
+            &actor(),
+            &meta(),
+            &first.file_id,
+            Some("renamed.txt"),
+            None,
+            0,
+        )
+        .await;
         assert!(stale.is_err(), "stale base_version must conflict");
-        let unchanged = get_file(&db, &actor(), &first.file_id).await.expect("get file");
+        let unchanged = get_file(&db, &actor(), &first.file_id)
+            .await
+            .expect("get file");
         assert_eq!(unchanged.name, "doc.txt");
         assert_eq!(unchanged.current_version, Some(2));
         // Rename with the right base_version works and bumps the
         // metadata version; the old base_version is now stale.
-        let renamed = rename_or_move_file(&db, &actor(), &meta(), &first.file_id, Some("renamed.txt"), None, 1)
-            .await
-            .expect("rename with current base_version");
+        let renamed = rename_or_move_file(
+            &db,
+            &actor(),
+            &meta(),
+            &first.file_id,
+            Some("renamed.txt"),
+            None,
+            1,
+        )
+        .await
+        .expect("rename with current base_version");
         assert_eq!(renamed.name, "renamed.txt");
         assert_eq!(renamed.version, 2);
-        let stale_again = rename_or_move_file(&db, &actor(), &meta(), &first.file_id, Some("again.txt"), None, 1).await;
+        let stale_again = rename_or_move_file(
+            &db,
+            &actor(),
+            &meta(),
+            &first.file_id,
+            Some("again.txt"),
+            None,
+            1,
+        )
+        .await;
         assert!(stale_again.is_err(), "used base_version must conflict");
         // Trash creates a delete-marker version (v3) and flags the file.
         let trashed = trash_file(&db, &actor(), &meta(), &first.file_id)
@@ -2118,13 +2164,11 @@ mod tests {
             .expect("trash");
         assert!(trashed.is_deleted);
         assert_eq!(trashed.current_version, Some(3));
-        let marker: i64 = sqlx::query_scalar(
-            "SELECT is_delete_marker FROM versions WHERE id = ?",
-        )
-        .bind(trashed.current_version_id.as_deref().unwrap_or(""))
-        .fetch_one(db.pool())
-        .await
-        .expect("marker flag");
+        let marker: i64 = sqlx::query_scalar("SELECT is_delete_marker FROM versions WHERE id = ?")
+            .bind(trashed.current_version_id.as_deref().unwrap_or(""))
+            .fetch_one(db.pool())
+            .await
+            .expect("marker flag");
         assert_eq!(marker, 1);
         // Restore creates a new content version (v4) pointing at v2's blob.
         let restored = restore_file(&db, &actor(), &meta(), &first.file_id)

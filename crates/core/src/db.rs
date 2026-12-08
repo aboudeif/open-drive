@@ -11,6 +11,11 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use crate::config::Config;
 use crate::error::AppResult;
 
+/// SQLite error code for a unique-constraint violation
+/// (`SQLITE_CONSTRAINT_UNIQUE`, extended code 2067). The message text
+/// is never inspected for anything else.
+pub const SQLITE_UNIQUE_CONSTRAINT_CODE: &str = "2067";
+
 /// Cloneable database handle. The pool is cheap to clone and is shared
 /// across the whole server (handlers, job worker, services).
 #[derive(Debug, Clone)]
@@ -77,9 +82,7 @@ impl Db {
 pub fn now_epoch_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| {
-            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
-        })
+        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 

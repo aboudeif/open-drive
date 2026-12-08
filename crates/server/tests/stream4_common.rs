@@ -89,12 +89,8 @@ pub async fn seed_version(
     bytes: &[u8],
 ) -> String {
     let hash = hash_bytes(bytes);
-    let reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>> =
-        Box::pin(&bytes[..]);
-    app.blobs
-        .put(&hash, reader)
-        .await
-        .expect("seed blob");
+    let reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>> = Box::pin(&bytes[..]);
+    app.blobs.put(&hash, reader).await.expect("seed blob");
     let now_ms = now_epoch_ms();
     sqlx::query(
         "INSERT INTO blobs (hash, size_bytes, ref_count, sha256, created_at) \
@@ -108,13 +104,12 @@ pub async fn seed_version(
     .expect("seed blobs row");
     // Version number: one higher than the file's current max, so a
     // test can seed a second version of the same file.
-    let version_no: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(version), 0) + 1 FROM versions WHERE file_id = ?",
-    )
-    .bind(file_id)
-    .fetch_one(app.db.pool())
-    .await
-    .expect("next version number");
+    let version_no: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM versions WHERE file_id = ?")
+            .bind(file_id)
+            .fetch_one(app.db.pool())
+            .await
+            .expect("next version number");
     sqlx::query(
         "INSERT INTO versions (id, file_id, version, blob_hash, size_bytes, created_by, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -322,15 +317,7 @@ pub async fn thumbnail_via_api(
         Some(size) => format!("/v1/files/{file_id}/thumbnail?size={size}"),
         None => format!("/v1/files/{file_id}/thumbnail"),
     };
-    common::call_raw(
-        &app.app,
-        axum::http::Method::GET,
-        &uri,
-        user,
-        None,
-        &[],
-    )
-    .await
+    common::call_raw(&app.app, axum::http::Method::GET, &uri, user, None, &[]).await
 }
 
 /// Bytes `infer` recognises as a ZIP archive (used for the

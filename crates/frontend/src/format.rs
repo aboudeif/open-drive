@@ -5,7 +5,8 @@
 //! numbers come from the server. No locale strings live here.
 
 use crate::constants::{
-    BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB, SECONDS_PER_MINUTE,
+    BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB, MILLIS_PER_DAY, MILLIS_PER_HOUR,
+    MILLIS_PER_MINUTE, MILLIS_PER_SECOND, SECONDS_PER_MINUTE,
 };
 
 /// Human-readable byte size, e.g. `512 B`, `1.5 KB`, `3.8 MB`, `2.0 GB`.
@@ -51,12 +52,45 @@ pub fn date_part(timestamp: &str) -> &str {
 /// so the UI formats them for display instead of rendering the raw
 /// number. Pure Rust date math (the civil-from-days algorithm); the
 /// frontend has no chrono dependency.
-pub fn format_timestamp_ms(ms: i64) -> String {
-    const MILLIS_PER_DAY: i64 = 86_400_000;
-    const MILLIS_PER_HOUR: i64 = 3_600_000;
-    const MILLIS_PER_MINUTE: i64 = 60_000;
-    const MILLIS_PER_SECOND: i64 = 1_000;
+/// Civil-calendar constants (Howard Hinnant's days-from-civil /
+/// civil-from-days algorithms), mirroring the core's shared calendar
+/// module (`crates/core/src/calendar.rs`) with the same names and
+/// values. All constants below are named mathematical parts of the
+/// algorithm, not tunable business values; the arithmetic in
+/// [`format_timestamp_ms`] / [`date_to_epoch_ms`] is unchanged.
+const EPOCH_SHIFT_DAYS: i64 = 719_468;
+/// Days in one 400-year era.
+const DAYS_PER_ERA: i64 = 146_097;
+/// Years in one 400-year era.
+const YEARS_PER_ERA: i64 = 400;
+/// Days in a 4-year cycle (leap-year rule).
+const DAYS_PER_QUADRENNIUM: i64 = 1460;
+/// Days in a 100-year cycle (century rule).
+const DAYS_PER_CENTURY: i64 = 36_524;
+/// Days in a 400-year era minus the leap day (era rule).
+const DAYS_PER_ERA_LEAP_ADJUST: i64 = 146_096;
+/// Days in a (non-leap) year.
+const DAYS_PER_YEAR: i64 = 365;
+/// Months-per-year scaling in the month-prime formula.
+const MONTH_SCALE: i64 = 5;
+/// Days-per-month scaling in the month-prime formula.
+const DAYS_PER_MONTH_SCALE: i64 = 153;
+/// Month-prime threshold separating Jan/Feb from Mar–Dec.
+const MARCH_MONTH_PRIME: i64 = 10;
+/// Month offset for Mar–Dec (month_prime + 3).
+const MONTH_OFFSET_AFTER_FEB: i64 = 3;
+/// Month offset for Jan/Feb (month_prime - 9).
+const MONTH_OFFSET_BEFORE_MAR: i64 = 9;
+/// Last month counted in the previous year (February).
+const FEBRUARY: i64 = 2;
+/// Years in a leap-year cycle (divisible-by-4 rule).
+const YEARS_PER_LEAP_CYCLE: i64 = 4;
+/// Years in a century (divisible-by-100 rule).
+const YEARS_PER_CENTURY: i64 = 100;
+/// Rounding offset in the month-prime formula.
+const MONTH_ROUNDING: i64 = 2;
 
+pub fn format_timestamp_ms(ms: i64) -> String {
     let days = ms.div_euclid(MILLIS_PER_DAY);
     let day_ms = ms.rem_euclid(MILLIS_PER_DAY);
     let hour = day_ms / MILLIS_PER_HOUR;
@@ -65,16 +99,22 @@ pub fn format_timestamp_ms(ms: i64) -> String {
 
     // Days since the civil 1970-01-01 epoch, shifted to the civil
     // 0000-03-01 era start so leap-day arithmetic stays exact.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
+    let z = days + EPOCH_SHIFT_DAYS;
+    let era = z.div_euclid(DAYS_PER_ERA);
+    let doe = z.rem_euclid(DAYS_PER_ERA);
+    let yoe = (doe - doe / DAYS_PER_QUADRENNIUM + doe / DAYS_PER_CENTURY
+        - doe / DAYS_PER_ERA_LEAP_ADJUST)
+        / DAYS_PER_YEAR;
+    let y = yoe + era * YEARS_PER_ERA;
+    let doy = doe - (DAYS_PER_YEAR * yoe + yoe / YEARS_PER_LEAP_CYCLE - yoe / YEARS_PER_CENTURY);
+    let mp = (MONTH_SCALE * doy + MONTH_ROUNDING) / DAYS_PER_MONTH_SCALE;
+    let day = doy - (DAYS_PER_MONTH_SCALE * mp + MONTH_ROUNDING) / MONTH_SCALE + 1;
+    let month = if mp < MARCH_MONTH_PRIME {
+        mp + MONTH_OFFSET_AFTER_FEB
+    } else {
+        mp - MONTH_OFFSET_BEFORE_MAR
+    };
+    let year = if month <= FEBRUARY { y + 1 } else { y };
 
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
@@ -112,14 +152,18 @@ pub fn date_to_epoch_ms(date: &str) -> Option<i64> {
         return None;
     }
     // Days from civil (Howard Hinnant's algorithm).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400_000)
+    let y = if month <= FEBRUARY { year - 1 } else { year };
+    let era = y.div_euclid(YEARS_PER_ERA);
+    let yoe = y.rem_euclid(YEARS_PER_ERA);
+    let mp = if month > FEBRUARY {
+        month - MONTH_OFFSET_AFTER_FEB
+    } else {
+        month + MONTH_OFFSET_BEFORE_MAR
+    };
+    let doy = (DAYS_PER_MONTH_SCALE * mp + MONTH_ROUNDING) / MONTH_SCALE + day - 1;
+    let doe = yoe * DAYS_PER_YEAR + yoe / YEARS_PER_LEAP_CYCLE - yoe / YEARS_PER_CENTURY + doy;
+    let days = era * DAYS_PER_ERA + doe - EPOCH_SHIFT_DAYS;
+    Some(days * MILLIS_PER_DAY)
 }
 
 #[cfg(test)]
@@ -161,10 +205,7 @@ mod tests {
             "2024-02-29T12:00:00Z"
         );
         // Leap century (2000 is divisible by 400, so it has Feb 29).
-        assert_eq!(
-            format_timestamp_ms(951_782_401_000),
-            "2000-02-29T00:00:01Z"
-        );
+        assert_eq!(format_timestamp_ms(951_782_401_000), "2000-02-29T00:00:01Z");
     }
 
     #[test]

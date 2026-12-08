@@ -11,18 +11,14 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::api::{
     ApiError, FileItem, ShareCreateRequest, ShareLink, create_share, list_shares, revoke_share,
 };
-use crate::constants::SHARE_ROLES;
-use crate::i18n::{tr, tr_params, use_locale};
+use crate::constants::{SHARE_ROLE_DEFAULT, SHARE_ROLES};
+use crate::i18n::{tr, tr_params};
 
 /// Share dialog for one file (or folder).
 #[component]
-pub fn ShareDialog(
-    file: FileItem,
-    #[prop(into)] on_close: Callback<()>,
-) -> impl IntoView {
-    let locale = use_locale();
+pub fn ShareDialog(file: FileItem, #[prop(into)] on_close: Callback<()>) -> impl IntoView {
     let links: RwSignal<Vec<ShareLink>> = RwSignal::new(Vec::new());
-    let role: RwSignal<String> = RwSignal::new("viewer".to_string());
+    let role: RwSignal<String> = RwSignal::new(SHARE_ROLE_DEFAULT.to_string());
     let password: RwSignal<String> = RwSignal::new(String::new());
     let expires_at: RwSignal<String> = RwSignal::new(String::new());
     let download_limit: RwSignal<String> = RwSignal::new(String::new());
@@ -99,9 +95,8 @@ pub fn ShareDialog(
         let copied = copied;
         spawn_local(async move {
             let mut done = false;
-            if let Some(window) = web_sys::window()
-                && let Some(clipboard) = window.navigator().clipboard()
-            {
+            if let Some(window) = web_sys::window() {
+                let clipboard = window.navigator().clipboard();
                 done = JsFuture::from(clipboard.write_text(&url)).await.is_ok();
             }
             copied.set(done);
@@ -118,12 +113,12 @@ pub fn ShareDialog(
                         on:change=move |ev| role.set(event_target_value(&ev))
                     >
                         <For each=move || SHARE_ROLES key=|role| *role let:role_name>
-                            <option value=role_name>{move || tr(&format!("share.role_{role_name}"), locale.get())}</option>
+                            <option value=role_name>{move || tr(&format!("share.role_{role_name}"))}</option>
                         </For>
                     </select>
                 </label>
                 <p class="hint">
-                    {move || tr(&format!("share.{}_hint", role.get()), locale.get())}
+                    {move || tr(&format!("share.{}_hint", role.get()))}
                 </p>
                 <label class="form-field">
                     <span>{move || tr("share.password")}</span>
@@ -178,7 +173,7 @@ pub fn ShareDialog(
                 </button>
                 <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                     <p class="error" role="alert">
-                        {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                        {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                     </p>
                 </Show>
                 <Show when=move || created_link.get().is_some() fallback=|| view! { <></> }>
@@ -223,15 +218,13 @@ pub fn ShareDialog(
 /// closures never move shared state).
 #[component]
 fn ShareRow(link: ShareLink, links: RwSignal<Vec<ShareLink>>, file_id: String) -> impl IntoView {
-    let locale = use_locale();
     let link_for_copy = link.clone();
     let link_id = link.id.clone();
     let copy = move |_| {
         let url = link_for_copy.public_url();
         spawn_local(async move {
-            if let Some(window) = web_sys::window()
-                && let Some(clipboard) = window.navigator().clipboard()
-            {
+            if let Some(window) = web_sys::window() {
+                let clipboard = window.navigator().clipboard();
                 let _ = JsFuture::from(clipboard.write_text(&url)).await;
             }
         });
@@ -263,11 +256,10 @@ fn ShareRow(link: ShareLink, links: RwSignal<Vec<ShareLink>>, file_id: String) -
     view! {
         <li class="share-row" data-testid="share-row">
             <span>{label}</span>
-            <span>{move || tr(&role_key, locale.get())}</span>
+            <span>{move || tr(&role_key)}</span>
             <span>
                 {move || tr_params(
                     "share.downloads_used",
-                    locale.get(),
                     &[("used", &used), ("limit", &limit)],
                 )}
             </span>

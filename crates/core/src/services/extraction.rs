@@ -36,13 +36,13 @@
 //! [`TEXT_EXTRACT_INPUT_MAX_BYTES`] bounds the bytes read per file;
 //! [`TEXT_EXTRACT_CHARS_MAX`] bounds the text stored per file.
 //!
-//! Format data lives in the named [`FORMAT_RULES`] table at the top of
-//! this module (NFR-C5: data as constants, never an inline lookup in a
+//! Format data lives in `data/extraction-formats.json`, loaded once by
+//! [`format_rules`] (NFR-C5: data, never an inline lookup in a
 //! handler). Detection prefers the stored `detected_mime` (magic bytes,
 //! set once at upload) and falls back to the file-name extension.
 
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures::StreamExt;
 use serde::Deserialize;
@@ -51,9 +51,9 @@ use crate::config::{
     SEARCH_INDEXED_FALSE, SEARCH_INDEXED_TRUE, SEARCH_OOXML_MAX_ENTRIES, TEXT_EXTRACT_CHARS_MAX,
     TEXT_EXTRACT_INPUT_MAX_BYTES,
 };
-use crate::db::{now_epoch_ms, Db};
+use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
-use crate::jobs::{run_blocking, Job};
+use crate::jobs::{Job, run_blocking};
 use crate::storage::BlobStore;
 
 /// Payload of an `extract_text` job, as enqueued by Stream 3
@@ -104,8 +104,103 @@ impl std::fmt::Display for ExtractError {
 impl std::error::Error for ExtractError {}
 
 // ---------------------------------------------------------------------------
-// Format table (NFR-C5: data as named constants)
+// Format table (NFR-C5: data file, not an inline table)
 // ---------------------------------------------------------------------------
+
+/// The formats data file, embedded at compile time (NFR-C5).
+const FORMATS_JSON: &str = include_str!("../../data/extraction-formats.json");
+
+/// Version of the formats data file this code understands.
+const FORMATS_FILE_VERSION: u32 = 1;
+
+/// One row of the format table, as stored in the data file.
+#[derive(Debug, Deserialize)]
+struct FormatEntry {
+    mime: String,
+    extensions: Vec<String>,
+    kind: String,
+}
+
+/// The parsed formats data file.
+#[derive(Debug, Deserialize)]
+struct FormatsFile {
+    version: u32,
+    formats: Vec<FormatEntry>,
+}
+
+/// One row of the format table: the magic-detected MIME, the file-name
+/// extensions that map to it, and the extractor.
+struct FormatRule {
+    mime: String,
+    extensions: Vec<String>,
+    kind: ExtractorKind,
+}
+
+/// Map a data-file kind string to its extractor. Unknown kinds are a
+/// data defect, caught at startup by [`format_rules`].
+fn format_kind(value: &str) -> Option<ExtractorKind> {
+    match value {
+        "plain_text" => Some(ExtractorKind::PlainText),
+        "html" => Some(ExtractorKind::Html),
+        "pdf" => Some(ExtractorKind::Pdf),
+        "ooxml_docx" => Some(ExtractorKind::Ooxml(OoxmlKind::Docx)),
+        "ooxml_xlsx" => Some(ExtractorKind::Ooxml(OoxmlKind::Xlsx)),
+        "ooxml_pptx" => Some(ExtractorKind::Ooxml(OoxmlKind::Pptx)),
+        _ => None,
+    }
+}
+
+/// Format → extractor mapping (FR-Q2), loaded once from the data file.
+/// MIME wins over extension: a `.docx` that is really a zip of
+/// something else is classified by its detected MIME, and an OOXML file
+/// misdetected as generic `application/zip` is still caught by its
+/// extension.
+fn format_rules() -> &'static [FormatRule] {
+    static RULES: OnceLock<Vec<FormatRule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let file: FormatsFile =
+            serde_json::from_str(FORMATS_JSON).expect("extraction formats file must be valid JSON");
+        assert_eq!(
+            file.version, FORMATS_FILE_VERSION,
+            "extraction formats file version mismatch"
+        );
+        file.formats
+            .into_iter()
+            .map(|entry| {
+                let kind = format_kind(&entry.kind)
+                    .expect("extraction formats file must use a known kind");
+                FormatRule {
+                    mime: entry.mime,
+                    extensions: entry.extensions,
+                    kind,
+                }
+            })
+            .collect()
+    })
+}
+
+/// Pick the extractor for a file: detected MIME first, then the
+/// file-name extension, then any `text/*` MIME as plain text.
+/// `None` means "not extractable in the MVP" (images, audio, archives…):
+/// the file stays name-searchable only.
+pub fn extractor_for(detected_mime: Option<&str>, file_name: &str) -> Option<ExtractorKind> {
+    if let Some(mime) = detected_mime {
+        let mime = mime.trim().to_ascii_lowercase();
+        if let Some(rule) = format_rules().iter().find(|rule| rule.mime == mime) {
+            return Some(rule.kind);
+        }
+        if mime.starts_with("text/") {
+            return Some(ExtractorKind::PlainText);
+        }
+    }
+    let extension = file_name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())?;
+    format_rules()
+        .iter()
+        .find(|rule| rule.extensions.iter().any(|ext| ext == &extension))
+        .map(|rule| rule.kind)
+}
 
 /// How a format's text is extracted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,89 +224,6 @@ pub enum OoxmlKind {
     Xlsx,
     /// Presentation (`ppt/slides/*.xml`).
     Pptx,
-}
-
-/// One row of the format table: the magic-detected MIME, the file-name
-/// extensions that map to it, and the extractor.
-struct FormatRule {
-    mime: &'static str,
-    extensions: &'static [&'static str],
-    kind: ExtractorKind,
-}
-
-/// Format → extractor mapping (FR-Q2). MIME wins over extension: a
-/// `.docx` that is really a zip of something else is classified by its
-/// detected MIME, and an OOXML file misdetected as generic `application/
-/// zip` is still caught by its extension.
-const FORMAT_RULES: &[FormatRule] = &[
-    FormatRule {
-        mime: "text/plain",
-        extensions: &["txt", "md", "markdown", "csv", "json", "log"],
-        kind: ExtractorKind::PlainText,
-    },
-    FormatRule {
-        mime: "text/markdown",
-        extensions: &["md", "markdown"],
-        kind: ExtractorKind::PlainText,
-    },
-    FormatRule {
-        mime: "text/csv",
-        extensions: &["csv"],
-        kind: ExtractorKind::PlainText,
-    },
-    FormatRule {
-        mime: "application/json",
-        extensions: &["json"],
-        kind: ExtractorKind::PlainText,
-    },
-    FormatRule {
-        mime: "text/html",
-        extensions: &["html", "htm"],
-        kind: ExtractorKind::Html,
-    },
-    FormatRule {
-        mime: "application/pdf",
-        extensions: &["pdf"],
-        kind: ExtractorKind::Pdf,
-    },
-    FormatRule {
-        mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        extensions: &["docx"],
-        kind: ExtractorKind::Ooxml(OoxmlKind::Docx),
-    },
-    FormatRule {
-        mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        extensions: &["xlsx"],
-        kind: ExtractorKind::Ooxml(OoxmlKind::Xlsx),
-    },
-    FormatRule {
-        mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        extensions: &["pptx"],
-        kind: ExtractorKind::Ooxml(OoxmlKind::Pptx),
-    },
-];
-
-/// Pick the extractor for a file: detected MIME first, then the
-/// file-name extension, then any `text/*` MIME as plain text.
-/// `None` means "not extractable in the MVP" (images, audio, archives…):
-/// the file stays name-searchable only.
-pub fn extractor_for(detected_mime: Option<&str>, file_name: &str) -> Option<ExtractorKind> {
-    if let Some(mime) = detected_mime {
-        let mime = mime.trim().to_ascii_lowercase();
-        if let Some(rule) = FORMAT_RULES.iter().find(|rule| rule.mime == mime) {
-            return Some(rule.kind);
-        }
-        if mime.starts_with("text/") {
-            return Some(ExtractorKind::PlainText);
-        }
-    }
-    let extension = file_name
-        .rsplit_once('.')
-        .map(|(_, extension)| extension.to_ascii_lowercase())?;
-    FORMAT_RULES
-        .iter()
-        .find(|rule| rule.extensions.contains(&extension.as_str()))
-        .map(|rule| rule.kind)
 }
 
 // ---------------------------------------------------------------------------
@@ -309,12 +321,13 @@ fn unescape_html_entities(text: &str) -> String {
             continue;
         }
         let entity = &rest[..semi];
-        if let Some((_, replacement)) = HTML_NAMED_ENTITIES
-            .iter()
-            .find(|(name, _)| *name == entity)
+        if let Some((_, replacement)) = HTML_NAMED_ENTITIES.iter().find(|(name, _)| *name == entity)
         {
             out.push(*replacement);
-        } else if let Some(number) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+        } else if let Some(number) = entity
+            .strip_prefix("#x")
+            .or_else(|| entity.strip_prefix("#X"))
+        {
             if let Ok(code) = u32::from_str_radix(number, 16) {
                 out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
             } else {
@@ -369,8 +382,7 @@ fn is_wanted_part(kind: OoxmlKind, name: &str) -> bool {
         OoxmlKind::Docx => name == OOXML_DOCX_DOCUMENT_PART,
         OoxmlKind::Xlsx => {
             name == OOXML_XLSX_SHARED_STRINGS_PART
-                || (name.starts_with(OOXML_XLSX_SHEET_PREFIX)
-                    && name.ends_with(OOXML_XML_SUFFIX))
+                || (name.starts_with(OOXML_XLSX_SHEET_PREFIX) && name.ends_with(OOXML_XML_SUFFIX))
         }
         OoxmlKind::Pptx => {
             name.starts_with(OOXML_PPTX_SLIDE_PREFIX) && name.ends_with(OOXML_XML_SUFFIX)
@@ -391,11 +403,12 @@ fn extract_ooxml(bytes: &[u8], kind: OoxmlKind) -> Result<String, ExtractError> 
     }
     let mut part_names: Vec<String> = Vec::new();
     for index in 0..archive.len() {
+        // zip 0.9 returns the entry name as `Result<Cow<str>, ZipError>`.
         let name = archive
             .name_for_index(index)
-            .ok_or(ExtractError::Corrupt)?;
-        if is_wanted_part(kind, name) {
-            part_names.push(name.to_string());
+            .map_err(|_| ExtractError::Corrupt)?;
+        if is_wanted_part(kind, &name) {
+            part_names.push(name.into_owned());
         }
     }
     let mut text = String::new();
@@ -441,13 +454,14 @@ fn xml_text_nodes(xml: &str) -> Result<String, quick_xml::Error> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Text(event)) => {
-                if let Ok(text) = event.unescape() {
-                    if !text.is_empty() {
-                        if !out.is_empty() {
-                            out.push(' ');
-                        }
-                        out.push_str(&text);
+                // quick-xml 0.42 removed `unescape()`; `xml10_content`
+                // returns the unescaped text directly.
+                let text = event.xml10_content();
+                if !text.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
                     }
+                    out.push_str(&text);
                 }
             }
             Ok(Event::Eof) => break,
@@ -554,11 +568,10 @@ pub async fn handle_extract_text(ctx: &ExtractCtx, payload: &ExtractPayload) -> 
     if file.current_version_id.as_deref() != Some(payload.version_id.as_str()) {
         return Ok(());
     }
-    let size: Option<i64> =
-        sqlx::query_scalar("SELECT size_bytes FROM versions WHERE id = ?")
-            .bind(&payload.version_id)
-            .fetch_optional(ctx.db.pool())
-            .await?;
+    let size: Option<i64> = sqlx::query_scalar("SELECT size_bytes FROM versions WHERE id = ?")
+        .bind(&payload.version_id)
+        .fetch_optional(ctx.db.pool())
+        .await?;
     let Some(size) = size else {
         return Ok(());
     };
@@ -629,7 +642,13 @@ mod tests {
     fn minimal_pdf(text: &str) -> Vec<u8> {
         let safe: String = text
             .chars()
-            .map(|ch| if matches!(ch, '(' | ')' | '\\') { ' ' } else { ch })
+            .map(|ch| {
+                if matches!(ch, '(' | ')' | '\\') {
+                    ' '
+                } else {
+                    ch
+                }
+            })
             .collect();
         let content = format!("BT /F1 24 Tf 100 700 Td ({safe}) Tj ET");
         let objects: Vec<Vec<u8>> = vec![
@@ -744,7 +763,9 @@ mod tests {
                 )
                 .expect("start entry");
             writer
-                .write_all(b"<worksheet><sheetData><row><c><v>42</v></c></row></sheetData></worksheet>")
+                .write_all(
+                    b"<worksheet><sheetData><row><c><v>42</v></c></row></sheetData></worksheet>",
+                )
                 .expect("write part");
             writer.finish().expect("finish zip").into_inner()
         };
@@ -813,8 +834,7 @@ mod tests {
     fn over_cap_input_is_too_large_and_text_is_truncated() {
         let big = vec![b'a'; TEXT_EXTRACT_INPUT_MAX_BYTES as usize + 1];
         assert_eq!(
-            extract_bytes(&big, Some("text/plain"), "big.txt")
-                .expect_err("over-cap must fail"),
+            extract_bytes(&big, Some("text/plain"), "big.txt").expect_err("over-cap must fail"),
             ExtractError::TooLarge
         );
         let long = "word ".repeat(TEXT_EXTRACT_CHARS_MAX);
@@ -833,8 +853,7 @@ mod tests {
 
     #[test]
     fn xml_text_nodes_join_with_spaces_and_unescape() {
-        let out = xml_text_nodes("<root><a>one &amp; two</a><b>three</b></root>")
-            .expect("xml");
+        let out = xml_text_nodes("<root><a>one &amp; two</a><b>three</b></root>").expect("xml");
         assert_eq!(out, "one & two three");
         assert!(xml_text_nodes("<root><unclosed>").is_err());
     }
@@ -868,7 +887,10 @@ mod tests {
             assert_eq!(extractor_for(Some(mime), name), Some(expected));
         }
         assert_eq!(extractor_for(Some("image/png"), "a.png"), None);
-        assert_eq!(extractor_for(Some("application/octet-stream"), "a.docx"), Some(ExtractorKind::Ooxml(OoxmlKind::Docx)));
+        assert_eq!(
+            extractor_for(Some("application/octet-stream"), "a.docx"),
+            Some(ExtractorKind::Ooxml(OoxmlKind::Docx))
+        );
     }
 
     // -- Handler test against a real migrated SQLite database -----------
@@ -912,8 +934,10 @@ mod tests {
         bytes: &[u8],
     ) -> String {
         let hash = hash_bytes(bytes);
+        // `put` takes an owned `'static` reader, so the bytes are
+        // cloned into a `Cursor` instead of borrowed from the caller.
         blobs
-            .put(&hash, Box::pin(&bytes[..]))
+            .put(&hash, Box::pin(std::io::Cursor::new(bytes.to_vec())))
             .await
             .expect("put blob");
         sqlx::query("INSERT OR IGNORE INTO users (id, email, password_hash, display_name, created_at, updated_at) VALUES ('user-1', 'a@example.com', 'x', 'A', 0, 0)")
@@ -924,12 +948,14 @@ mod tests {
             .execute(db.pool())
             .await
             .expect("seed folder");
-        sqlx::query("INSERT INTO blobs (hash, size_bytes, ref_count, created_at) VALUES (?, ?, 1, 0)")
-            .bind(&hash)
-            .bind(bytes.len() as i64)
-            .execute(db.pool())
-            .await
-            .expect("seed blob row");
+        sqlx::query(
+            "INSERT INTO blobs (hash, size_bytes, ref_count, created_at) VALUES (?, ?, 1, 0)",
+        )
+        .bind(&hash)
+        .bind(bytes.len() as i64)
+        .execute(db.pool())
+        .await
+        .expect("seed blob row");
         sqlx::query("INSERT INTO files (id, folder_id, owner_id, name, detected_mime, category, current_version_id, created_at, updated_at) VALUES (?, 'folder-1', 'user-1', ?, ?, 'other', ?, 1000, 1000)")
             .bind(file_id)
             .bind(name)

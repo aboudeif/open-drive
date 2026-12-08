@@ -236,11 +236,10 @@ impl JobQueue {
 
     /// Fetch one job by id.
     pub async fn find_by_id(&self, job_id: &str) -> AppResult<Option<Job>> {
-        let row: Option<JobRow> =
-            sqlx::query_as("SELECT * FROM jobs WHERE id = ?")
-                .bind(job_id)
-                .fetch_optional(self.db.pool())
-                .await?;
+        let row: Option<JobRow> = sqlx::query_as("SELECT * FROM jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(self.db.pool())
+            .await?;
         row.map(JobRow::into_job).transpose()
     }
 
@@ -256,9 +255,7 @@ impl JobQueue {
             interval.tick().await;
             match self.claim_next().await {
                 Ok(Some(job)) => {
-                    let handler = handlers
-                        .iter()
-                        .find(|handler| handler.kind() == job.kind);
+                    let handler = handlers.iter().find(|handler| handler.kind() == job.kind);
                     match handler {
                         Some(handler) => match handler.handle(&job).await {
                             Ok(()) => {
@@ -345,7 +342,9 @@ mod tests {
 
     #[tokio::test]
     async fn run_blocking_returns_the_closure_result() {
-        let result = run_blocking(|| Ok::<u32, AppError>(7)).await.expect("blocking");
+        let result = run_blocking(|| Ok::<u32, AppError>(7))
+            .await
+            .expect("blocking");
         assert_eq!(result, 7);
     }
 }

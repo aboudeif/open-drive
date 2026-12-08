@@ -18,7 +18,9 @@
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
-use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, RANGE};
+use axum::http::header::{
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, RANGE,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -28,17 +30,17 @@ use serde::Deserialize;
 use crate::state::AppState;
 use open_drive_core::config::{MULTIPART_FORM_OVERHEAD_BYTES, SMALL_UPLOAD_MAX_BYTES};
 use open_drive_core::error::{AppError, AppResult};
-use open_drive_core::services::files::{
-    create_folder, finalize_upload, get_file, get_file_including_deleted, get_folder, get_item,
-    list_children, load_download_variant, parse_range, permanently_delete_file,
-    permanently_delete_folder, rename_or_move_file, rename_or_move_folder, restore_file,
-    restore_folder, trash_file, trash_folder, DownloadTarget, FileDto, RangeOutcome,
-};
 use open_drive_core::services::Actor;
+use open_drive_core::services::files::{
+    DownloadTarget, FileDto, RangeOutcome, create_folder, finalize_upload, get_file,
+    get_file_including_deleted, get_folder, get_item, list_children, load_download_variant,
+    parse_range, permanently_delete_file, permanently_delete_folder, rename_or_move_file,
+    rename_or_move_folder, restore_file, restore_folder, trash_file, trash_folder,
+};
 use open_drive_core::services::versions::{list_versions, restore_version};
 use open_drive_core::types::{Id, PageParams};
 
-use super::auth::{request_meta, CurrentUser};
+use super::auth::{CurrentUser, request_meta};
 
 /// Content-Type used when no detected MIME is stored yet (Stream 4's
 /// classification has not run). Never the extension (FR-F9).
@@ -57,7 +59,12 @@ pub fn routes(state: AppState) -> Router<AppState> {
                 .post(create_handler)
                 .layer(DefaultBodyLimit::max(multipart_limit)),
         )
-        .route("/v1/files/{id}", get(get_item_handler).patch(patch_handler).delete(delete_handler))
+        .route(
+            "/v1/files/{id}",
+            get(get_item_handler)
+                .patch(patch_handler)
+                .delete(delete_handler),
+        )
         .route("/v1/files/{id}/content", get(download_handler))
         .route("/v1/files/{id}/restore", post(restore_handler))
         .route("/v1/files/{id}/versions", get(list_versions_handler))
@@ -149,7 +156,10 @@ async fn download_handler(
         event.actor_ip = meta.actor_ip.clone();
         event.user_agent = meta.user_agent.clone();
         event.correlation_id = meta.correlation_id.clone();
-        if open_drive_core::audit::record(&mut tx, &event).await.is_ok() {
+        if open_drive_core::audit::record(&mut tx, &event)
+            .await
+            .is_ok()
+        {
             let _ = tx.commit().await;
         }
     });
@@ -205,11 +215,7 @@ pub(crate) async fn serve_download(
             let length = end - start + 1;
             let mut response_headers = HeaderMap::new();
             set_header(&mut response_headers, CONTENT_TYPE, content_type);
-            set_header(
-                &mut response_headers,
-                CONTENT_LENGTH,
-                &length.to_string(),
-            );
+            set_header(&mut response_headers, CONTENT_LENGTH, &length.to_string());
             set_header(
                 &mut response_headers,
                 CONTENT_RANGE,
@@ -244,7 +250,10 @@ pub(crate) async fn serve_download(
 }
 
 /// Read one header value as `&str`, if present and valid.
-fn header_value<'a>(headers: &'a HeaderMap, name: axum::http::header::HeaderName) -> Option<&'a str> {
+fn header_value<'a>(
+    headers: &'a HeaderMap,
+    name: axum::http::header::HeaderName,
+) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
 
@@ -327,10 +336,7 @@ pub(crate) async fn upload_multipart_as(
     let mut multipart = Multipart::from_request(request, state)
         .await
         .map_err(|_| AppError::validation_failed("upload.invalid_multipart"))?;
-    let staging_path = state
-        .config
-        .staging_dir
-        .join(format!("{}.part", Id::new()));
+    let staging_path = state.config.staging_dir.join(format!("{}.part", Id::new()));
     if let Some(parent) = staging_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -357,9 +363,11 @@ pub(crate) async fn upload_multipart_as(
                 file_name = field.file_name().map(|name| name.to_string());
                 let mut out = tokio::fs::File::create(&staging_path).await?;
                 use tokio::io::AsyncWriteExt;
-                while let Some(chunk) = field.chunk().await.map_err(|_| {
-                    AppError::validation_failed("upload.invalid_multipart")
-                })? {
+                while let Some(chunk) = field
+                    .chunk()
+                    .await
+                    .map_err(|_| AppError::validation_failed("upload.invalid_multipart"))?
+                {
                     size += chunk.len() as u64;
                     if size > SMALL_UPLOAD_MAX_BYTES {
                         drop(out);
@@ -375,9 +383,12 @@ pub(crate) async fn upload_multipart_as(
             _ => {
                 // Unknown fields are drained, not buffered: a stray
                 // large field must not land in RAM.
-                while let Some(_chunk) = field.chunk().await.map_err(|_| {
-                    AppError::validation_failed("upload.invalid_multipart")
-                })? {}
+                while let Some(_chunk) = field
+                    .chunk()
+                    .await
+                    .map_err(|_| AppError::validation_failed("upload.invalid_multipart"))?
+                {
+                }
             }
         }
     }
@@ -390,9 +401,7 @@ pub(crate) async fn upload_multipart_as(
     // A caller-supplied destination (the share target) wins over the
     // form field: a file-drop client must not be able to redirect the
     // upload elsewhere by sending its own `parent_id`.
-    let parent_id = parent_override
-        .map(str::to_string)
-        .or(parent_id);
+    let parent_id = parent_override.map(str::to_string).or(parent_id);
     let meta = request_meta(&headers);
     let completed = finalize_upload(
         &state.db,
@@ -518,7 +527,10 @@ async fn restore_handler(
 ) -> AppResult<Json<serde_json::Value>> {
     let meta = request_meta(&headers);
     let actor = user.as_actor();
-    if get_file_including_deleted(&state.db, &actor, &id).await.is_ok() {
+    if get_file_including_deleted(&state.db, &actor, &id)
+        .await
+        .is_ok()
+    {
         let file = restore_file(&state.db, &actor, &meta, &id).await?;
         return Ok(Json(serde_json::to_value(file)?));
     }

@@ -11,14 +11,13 @@ use leptos::prelude::*;
 
 use crate::api::FileItem;
 use crate::format::{format_duration, format_size};
-use crate::i18n::{tr, use_locale};
+use crate::i18n::tr;
 
 /// Track list + player for audio files.
 #[component]
 pub fn MusicPlayer(tracks: RwSignal<Vec<FileItem>>) -> impl IntoView {
-    let locale = use_locale();
     let selected: RwSignal<Option<String>> = RwSignal::new(None);
-    /// `None` = not checked yet; `Some(true)` = the browser can play it.
+    // `None` = not checked yet; `Some(true)` = the browser can play it.
     let playable: RwSignal<Option<bool>> = RwSignal::new(None);
 
     // Whenever the selection changes, ask the browser whether it can
@@ -97,7 +96,7 @@ pub fn MusicPlayer(tracks: RwSignal<Vec<FileItem>>) -> impl IntoView {
                                             controls
                                             preload="metadata"
                                             data-testid="audio-element"
-                                            src=src
+                                            src=src.clone()
                                         />
                                     </Show>
                                     <Show when=move || checking fallback=|| view! { <></> }>

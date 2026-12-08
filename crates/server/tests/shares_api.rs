@@ -37,7 +37,12 @@ async fn create_and_read_public_metadata() {
     assert_eq!(status, axum::http::StatusCode::OK);
     let token = created["token"].as_str().expect("token returned once");
     assert_eq!(token.len(), SHARE_TOKEN_BYTES * 2);
-    assert!(created["url"].as_str().expect("url").ends_with(&format!("/s/{token}")));
+    assert!(
+        created["url"]
+            .as_str()
+            .expect("url")
+            .ends_with(&format!("/s/{token}"))
+    );
     assert_eq!(created["role"], "viewer");
     // Default expiry (FR-S5): 30 days from now.
     let expires_at = created["expires_at"].as_i64().expect("default expiry");
@@ -61,7 +66,14 @@ async fn create_and_read_public_metadata() {
     assert_eq!(count_events(&app.db, "share.created", None).await, 1);
 
     // Unknown tokens are 404.
-    let (status, _) = call(&app.app, Method::GET, "/v1/shares/does-not-exist", None, None).await;
+    let (status, _) = call(
+        &app.app,
+        Method::GET,
+        "/v1/shares/does-not-exist",
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
 }
 
@@ -240,7 +252,10 @@ async fn password_share_unlock_flow() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
-    let session_token = session["session_token"].as_str().expect("session token").to_string();
+    let session_token = session["session_token"]
+        .as_str()
+        .expect("session token")
+        .to_string();
     assert_eq!(session_token.len(), SHARE_TOKEN_BYTES * 2);
     assert!(session["expires_at"].as_i64().expect("expiry") > now_epoch_ms());
 
@@ -304,7 +319,10 @@ async fn revoke_is_instant_and_only_for_creator_or_admin() {
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     assert!(revoked["revoked_at"].as_i64().is_some());
-    assert_eq!(count_events(&app.db, "share.revoked", Some(&share_id)).await, 1);
+    assert_eq!(
+        count_events(&app.db, "share.revoked", Some(&share_id)).await,
+        1
+    );
     let (status, _) = call(
         &app.app,
         Method::GET,
@@ -334,7 +352,10 @@ async fn revoke_is_instant_and_only_for_creator_or_admin() {
     )
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
-    assert_eq!(count_events(&app.db, "share.revoked", Some(&share_id)).await, 1);
+    assert_eq!(
+        count_events(&app.db, "share.revoked", Some(&share_id)).await,
+        1
+    );
 }
 
 #[tokio::test]
@@ -356,24 +377,18 @@ async fn expiry_emits_link_expired_and_denies_access() {
     .await
     .expect("insert expired share");
 
-    let expired = expire_due_shares(
-        &app.db,
-        &open_drive_core::services::RequestMeta::default(),
-    )
-    .await
-    .expect("sweep");
+    let expired = expire_due_shares(&app.db, &open_drive_core::services::RequestMeta::default())
+        .await
+        .expect("sweep");
     assert_eq!(expired, vec!["share-expired".to_string()]);
     assert_eq!(
         count_events(&app.db, "share.link_expired", Some("share-expired")).await,
         1
     );
     // The sweep is idempotent: no second event.
-    let expired = expire_due_shares(
-        &app.db,
-        &open_drive_core::services::RequestMeta::default(),
-    )
-    .await
-    .expect("second sweep");
+    let expired = expire_due_shares(&app.db, &open_drive_core::services::RequestMeta::default())
+        .await
+        .expect("second sweep");
     assert!(expired.is_empty());
     assert_eq!(
         count_events(&app.db, "share.link_expired", Some("share-expired")).await,
@@ -458,7 +473,10 @@ async fn update_share_emits_changed_and_visibility_events() {
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(updated["hide_download"], true);
     assert_eq!(updated["label"], "no downloads");
-    assert_eq!(count_events(&app.db, "share.changed", Some(&share_id)).await, 1);
+    assert_eq!(
+        count_events(&app.db, "share.changed", Some(&share_id)).await,
+        1
+    );
     assert_eq!(
         count_events(&app.db, "share.visibility_changed", Some(&share_id)).await,
         1

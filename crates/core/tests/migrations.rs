@@ -9,10 +9,7 @@ use open_drive_core::db::Db;
 
 fn test_config(database_url: String) -> Config {
     let mut vars = HashMap::new();
-    vars.insert(
-        "OPEN_DRIVE_DATABASE_URL".to_string(),
-        database_url,
-    );
+    vars.insert("OPEN_DRIVE_DATABASE_URL".to_string(), database_url);
     vars.insert(
         "OPEN_DRIVE_SECRET_KEY".to_string(),
         "test-only-secret-key".to_string(),
@@ -77,9 +74,10 @@ async fn migrations_apply_cleanly_and_are_idempotent() {
         .execute(db.pool())
         .await
         .expect("insert must work");
-    let update = sqlx::query("UPDATE activity_events SET event_type = 'file.deleted' WHERE id = 'evt-1'")
-        .execute(db.pool())
-        .await;
+    let update =
+        sqlx::query("UPDATE activity_events SET event_type = 'file.deleted' WHERE id = 'evt-1'")
+            .execute(db.pool())
+            .await;
     assert!(update.is_err(), "UPDATE on activity_events must be blocked");
     let delete = sqlx::query("DELETE FROM activity_events WHERE id = 'evt-1'")
         .execute(db.pool())
@@ -87,16 +85,17 @@ async fn migrations_apply_cleanly_and_are_idempotent() {
     assert!(delete.is_err(), "DELETE on activity_events must be blocked");
 
     // FTS5 table accepts inserts keyed by the files rowid.
-    sqlx::query("INSERT INTO files_fts(rowid, name, content) VALUES (1, 'photo.jpg', 'beach holiday')")
-        .execute(db.pool())
-        .await
-        .expect("fts insert must work");
-    let found: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM files_fts WHERE files_fts MATCH 'beach'",
+    sqlx::query(
+        "INSERT INTO files_fts(rowid, name, content) VALUES (1, 'photo.jpg', 'beach holiday')",
     )
-    .fetch_one(db.pool())
+    .execute(db.pool())
     .await
-    .expect("fts query must run");
+    .expect("fts insert must work");
+    let found: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM files_fts WHERE files_fts MATCH 'beach'")
+            .fetch_one(db.pool())
+            .await
+            .expect("fts query must run");
     assert_eq!(found, 1);
 
     drop(db);

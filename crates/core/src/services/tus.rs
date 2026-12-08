@@ -40,14 +40,18 @@ use std::time::Duration;
 use base64::Engine;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use crate::config::{Config, IO_CHUNK_SIZE_BYTES, TUS_LOCK_POLL_MS, TUS_METADATA_MAX_CHARS};
-use crate::db::{now_epoch_ms, Db};
+use crate::calendar::civil_from_days;
+use crate::config::{
+    Config, IO_CHUNK_SIZE_BYTES, MILLIS_PER_SECOND, SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MINUTE,
+    TUS_LOCK_POLL_MS, TUS_METADATA_MAX_CHARS,
+};
+use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::jobs::JobQueue;
 use crate::storage::BlobStore;
 use crate::types::Id;
 
-use super::files::{finalize_upload, validate_name, CompletedUpload};
+use super::files::{CompletedUpload, finalize_upload, validate_name};
 use super::{Actor, RequestMeta};
 
 /// The tus protocol version this server speaks.
@@ -196,9 +200,7 @@ impl TusMetadata {
         if value.is_empty() {
             return Some(Vec::new());
         }
-        base64::engine::general_purpose::STANDARD
-            .decode(value)
-            .ok()
+        base64::engine::general_purpose::STANDARD.decode(value).ok()
     }
 
     /// UTF-8 string value for `key`, if present and valid UTF-8.
@@ -245,9 +247,7 @@ pub async fn create_upload(
         .filename()
         .ok_or_else(|| AppError::validation_failed("tus.missing_filename"))?;
     validate_name(&filename)?;
-    if metadata.sha256_hex().is_none()
-        && metadata.get_string(METADATA_SHA256_KEY).is_some()
-    {
+    if metadata.sha256_hex().is_none() && metadata.get_string(METADATA_SHA256_KEY).is_some() {
         return Err(AppError::validation_failed("tus.invalid_metadata"));
     }
     // Destination folder: the `folder_id` argument (the `?folder_id=`
@@ -285,7 +285,7 @@ pub async fn create_upload(
     // Pre-create the empty staging file so a HEAD before any PATCH sees
     // a real (zero-length) file, and a stray PATCH cannot race creation.
     tokio::fs::File::create(&staging_path).await?;
-    let expires_at = now_ms + (config.tus_upload_expiry_secs as i64) * MS_PER_SEC;
+    let expires_at = now_ms + (config.tus_upload_expiry_secs as i64) * MILLIS_PER_SECOND;
     sqlx::query(
         "INSERT INTO uploads (id, owner_id, folder_id, filename, upload_length, upload_offset, \
          metadata, status, staging_path, idempotency_key, expires_at, created_at) \
@@ -323,54 +323,8 @@ pub async fn create_upload(
     ))
 }
 
-/// Milliseconds in one second (unit conversion for expiry arithmetic).
-const MS_PER_SEC: i64 = 1000;
-/// Seconds in one day (unit conversion for HTTP dates).
-const SECS_PER_DAY: i64 = 86_400;
-/// Seconds in one hour (unit conversion for HTTP dates).
-const SECS_PER_HOUR: i64 = 3600;
-/// Seconds in one minute (unit conversion for HTTP dates).
-const SECS_PER_MINUTE: i64 = 60;
 /// Weekday index of 1970-01-01 (Thursday, with Sunday = 0).
 const UNIX_EPOCH_WEEKDAY: i64 = 4;
-
-/// Published constants of Howard Hinnant's civil-from-days algorithm
-/// (days-from-civil / civil-from-days). These are mathematical constants
-/// of the algorithm, not tunable business values.
-mod civil {
-    /// Days from 0000-03-01 to 1970-01-01 (epoch shift).
-    pub const EPOCH_SHIFT_DAYS: i64 = 719_468;
-    /// Days in a 400-year era.
-    pub const DAYS_PER_ERA: i64 = 146_097;
-    /// Years in a 400-year era.
-    pub const YEARS_PER_ERA: i64 = 400;
-    /// Days in a 4-year cycle (leap-year rule).
-    pub const DAYS_PER_QUADRENNIUM: i64 = 1460;
-    /// Days in a 100-year cycle (century rule).
-    pub const DAYS_PER_CENTURY: i64 = 36_524;
-    /// Days in a 400-year cycle minus the leap day (era rule).
-    pub const DAYS_PER_ERA_LEAP_ADJUST: i64 = 146_096;
-    /// Days in a (non-leap) year.
-    pub const DAYS_PER_YEAR: i64 = 365;
-    /// Months-per-year scaling in the month-prime formula.
-    pub const MONTH_SCALE: i64 = 5;
-    /// Days-per-month scaling in the month-prime formula.
-    pub const DAYS_PER_MONTH_SCALE: i64 = 153;
-    /// Month-prime threshold separating Jan/Feb from Mar–Dec.
-    pub const MARCH_MONTH_PRIME: i64 = 10;
-    /// Month offset for Mar–Dec (month_prime + 3).
-    pub const MONTH_OFFSET_AFTER_FEB: i64 = 3;
-    /// Month offset for Jan/Feb (month_prime - 9).
-    pub const MONTH_OFFSET_BEFORE_MAR: i64 = 9;
-    /// Last month counted in the previous year (February).
-    pub const FEBRUARY: i64 = 2;
-    /// Years in a leap-year cycle (divisible-by-4 rule).
-    pub const YEARS_PER_LEAP_CYCLE: i64 = 4;
-    /// Years in a century (divisible-by-100 rule).
-    pub const YEARS_PER_CENTURY: i64 = 100;
-    /// Rounding offset in the month-prime formula.
-    pub const MONTH_ROUNDING: i64 = 2;
-}
 
 /// Staging path for an upload id. The id is server-generated (never
 /// client input), so the path cannot escape the staging directory.
@@ -480,9 +434,7 @@ where
         .open(&staging_path)
         .await?;
     file.seek(std::io::SeekFrom::Start(offset)).await?;
-    let mut hasher = checksum
-        .as_ref()
-        .map(|_| sha2::Sha256::new());
+    let mut hasher = checksum.as_ref().map(|_| sha2::Sha256::new());
     use sha2::Digest;
     let mut buffer = vec![0u8; IO_CHUNK_SIZE_BYTES];
     let mut written: u64 = 0;
@@ -637,12 +589,12 @@ pub fn format_http_date(epoch_ms: i64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let secs = epoch_ms.div_euclid(MS_PER_SEC);
-    let days = secs.div_euclid(SECS_PER_DAY);
-    let secs_of_day = secs.rem_euclid(SECS_PER_DAY);
-    let hours = secs_of_day / SECS_PER_HOUR;
-    let minutes = (secs_of_day % SECS_PER_HOUR) / SECS_PER_MINUTE;
-    let seconds = secs_of_day % SECS_PER_MINUTE;
+    let secs = epoch_ms.div_euclid(MILLIS_PER_SECOND);
+    let days = secs.div_euclid(SECS_PER_DAY as i64);
+    let secs_of_day = secs.rem_euclid(SECS_PER_DAY as i64);
+    let hours = secs_of_day / SECS_PER_HOUR as i64;
+    let minutes = (secs_of_day % SECS_PER_HOUR as i64) / SECS_PER_MINUTE as i64;
+    let seconds = secs_of_day % SECS_PER_MINUTE as i64;
     // 1970-01-01 was a Thursday (weekday index 4 with Sunday = 0).
     let weekday = WEEKDAYS[((days + UNIX_EPOCH_WEEKDAY).rem_euclid(7)) as usize];
     let (year, month, day) = civil_from_days(days);
@@ -650,33 +602,6 @@ pub fn format_http_date(epoch_ms: i64) -> String {
         "{weekday}, {day:02} {} {year:04} {hours:02}:{minutes:02}:{seconds:02} GMT",
         MONTHS[(month - 1) as usize]
     )
-}
-
-/// Convert days since the Unix epoch to `(year, month, day)`.
-/// Howard Hinnant's civil-from-days algorithm.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    use civil::*;
-    let shifted = days + EPOCH_SHIFT_DAYS;
-    let era = shifted.div_euclid(DAYS_PER_ERA);
-    let day_of_era = shifted.rem_euclid(DAYS_PER_ERA);
-    let year_of_era = (day_of_era
-        - day_of_era / DAYS_PER_QUADRENNIUM
-        + day_of_era / DAYS_PER_CENTURY
-        - day_of_era / DAYS_PER_ERA_LEAP_ADJUST)
-        / DAYS_PER_YEAR;
-    let year = year_of_era + era * YEARS_PER_ERA;
-    let day_of_year = day_of_era
-        - (DAYS_PER_YEAR * year_of_era + year_of_era / YEARS_PER_LEAP_CYCLE
-            - year_of_era / YEARS_PER_CENTURY);
-    let month_prime = (MONTH_SCALE * day_of_year + MONTH_ROUNDING) / DAYS_PER_MONTH_SCALE;
-    let day = day_of_year - (DAYS_PER_MONTH_SCALE * month_prime + MONTH_ROUNDING) / MONTH_SCALE + 1;
-    let month = if month_prime < MARCH_MONTH_PRIME {
-        month_prime + MONTH_OFFSET_AFTER_FEB
-    } else {
-        month_prime - MONTH_OFFSET_BEFORE_MAR
-    };
-    let year = if month <= FEBRUARY { year + 1 } else { year };
-    (year, month, day)
 }
 
 /// In-process per-upload PATCH lock (single node, FR-O4). The guard
@@ -867,13 +792,29 @@ mod tests {
         assert!(is_new);
         // Stale offset: server is at 0, client claims 5.
         let stale = append_chunk(
-            &db, &blobs, &jobs, &actor(), &meta(), &session.id, 5, None, &b"hello"[..],
+            &db,
+            &blobs,
+            &jobs,
+            &actor(),
+            &meta(),
+            &session.id,
+            5,
+            None,
+            &b"hello"[..],
         )
         .await;
         assert!(matches!(stale, Err(AppError::OffsetMismatch)));
         // First chunk: 5 bytes.
         let first = append_chunk(
-            &db, &blobs, &jobs, &actor(), &meta(), &session.id, 0, None, &b"hello"[..],
+            &db,
+            &blobs,
+            &jobs,
+            &actor(),
+            &meta(),
+            &session.id,
+            0,
+            None,
+            &b"hello"[..],
         )
         .await
         .expect("first chunk");
@@ -885,8 +826,15 @@ mod tests {
         // Wrong checksum on the final chunk: nothing is kept.
         let bad_digest = base64::engine::general_purpose::STANDARD.encode([0u8; 32]);
         let bad = append_chunk(
-            &db, &blobs, &jobs, &actor(), &meta(), &session.id, 5,
-            Some(("sha256".to_string(), bad_digest)), &b"world"[..],
+            &db,
+            &blobs,
+            &jobs,
+            &actor(),
+            &meta(),
+            &session.id,
+            5,
+            Some(("sha256".to_string(), bad_digest)),
+            &b"world"[..],
         )
         .await;
         assert!(bad.is_err());
@@ -895,7 +843,15 @@ mod tests {
         assert_eq!(after_bad.upload_offset, 5);
         // Correct final chunk completes the upload and promotes the file.
         let done = append_chunk(
-            &db, &blobs, &jobs, &actor(), &meta(), &session.id, 5, None, &b"world"[..],
+            &db,
+            &blobs,
+            &jobs,
+            &actor(),
+            &meta(),
+            &session.id,
+            5,
+            None,
+            &b"world"[..],
         )
         .await
         .expect("final chunk");
@@ -918,13 +874,25 @@ mod tests {
         let config = test_config(&dir);
         let key = Some("idem-1".to_string());
         let (first, is_new) = create_upload(
-            &db, &config, &actor(), None, 4, filename_metadata("a.txt"), key.clone(),
+            &db,
+            &config,
+            &actor(),
+            None,
+            4,
+            filename_metadata("a.txt"),
+            key.clone(),
         )
         .await
         .expect("create");
         assert!(is_new);
         let (second, is_new) = create_upload(
-            &db, &config, &actor(), None, 4, filename_metadata("a.txt"), key,
+            &db,
+            &config,
+            &actor(),
+            None,
+            4,
+            filename_metadata("a.txt"),
+            key,
         )
         .await
         .expect("replay");
@@ -932,8 +900,13 @@ mod tests {
         assert_eq!(first.id, second.id);
         // Oversize creation is a 413.
         let big = create_upload(
-            &db, &config, &actor(), None, config.tus_max_upload_bytes + 1,
-            filename_metadata("big.bin"), None,
+            &db,
+            &config,
+            &actor(),
+            None,
+            config.tus_max_upload_bytes + 1,
+            filename_metadata("big.bin"),
+            None,
         )
         .await;
         assert!(matches!(big, Err(AppError::PayloadTooLarge)));

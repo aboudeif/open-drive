@@ -465,7 +465,11 @@ async fn update_me(
                 .or_insert_with(|| json!(value));
         }
     }
-    let settings = if settings.is_null() { None } else { Some(settings) };
+    let settings = if settings.is_null() {
+        None
+    } else {
+        Some(settings)
+    };
     let user = service(&state)
         .update_profile(
             &context.user_id,

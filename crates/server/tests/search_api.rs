@@ -22,11 +22,9 @@ use open_drive_core::config::Config;
 use open_drive_core::db::Db;
 use open_drive_core::hash::hash_bytes;
 use open_drive_core::jobs::{Job, JobKind, JobStatus};
-use open_drive_core::services::extraction::{
-    handle_extract_job, ExtractCtx, ExtractPayload,
-};
-use open_drive_core::services::search::{sanitize_match_query, search_files};
 use open_drive_core::services::Actor;
+use open_drive_core::services::extraction::{ExtractCtx, ExtractPayload, handle_extract_job};
+use open_drive_core::services::search::{sanitize_match_query, search_files};
 use open_drive_core::storage::LocalBlobStore;
 
 fn test_config(database_url: String) -> Config {
@@ -151,18 +149,36 @@ async fn name_and_content_search_with_name_weighted_ranking() {
     let fx = Fixture::new().await;
     // A matches in the NAME (weight 10); B matches only in the CONTENT
     // (weight 1). BM25 must rank the name match first (FR-Q1).
-    fx.indexed_file("file-a", "user-1", "invoice.txt", "nothing relevant here", 1000)
-        .await;
-    fx.indexed_file("file-b", "user-1", "notes.txt", "the invoice was paid", 2000)
-        .await;
+    fx.indexed_file(
+        "file-a",
+        "user-1",
+        "invoice.txt",
+        "nothing relevant here",
+        1000,
+    )
+    .await;
+    fx.indexed_file(
+        "file-b",
+        "user-1",
+        "notes.txt",
+        "the invoice was paid",
+        2000,
+    )
+    .await;
     let (hits, next) = search_files(&fx.db, &actor("user-1"), "invoice", 10, None)
         .await
         .expect("search must run");
     assert!(next.is_none());
     assert_eq!(hits.len(), 2);
-    assert_eq!(hits[0].id, "file-a", "name match must outrank content match");
+    assert_eq!(
+        hits[0].id, "file-a",
+        "name match must outrank content match"
+    );
     assert_eq!(hits[1].id, "file-b");
-    assert!(hits[0].score < hits[1].score, "BM25 is more negative when better");
+    assert!(
+        hits[0].score < hits[1].score,
+        "BM25 is more negative when better"
+    );
     // Excerpts come from SQLite snippet()/highlight() — which only work
     // because migration 0013 made files_fts a stored-content table.
     assert!(
@@ -215,7 +231,10 @@ async fn hostile_match_input_never_reaches_sqlite_raw() {
         "report\\figures",
     ] {
         let result = search_files(&fx.db, &actor("user-1"), raw, 10, None).await;
-        assert!(result.is_ok(), "hostile input {raw:?} must not error: {result:?}");
+        assert!(
+            result.is_ok(),
+            "hostile input {raw:?} must not error: {result:?}"
+        );
     }
     // And the sanitiser itself is what guarantees it: the emitted
     // expression for a hostile input contains no MATCH syntax.
@@ -380,13 +399,14 @@ async fn extract_job_entry_point_indexes_a_text_file() {
         created_at_ms: 0,
         updated_at_ms: 0,
     };
-    handle_extract_job(&ctx, &job).await.expect("job must succeed");
-    let row: (String, i64) = sqlx::query_as(
-        "SELECT search_content, search_indexed FROM files WHERE id = 'file-job'",
-    )
-    .fetch_one(fx.db.pool())
-    .await
-    .expect("fetch file");
+    handle_extract_job(&ctx, &job)
+        .await
+        .expect("job must succeed");
+    let row: (String, i64) =
+        sqlx::query_as("SELECT search_content, search_indexed FROM files WHERE id = 'file-job'")
+            .fetch_one(fx.db.pool())
+            .await
+            .expect("fetch file");
     assert_eq!(row.0, "job dispatched text content");
     assert_eq!(row.1, 1);
     // And the payload type itself deserialises from the Stream 3 shape.

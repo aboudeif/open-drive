@@ -43,7 +43,10 @@ pub fn routes(_state: AppState) -> Router<AppState> {
             "/v1/files/{id}/comments/{comment_id}/replies",
             post(create_reply_handler),
         )
-        .route("/v1/files/{id}/comments/read", post(mark_comments_read_handler))
+        .route(
+            "/v1/files/{id}/comments/read",
+            post(mark_comments_read_handler),
+        )
         .route(
             "/v1/files/{id}/comments/{comment_id}",
             patch(edit_comment_handler).delete(delete_comment_handler),
@@ -189,7 +192,9 @@ async fn mark_read_handler(
     Path(notification_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     mark_notification_read(&state.db, &user.id, &notification_id).await?;
-    Ok(Json(serde_json::json!({ "id": notification_id, "is_read": true })))
+    Ok(Json(
+        serde_json::json!({ "id": notification_id, "is_read": true }),
+    ))
 }
 
 async fn mark_all_read_handler(

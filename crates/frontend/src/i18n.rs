@@ -62,8 +62,7 @@ impl Locale {
 }
 
 fn tables() -> &'static HashMap<&'static str, HashMap<String, String>> {
-    static TABLES: OnceLock<HashMap<&'static str, HashMap<String, String>>> =
-        OnceLock::new();
+    static TABLES: OnceLock<HashMap<&'static str, HashMap<String, String>>> = OnceLock::new();
     TABLES.get_or_init(|| {
         let mut tables = HashMap::new();
         for (code, raw) in [

@@ -137,21 +137,19 @@ async fn mentions_notify_only_users_with_access() {
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     let comment_id = comment["id"].as_str().expect("id").to_string();
-    let mentions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM comment_mentions WHERE comment_id = ?",
-    )
-    .bind(&comment_id)
-    .fetch_one(app.db.pool())
-    .await
-    .expect("count mentions");
+    let mentions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM comment_mentions WHERE comment_id = ?")
+            .bind(&comment_id)
+            .fetch_one(app.db.pool())
+            .await
+            .expect("count mentions");
     assert_eq!(mentions, 1);
-    let mentioned: String = sqlx::query_scalar(
-        "SELECT mentioned_user_id FROM comment_mentions WHERE comment_id = ?",
-    )
-    .bind(&comment_id)
-    .fetch_one(app.db.pool())
-    .await
-    .expect("mentioned user");
+    let mentioned: String =
+        sqlx::query_scalar("SELECT mentioned_user_id FROM comment_mentions WHERE comment_id = ?")
+            .bind(&comment_id)
+            .fetch_one(app.db.pool())
+            .await
+            .expect("mentioned user");
     assert_eq!(mentioned, "user-admin");
 
     let (status, page) = call(&app.app, Method::GET, "/v1/notifications", ADMIN, None).await;
@@ -358,12 +356,11 @@ async fn soft_delete_is_a_tombstone_and_replies_stay_visible() {
     assert_eq!(deleted["deleted"], true);
     assert!(deleted["body"].is_null());
     assert_eq!(count_events(&app.db, "comment.deleted", None).await, 1);
-    let body_in_db: String =
-        sqlx::query_scalar("SELECT body FROM comments WHERE id = ?")
-            .bind(&top_id)
-            .fetch_one(app.db.pool())
-            .await
-            .expect("body cleared in db");
+    let body_in_db: String = sqlx::query_scalar("SELECT body FROM comments WHERE id = ?")
+        .bind(&top_id)
+        .fetch_one(app.db.pool())
+        .await
+        .expect("body cleared in db");
     assert!(body_in_db.is_empty());
 
     // With include_deleted the tombstone renders with its replies.

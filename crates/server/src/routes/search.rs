@@ -132,8 +132,18 @@ mod tests {
     /// index on insert.
     async fn seed(db: &Db) {
         for (user, file, name, content) in [
-            ("user-1", "file-1", "Quarterly report.txt", "revenue grew in Q1"),
-            ("user-2", "file-2", "Shopping list.txt", "buy apples and bread"),
+            (
+                "user-1",
+                "file-1",
+                "Quarterly report.txt",
+                "revenue grew in Q1",
+            ),
+            (
+                "user-2",
+                "file-2",
+                "Shopping list.txt",
+                "buy apples and bread",
+            ),
         ] {
             sqlx::query(
                 "INSERT INTO users (id, email, password_hash, display_name, created_at, updated_at) \
@@ -176,7 +186,11 @@ mod tests {
             .with_state(state)
     }
 
-    async fn get(app: axum::Router, uri: &str, user: Option<&str>) -> (StatusCode, serde_json::Value) {
+    async fn get(
+        app: axum::Router,
+        uri: &str,
+        user: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
         let mut builder = Request::builder().uri(uri);
         if let Some(user) = user {
             builder = builder.header("x-test-user-id", user);
@@ -189,7 +203,8 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("read body");
-        let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        let value: serde_json::Value =
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
         (status, value)
     }
 
@@ -257,8 +272,7 @@ mod tests {
         let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("read body");
-        let body: serde_json::Value =
-            serde_json::from_slice(&body_bytes).expect("json");
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).expect("json");
         assert_eq!(body["items"].len(), 1);
         assert_eq!(body["items"][0]["id"], "file-2");
         let _ = std::fs::remove_dir_all(&dir);
@@ -313,7 +327,12 @@ mod tests {
         let (status, body) = get(app.clone(), "/v1/search?q=%20%20", Some("user-1")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body["message"], "search.empty_query");
-        let (status, _) = get(app, "/v1/search?q=report&page_token=!!!bad!!!", Some("user-1")).await;
+        let (status, _) = get(
+            app,
+            "/v1/search?q=report&page_token=!!!bad!!!",
+            Some("user-1"),
+        )
+        .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -332,7 +351,8 @@ mod tests {
         .await
         .expect("seed file");
         let app = test_app(state);
-        let (status, first) = get(app.clone(), "/v1/search?q=txt&page_size=1", Some("user-1")).await;
+        let (status, first) =
+            get(app.clone(), "/v1/search?q=txt&page_size=1", Some("user-1")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(first["items"].len(), 1);
         let token = first["next_page_token"]

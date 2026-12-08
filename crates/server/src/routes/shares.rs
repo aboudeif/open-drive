@@ -44,14 +44,13 @@ use crate::state::AppState;
 use open_drive_core::config::MULTIPART_FORM_OVERHEAD_BYTES;
 use open_drive_core::db::now_epoch_ms;
 use open_drive_core::error::{AppError, AppResult};
+use open_drive_core::services::Actor;
 use open_drive_core::services::files::{ensure_root_folder, load_download};
 use open_drive_core::services::shares::{
-    check_download_allowed, find_share_by_token, increment_download_count_tx,
-    list_shares_for_file, validate_share_session, CreateShareRequest, ShareRole,
-    UpdateShareRequest, create_share, preview_content, public_metadata, revoke_share,
-    unlock_share, update_share,
+    CreateShareRequest, ShareRole, UpdateShareRequest, check_download_allowed, create_share,
+    find_share_by_token, increment_download_count_tx, list_shares_for_file, preview_content,
+    public_metadata, revoke_share, unlock_share, update_share, validate_share_session,
 };
-use open_drive_core::services::Actor;
 
 use super::auth::{CurrentUser, request_meta};
 use super::files::{serve_download, upload_multipart_as};
@@ -277,8 +276,7 @@ async fn share_upload_handler(
             }
         }
     };
-    let file =
-        upload_multipart_as(&state, &actor, headers, request, Some(&parent_id)).await?;
+    let file = upload_multipart_as(&state, &actor, headers, request, Some(&parent_id)).await?;
     Ok((StatusCode::CREATED, Json(serde_json::to_value(file)?)))
 }
 

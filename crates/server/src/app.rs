@@ -12,7 +12,7 @@
 use axum::Router;
 use axum::http::StatusCode;
 use axum::middleware::{from_fn, from_fn_with_state};
-use axum::response::{Html, IntoResponse};
+use axum::response::IntoResponse;
 use axum::routing::get;
 use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
@@ -50,8 +50,8 @@ pub fn build_router(state: AppState) -> Router {
     // Static frontend (Stream 7 builds it). ServeDir serves the built
     // files with Range + ETag support; unknown SPA paths fall back to
     // index.html. When the frontend has not been built yet the server
-    // still starts and the fallback serves a placeholder message instead
-    // of failing startup.
+    // still starts and the fallback answers 503 with a
+    // machine-readable code instead of failing startup.
     let dist = state.config.frontend_dist_dir.clone();
     if dist.is_dir() {
         let index = dist.join("index.html");
@@ -79,20 +79,13 @@ async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, axum::Json(json!({ "status": "ok" })))
 }
 
-/// Placeholder served at every path when the frontend has not been built
-/// yet. This is a startup notice, not UI copy — the real strings live in
-/// the frontend locale files (NFR-C2, Stream 7).
+/// Fallback served at every path when the frontend has not been built
+/// yet. Machine-readable only (NFR-C2: no server-rendered UI copy):
+/// HTTP 503 with a stable error code the frontend build can detect.
 async fn placeholder() -> impl IntoResponse {
     (
-        StatusCode::OK,
-        Html(
-            "<!doctype html><html><head><meta charset=\"utf-8\">\
-             <title>Open Drive</title></head><body>\
-             <h1>Open Drive</h1>\
-             <p>The web UI has not been built yet. Run the frontend build \
-             (see README.md), then reload.</p>\
-             </body></html>",
-        ),
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(json!({ "code": "frontend_not_built" })),
     )
 }
 

@@ -16,8 +16,8 @@ use open_drive_core::services::compression::{
 };
 use open_drive_core::storage::BlobStore;
 use stream4_common::{
-    exif_jpeg, gradient_jpeg, gradient_png, report_via_api, run_job, seed_fixture,
-    seed_version, solid_png, stream4_app,
+    exif_jpeg, gradient_jpeg, gradient_png, report_via_api, run_job, seed_fixture, seed_version,
+    solid_png, stream4_app,
 };
 
 const OWNER: (&str, bool) = ("user-owner", false);
@@ -97,15 +97,23 @@ async fn compress_job_balanced_jpeg_is_visually_lossless() {
     assert_eq!(body["mode"], "visually_lossless");
     assert_eq!(body["quality"], 85);
     assert_eq!(body["summary_key"], "compression.report.lossy");
-    assert!(body["compressed_size_bytes"].as_u64().unwrap() < body["original_size_bytes"].as_u64().unwrap());
+    assert!(
+        body["compressed_size_bytes"].as_u64().unwrap()
+            < body["original_size_bytes"].as_u64().unwrap()
+    );
     assert_eq!(body["original_size_bytes"], jpeg.len() as u64);
     // The report text is structured data: the quality that produced
     // the saving is always present, never a bare "% smaller".
     assert_eq!(body["details"]["quality"], 85);
     assert!(body["details"]["saving_percent"].as_f64().unwrap() > 0.0);
-    let compressed_hash = body["compressed_blob_hash"].as_str().expect("derived blob hash");
+    let compressed_hash = body["compressed_blob_hash"]
+        .as_str()
+        .expect("derived blob hash");
     let stored = read_compressed_blob(&app, compressed_hash).await;
-    assert_eq!(stored.len() as u64, body["compressed_size_bytes"].as_u64().unwrap());
+    assert_eq!(
+        stored.len() as u64,
+        body["compressed_size_bytes"].as_u64().unwrap()
+    );
     // Re-encoded JPEG decodes and keeps the source dimensions.
     let decoded = image::load_from_memory(&stored).expect("compressed JPEG decodes");
     assert_eq!(decoded.width(), 512);
@@ -153,13 +161,22 @@ async fn compress_job_lossless_png_keeps_pixels_identical() {
     assert_eq!(body["mode"], "lossless");
     assert_eq!(body["png_level"], 2);
     assert_eq!(body["summary_key"], "compression.report.lossless");
-    assert!(body["compressed_size_bytes"].as_u64().unwrap() < body["original_size_bytes"].as_u64().unwrap());
-    let compressed_hash = body["compressed_blob_hash"].as_str().expect("derived blob hash");
+    assert!(
+        body["compressed_size_bytes"].as_u64().unwrap()
+            < body["original_size_bytes"].as_u64().unwrap()
+    );
+    let compressed_hash = body["compressed_blob_hash"]
+        .as_str()
+        .expect("derived blob hash");
     let stored = read_compressed_blob(&app, compressed_hash).await;
     // Only bit-identical paths may be called "lossless": the pixels
     // must match exactly.
-    let before = image::load_from_memory(&png).expect("source decodes").to_rgb8();
-    let after = image::load_from_memory(&stored).expect("compressed decodes").to_rgb8();
+    let before = image::load_from_memory(&png)
+        .expect("source decodes")
+        .to_rgb8();
+    let after = image::load_from_memory(&stored)
+        .expect("compressed decodes")
+        .to_rgb8();
     assert_eq!(before.as_raw(), after.as_raw());
 }
 
@@ -174,8 +191,13 @@ async fn compress_job_text_is_losslessly_zstd_compressed() {
     let (status, body) = report_via_api(&app, "file-1", Some(OWNER)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["mode"], "lossless");
-    assert!(body["compressed_size_bytes"].as_u64().unwrap() < body["original_size_bytes"].as_u64().unwrap());
-    let compressed_hash = body["compressed_blob_hash"].as_str().expect("derived blob hash");
+    assert!(
+        body["compressed_size_bytes"].as_u64().unwrap()
+            < body["original_size_bytes"].as_u64().unwrap()
+    );
+    let compressed_hash = body["compressed_blob_hash"]
+        .as_str()
+        .expect("derived blob hash");
     let stored = read_compressed_blob(&app, compressed_hash).await;
     let round_trip = decompress_generic(&stored).expect("zstd round-trip");
     assert_eq!(round_trip, text.as_bytes());
@@ -203,7 +225,10 @@ async fn compress_job_already_optimized_keeps_original() {
     assert_eq!(body["compressed_size_bytes"], body["original_size_bytes"]);
     assert!(body["compressed_blob_hash"].is_null());
     assert_eq!(body["summary_key"], "compression.report.already_optimized");
-    assert_eq!(body["details"]["note_key"], "compression.note.already_optimized");
+    assert_eq!(
+        body["details"]["note_key"],
+        "compression.note.already_optimized"
+    );
 }
 
 #[tokio::test]
@@ -211,7 +236,10 @@ async fn compress_job_strips_exif_on_reencode() {
     let app = stream4_app().await;
     seed_fixture(&app.db).await;
     let jpeg = exif_jpeg();
-    assert!(jpeg.windows(6).any(|window| window == b"Exif\0\0"), "fixture must carry Exif");
+    assert!(
+        jpeg.windows(6).any(|window| window == b"Exif\0\0"),
+        "fixture must carry Exif"
+    );
     let hash = seed_version(&app, "version-1", "file-2", "user-owner", &jpeg).await;
     run_job(&app, "compress", "file-2", "version-1", &hash).await;
 
@@ -219,7 +247,9 @@ async fn compress_job_strips_exif_on_reencode() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["mode"], "visually_lossless");
     assert_eq!(body["metadata_stripped"], true);
-    let compressed_hash = body["compressed_blob_hash"].as_str().expect("derived blob hash");
+    let compressed_hash = body["compressed_blob_hash"]
+        .as_str()
+        .expect("derived blob hash");
     let stored = read_compressed_blob(&app, compressed_hash).await;
     assert!(
         !stored.windows(6).any(|window| window == b"Exif\0\0"),
@@ -251,7 +281,10 @@ async fn compress_job_webp_is_stored_as_is_and_lossy_webp_rejected() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["mode"], "off");
     assert_eq!(body["compressed_size_bytes"], body["original_size_bytes"]);
-    assert_eq!(body["details"]["note_key"], "compression.note.format_stored_as_is");
+    assert_eq!(
+        body["details"]["note_key"],
+        "compression.note.format_stored_as_is"
+    );
 
     // NEGATIVE test (FR-C13): the image crate's default WebP encoder
     // is lossless-only and silently ignores quality, so lossy WebP

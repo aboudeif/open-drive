@@ -10,10 +10,10 @@ use axum::http::Method;
 use common::{call, call_raw, count_events, seed_fixture, test_app};
 use open_drive_core::config::MILLIS_PER_DAY;
 use open_drive_core::db::now_epoch_ms;
+use open_drive_core::services::RequestMeta;
 use open_drive_core::services::activity::{
     archive_expired_activity, day_string, record_preview_if_configured,
 };
-use open_drive_core::services::RequestMeta;
 use serde_json::json;
 
 const OWNER: Option<(&str, bool)> = Some(("user-owner", false));
@@ -92,7 +92,10 @@ async fn timeline_renders_keys_params_and_day_grouping() {
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     let rows = page["rows"].as_array().expect("rows");
-    assert!(rows.iter().all(|row| row["params"]["file_name"] == "report.pdf"));
+    assert!(
+        rows.iter()
+            .all(|row| row["params"]["file_name"] == "report.pdf")
+    );
 }
 
 #[tokio::test]
@@ -149,7 +152,10 @@ async fn timeline_filters_and_cursor_pagination() {
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(first["rows"].as_array().expect("rows").len(), 2);
-    let token = first["next_page_token"].as_str().expect("next token").to_string();
+    let token = first["next_page_token"]
+        .as_str()
+        .expect("next token")
+        .to_string();
     let (status, second) = call(
         &app.app,
         Method::GET,
@@ -301,15 +307,21 @@ async fn export_is_admin_only_and_writes_an_audit_event() {
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(
-        headers.get("content-type").expect("content type").to_str().expect("str"),
+        headers
+            .get("content-type")
+            .expect("content type")
+            .to_str()
+            .expect("str"),
         "text/csv"
     );
     let csv = String::from_utf8(bytes).expect("csv is utf-8");
     let mut lines = csv.lines();
-    assert!(lines
-        .next()
-        .expect("header")
-        .starts_with("seq,id,occurred_at,actor_kind,actor_id,action"));
+    assert!(
+        lines
+            .next()
+            .expect("header")
+            .starts_with("seq,id,occurred_at,actor_kind,actor_id,action")
+    );
     assert!(csv.contains("share.created"));
     assert!(csv.contains("comment.created"));
 
@@ -367,21 +379,25 @@ async fn retention_archiving_never_silently_deletes() {
     .expect("insert old event");
 
     let cutoff = now_ms - 180 * MILLIS_PER_DAY;
-    let report = archive_expired_activity(&app.db, &app_config(&app), Some(cutoff), &RequestMeta::default())
-        .await
-        .expect("archive run");
+    let report = archive_expired_activity(
+        &app.db,
+        &app_config(&app),
+        Some(cutoff),
+        &RequestMeta::default(),
+    )
+    .await
+    .expect("archive run");
     assert_eq!(report.archived_count, 1);
     let archive_path = report.archive_path.expect("archive file");
     let archived = std::fs::read_to_string(&archive_path).expect("read archive file");
     assert!(archived.contains("evt-old"));
     assert!(archived.contains("file.uploaded"));
     // The row is gone — but only after the archive file existed.
-    let remaining: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM activity_events WHERE id = 'evt-old'",
-    )
-    .fetch_one(app.db.pool())
-    .await
-    .expect("count old row");
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM activity_events WHERE id = 'evt-old'")
+            .fetch_one(app.db.pool())
+            .await
+            .expect("count old row");
     assert_eq!(remaining, 0);
     // The fresh rows survived.
     assert_eq!(count_events(&app.db, "share.created", None).await, 1);
@@ -395,9 +411,14 @@ async fn retention_archiving_never_silently_deletes() {
     .await;
     assert!(update.is_err(), "trigger must be recreated after archiving");
     // A second run archives nothing.
-    let report = archive_expired_activity(&app.db, &app_config(&app), Some(cutoff), &RequestMeta::default())
-        .await
-        .expect("second archive run");
+    let report = archive_expired_activity(
+        &app.db,
+        &app_config(&app),
+        Some(cutoff),
+        &RequestMeta::default(),
+    )
+    .await
+    .expect("second archive run");
     assert_eq!(report.archived_count, 0);
     assert!(report.archive_path.is_none());
 }

@@ -15,14 +15,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::audit::ActivityEvent;
-use crate::config::VERSION_RETENTION_COUNT;
-use crate::db::{now_epoch_ms, Db};
+use crate::config::{PAGE_OVERFETCH_ROWS, VERSION_RETENTION_COUNT};
+use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::jobs::{Job, JobHandler, JobKind};
 use crate::storage::BlobStore;
 use crate::types::{Cursor, Id, Page, PageParams};
 
-use super::{file_snapshot, Actor, RequestMeta};
+use super::{Actor, RequestMeta, file_snapshot};
 
 /// One version row, as returned by the API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,7 +83,7 @@ pub async fn list_versions(
         .ok_or(AppError::NotFound)?;
     let _ = file;
     let page_size = page.page_size();
-    let fetch = i64::from(page_size) + 1;
+    let fetch = i64::from(page_size) + PAGE_OVERFETCH_ROWS;
     let after_version: Option<i64> = match page.cursor()? {
         Some(cursor) => Some(cursor.created_at_ms),
         None => None,
@@ -112,7 +112,7 @@ pub async fn list_versions(
         }
     };
     let has_more = rows.len() > page_size as usize;
-    let mut items: Vec<VersionDto> = rows
+    let items: Vec<VersionDto> = rows
         .into_iter()
         .take(page_size as usize)
         .map(VersionDto::from)
@@ -151,25 +151,23 @@ pub async fn restore_version(
         .await?
         .ok_or(AppError::NotFound)?;
     let _ = file;
-    let target: Option<VersionRow> = sqlx::query_as(
-        "SELECT * FROM versions WHERE id = ? AND file_id = ?",
-    )
-    .bind(version_id)
-    .bind(file_id)
-    .fetch_optional(db.pool())
-    .await?;
+    let target: Option<VersionRow> =
+        sqlx::query_as("SELECT * FROM versions WHERE id = ? AND file_id = ?")
+            .bind(version_id)
+            .bind(file_id)
+            .fetch_optional(db.pool())
+            .await?;
     let target = target.ok_or(AppError::NotFound)?;
     if target.is_delete_marker != 0 {
         return Err(AppError::validation_failed("version.is_delete_marker"));
     }
     let now_ms = now_epoch_ms();
     let mut tx = db.pool().begin().await?;
-    let next_version: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(version), 0) + 1 FROM versions WHERE file_id = ?",
-    )
-    .bind(file_id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let next_version: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM versions WHERE file_id = ?")
+            .bind(file_id)
+            .fetch_one(&mut *tx)
+            .await?;
     let new_id = Id::new().to_string();
     sqlx::query(
         "INSERT INTO versions (id, file_id, version, blob_hash, size_bytes, created_by, created_at, is_delete_marker) \
@@ -264,17 +262,13 @@ pub struct GcStats {
 /// `file_id` is `None`. Keeps the newest [`VERSION_RETENTION_COUNT`]
 /// versions per file, never the current one; pruned versions decrement
 /// their blob refcounts (GC removes the orphaned blobs later).
-pub async fn prune_expired_versions(
-    db: &Db,
-    file_id: Option<&str>,
-) -> AppResult<PruneStats> {
+pub async fn prune_expired_versions(db: &Db, file_id: Option<&str>) -> AppResult<PruneStats> {
     let file_ids: Vec<String> = match file_id {
         Some(id) => vec![id.to_string()],
         None => {
-            let rows: Vec<(String,)> =
-                sqlx::query_as("SELECT DISTINCT file_id FROM versions")
-                    .fetch_all(db.pool())
-                    .await?;
+            let rows: Vec<(String,)> = sqlx::query_as("SELECT DISTINCT file_id FROM versions")
+                .fetch_all(db.pool())
+                .await?;
             rows.into_iter().map(|row| row.0).collect()
         }
     };
@@ -283,12 +277,11 @@ pub async fn prune_expired_versions(
         ..PruneStats::default()
     };
     for file_id in &file_ids {
-        let current_id: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT current_version_id FROM files WHERE id = ?",
-        )
-        .bind(file_id)
-        .fetch_optional(db.pool())
-        .await?;
+        let current_id: Option<Option<String>> =
+            sqlx::query_scalar("SELECT current_version_id FROM files WHERE id = ?")
+                .bind(file_id)
+                .fetch_optional(db.pool())
+                .await?;
         let current_id = current_id.flatten();
         let versions: Vec<(i64, String, bool)> = sqlx::query_as(
             "SELECT version, id, (id IS ?) FROM versions WHERE file_id = ? ORDER BY version DESC",
@@ -336,10 +329,9 @@ pub async fn prune_expired_versions(
 /// Delete blobs at `ref_count` 0 (FR-V2): removes the blob-store object
 /// and the `blobs` row. Blobs still referenced are never touched.
 pub async fn gc_blobs(db: &Db, blobs: &impl BlobStore) -> AppResult<GcStats> {
-    let hashes: Vec<(String,)> =
-        sqlx::query_as("SELECT hash FROM blobs WHERE ref_count <= 0")
-            .fetch_all(db.pool())
-            .await?;
+    let hashes: Vec<(String,)> = sqlx::query_as("SELECT hash FROM blobs WHERE ref_count <= 0")
+        .fetch_all(db.pool())
+        .await?;
     let mut stats = GcStats::default();
     for (hash,) in hashes {
         // The store delete is idempotent; the row delete follows, so a
@@ -459,7 +451,7 @@ impl<S: BlobStore> GcBlobsHandler<S> {
 }
 
 #[async_trait]
-impl JobHandler for GcBlobsHandler<S>
+impl<S> JobHandler for GcBlobsHandler<S>
 where
     S: BlobStore + 'static,
 {

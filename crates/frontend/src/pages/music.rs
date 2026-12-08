@@ -8,12 +8,11 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{ApiError, FileItem, list_files};
 use crate::components::music_player::MusicPlayer;
-use crate::i18n::{tr, use_locale};
+use crate::i18n::tr;
 
 /// Music view.
 #[component]
 pub fn MusicPage() -> impl IntoView {
-    let locale = use_locale();
     let tracks: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
     let next_token: RwSignal<Option<String>> = RwSignal::new(None);
     let loading: RwSignal<bool> = RwSignal::new(false);
@@ -56,7 +55,7 @@ pub fn MusicPage() -> impl IntoView {
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
             <MusicPlayer tracks=tracks />

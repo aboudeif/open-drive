@@ -12,9 +12,10 @@ use open_drive::state::AppState;
 use std::sync::Arc;
 
 use anyhow::Context;
-use open_drive_core::config::Config;
+use open_drive_core::config::{Config, MAINTENANCE_INTERVAL_SECS};
 use open_drive_core::db::{Db, now_epoch_ms};
 use open_drive_core::jobs::{JobHandler, JobKind};
+use open_drive_core::services::RequestMeta;
 use open_drive_core::services::activity::{ArchiveLogHandler, enqueue_archive_log};
 use open_drive_core::services::job_handlers::{
     CompressionJobHandler, ExtractTextJobHandler, JobCtx, ThumbnailJobHandler,
@@ -22,7 +23,6 @@ use open_drive_core::services::job_handlers::{
 use open_drive_core::services::shares::expire_due_shares;
 use open_drive_core::services::tus::expire_uploads;
 use open_drive_core::services::versions::{GcBlobsHandler, PruneVersionsHandler};
-use open_drive_core::services::RequestMeta;
 use open_drive_core::storage::LocalBlobStore;
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -33,12 +33,9 @@ async fn main() -> anyhow::Result<()> {
     let config = Arc::new(Config::from_env().context("failed to load configuration")?);
 
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                EnvFilter::try_new(config.log_level.as_str())
-                    .unwrap_or_else(|_| EnvFilter::new("info"))
-            }),
-        )
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            EnvFilter::try_new(config.log_level.as_str()).unwrap_or_else(|_| EnvFilter::new("info"))
+        }))
         .init();
 
     if config.secret_key_ephemeral {
@@ -90,7 +87,8 @@ async fn main() -> anyhow::Result<()> {
     let maintenance_queue = state.jobs.clone();
     let maintenance_db = state.db.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+        let mut interval =
+            tokio::time::interval(std::time::Duration::from_secs(MAINTENANCE_INTERVAL_SECS));
         loop {
             interval.tick().await;
             let now_ms = now_epoch_ms();
@@ -116,9 +114,7 @@ async fn main() -> anyhow::Result<()> {
                     tracing::error!(error = %err, "maintenance: expire_uploads failed");
                 }
             }
-            if let Err(err) =
-                expire_due_shares(&maintenance_db, &RequestMeta::default()).await
-            {
+            if let Err(err) = expire_due_shares(&maintenance_db, &RequestMeta::default()).await {
                 tracing::error!(error = %err, "maintenance: expire_due_shares failed");
             }
         }
@@ -126,8 +122,8 @@ async fn main() -> anyhow::Result<()> {
 
     if !state.config.frontend_dist_dir.is_dir() {
         tracing::info!(
-            "frontend dist directory {:?} not found; serving a placeholder \
-             until the frontend is built",
+            "frontend dist directory {:?} not found; serving the 503 \
+             not-built fallback until the frontend is built",
             state.config.frontend_dist_dir
         );
     }

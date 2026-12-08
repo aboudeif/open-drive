@@ -40,18 +40,15 @@ use crate::audit::{ActivityEvent, ActorKind, Outcome};
 use crate::auth::{generate_token_hex, hash_password, verify_password};
 use crate::config::{
     API_KEY_BYTES, AUTH_RATE_LIMIT_MAX_ATTEMPTS, AUTH_RATE_LIMIT_WINDOW_SECS,
-    DISPLAY_NAME_MAX_CHARS, EMAIL_MAX_CHARS, FOLDER_MAX_DEPTH, JPEG_QUALITY_MAX,
-    JPEG_QUALITY_MIN, PASSWORD_MAX_CHARS, PASSWORD_MIN_CHARS, PNG_OPTIMIZATION_MAX,
-    PNG_OPTIMIZATION_MIN, SESSION_TOKEN_BYTES,
-    UPLOAD_JWT_LIFETIME_SECS_MAX, UPLOAD_JWT_LIFETIME_SECS_MIN, Config,
+    COMPRESSION_PRESET_DEFAULT, Config, DISPLAY_NAME_FALLBACK, DISPLAY_NAME_MAX_CHARS,
+    EMAIL_MAX_CHARS, FOLDER_MAX_DEPTH, JPEG_QUALITY_MAX, JPEG_QUALITY_MIN, MILLIS_PER_SECOND,
+    PASSWORD_MAX_CHARS, PASSWORD_MIN_CHARS, PNG_OPTIMIZATION_MAX, PNG_OPTIMIZATION_MIN,
+    SESSION_TOKEN_BYTES, UPLOAD_JWT_LIFETIME_SECS_MAX, UPLOAD_JWT_LIFETIME_SECS_MIN,
 };
-use crate::db::{now_epoch_ms, Db};
+use crate::db::{Db, SQLITE_UNIQUE_CONSTRAINT_CODE, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::hash::sha256_hex;
 use crate::types::{Cursor, Id, Page, PageParams};
-
-/// Milliseconds in one second (unit conversion, not a business limit).
-const MILLIS_PER_SECOND: i64 = 1000;
 
 /// Extra rows fetched beyond the requested page size to detect whether
 /// a next page exists (cursor-pagination lookahead, FR-F8).
@@ -83,7 +80,7 @@ struct CompressionPresetEntry {
 fn valid_compression_presets() -> AppResult<Vec<String>> {
     static PRESETS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let presets = PRESETS.get_or_init(|| {
-        let raw = include_str!("../data/compression-presets.json");
+        let raw = include_str!("../../data/compression-presets.json");
         let parsed: CompressionPresetsFile =
             serde_json::from_str(raw).expect("compression presets file must be valid JSON");
         parsed
@@ -109,7 +106,7 @@ struct ApiScopesFile {
 fn scopes_file() -> AppResult<&'static ApiScopesFile> {
     static SCOPES: std::sync::OnceLock<ApiScopesFile> = std::sync::OnceLock::new();
     let file = SCOPES.get_or_init(|| {
-        let raw = include_str!("../data/api-scopes.json");
+        let raw = include_str!("../../data/api-scopes.json");
         serde_json::from_str(raw).expect("api scopes file must be valid JSON")
     });
     Ok(file)
@@ -153,7 +150,9 @@ impl RateLimiter {
     /// Drop attempts older than `window_secs` for `key`.
     fn prune(locked: &mut HashMap<String, VecDeque<Instant>>, key: &str, window: Duration) {
         if let Some(queue) = locked.get_mut(key) {
-            let horizon = Instant::now().checked_sub(window).unwrap_or_else(Instant::now);
+            let horizon = Instant::now()
+                .checked_sub(window)
+                .unwrap_or_else(Instant::now);
             while queue.front().is_some_and(|seen| *seen < horizon) {
                 queue.pop_front();
             }
@@ -163,7 +162,10 @@ impl RateLimiter {
     /// Whether `key` has already used its whole budget in the window.
     pub fn is_limited(&self, key: &str, max_attempts: u32, window_secs: u64) -> bool {
         let window = Duration::from_secs(window_secs);
-        let mut locked = self.attempts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut locked = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::prune(&mut locked, key, window);
         locked
             .get(key)
@@ -174,7 +176,10 @@ impl RateLimiter {
     /// attempt). Old attempts outside the window are dropped first.
     pub fn record(&self, key: &str, window_secs: u64) {
         let window = Duration::from_secs(window_secs);
-        let mut locked = self.attempts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut locked = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::prune(&mut locked, key, window);
         locked
             .entry(key.to_string())
@@ -557,14 +562,14 @@ fn auth_event(
     details: Value,
 ) -> ActivityEvent {
     ActivityEvent {
-        actor_id: actor_id.map(ToString::to_string),
+        actor_id: actor_id.map(|value| value.to_string()),
         actor_kind: ActorKind::User,
         actor_label: None,
-        actor_ip: actor_ip.map(ToString::to_string),
-        user_agent: user_agent.map(ToString::to_string),
+        actor_ip: actor_ip.map(|value| value.to_string()),
+        user_agent: user_agent.map(|value| value.to_string()),
         action: action.to_string(),
         target_type: Some("user".to_string()),
-        target_id: actor_id.map(ToString::to_string()),
+        target_id: actor_id.map(|value| value.to_string()),
         file_id: None,
         outcome,
         file_name_snapshot: None,
@@ -646,10 +651,8 @@ impl AuthService {
         ) {
             return Err(AppError::RateLimited);
         }
-        self.rate_limiter.record(
-            &key,
-            crate::config::REGISTER_RATE_LIMIT_WINDOW_SECS,
-        );
+        self.rate_limiter
+            .record(&key, crate::config::REGISTER_RATE_LIMIT_WINDOW_SECS);
         let email = validate_email(email)?;
         validate_password(password)?;
         let display_name = match display_name {
@@ -657,7 +660,7 @@ impl AuthService {
             None => email
                 .split('@')
                 .next()
-                .unwrap_or("user")
+                .unwrap_or(DISPLAY_NAME_FALLBACK)
                 .to_string(),
         };
         let password_hash = hash_password(password)?;
@@ -667,12 +670,13 @@ impl AuthService {
         let created = sqlx::query(
             "INSERT INTO users (id, email, password_hash, display_name, role, \
              quota_bytes, compression_preset, settings, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, 'user', NULL, 'balanced', '{}', ?, ?)",
+             VALUES (?, ?, ?, ?, 'user', NULL, ?, '{}', ?, ?)",
         )
         .bind(&user_id)
         .bind(&email)
         .bind(&password_hash)
         .bind(&display_name)
+        .bind(COMPRESSION_PRESET_DEFAULT)
         .bind(now_ms)
         .bind(now_ms)
         .execute(&mut *tx)
@@ -683,7 +687,8 @@ impl AuthService {
             }
             return Err(err.into());
         }
-        let session = create_session_in_tx(&mut tx, &user_id, self.config.session_expiry_secs).await?;
+        let session =
+            create_session_in_tx(&mut tx, &user_id, self.config.session_expiry_secs).await?;
         crate::audit::record(
             &mut tx,
             &auth_event(
@@ -752,8 +757,7 @@ impl AuthService {
             // Pay for a hash so a missing user costs the same as a
             // wrong password; the result is discarded.
             let _ = hash_password(password);
-            self.rate_limiter
-                .record(&key, AUTH_RATE_LIMIT_WINDOW_SECS);
+            self.rate_limiter.record(&key, AUTH_RATE_LIMIT_WINDOW_SECS);
             let _ = record_standalone_event(
                 &self.db,
                 &auth_event(
@@ -770,8 +774,7 @@ impl AuthService {
         };
         let password_ok = verify_password(&user.password_hash, password)?;
         if !password_ok {
-            self.rate_limiter
-                .record(&key, AUTH_RATE_LIMIT_WINDOW_SECS);
+            self.rate_limiter.record(&key, AUTH_RATE_LIMIT_WINDOW_SECS);
             let _ = record_standalone_event(
                 &self.db,
                 &auth_event(
@@ -788,7 +791,8 @@ impl AuthService {
         }
         let user_id = user.id.clone();
         let mut tx = self.db.pool().begin().await?;
-        let session = create_session_in_tx(&mut tx, &user_id, self.config.session_expiry_secs).await?;
+        let session =
+            create_session_in_tx(&mut tx, &user_id, self.config.session_expiry_secs).await?;
         crate::audit::record(
             &mut tx,
             &auth_event(
@@ -882,14 +886,12 @@ impl AuthService {
         let new_hash = hash_password(new_password)?;
         let now_ms = now_epoch_ms();
         let mut tx = self.db.pool().begin().await?;
-        sqlx::query(
-            "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(&new_hash)
-        .bind(now_ms)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
+            .bind(&new_hash)
+            .bind(now_ms)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
         let revoked: u64 = match current_session_id {
             Some(session_id) => sqlx::query(
                 "UPDATE sessions SET revoked_at = ? \
@@ -961,8 +963,13 @@ impl AuthService {
         };
         let compression_preset = match &patch.compression_preset {
             Some(preset) => {
-                if !valid_compression_presets()?.iter().any(|name| name == preset) {
-                    return Err(AppError::validation_failed("auth.invalid_compression_preset"));
+                if !valid_compression_presets()?
+                    .iter()
+                    .any(|name| name == preset)
+                {
+                    return Err(AppError::validation_failed(
+                        "auth.invalid_compression_preset",
+                    ));
                 }
                 preset.clone()
             }
@@ -973,9 +980,7 @@ impl AuthService {
             let patch_object = patch_settings
                 .as_object()
                 .ok_or_else(|| AppError::validation_failed("auth.settings_not_object"))?;
-            let merged = settings
-                .as_object_mut()
-                .ok_or_else(|| AppError::Internal)?;
+            let merged = settings.as_object_mut().ok_or_else(|| AppError::Internal)?;
             for (key, value) in patch_object {
                 validate_setting_value(key, value)?;
                 merged.insert(key.clone(), value.clone());
@@ -1042,8 +1047,7 @@ fn validate_setting_value(key: &str, value: &Value) -> AppResult<()> {
         }
         "png_optimization" => {
             let level = value.as_u64().ok_or_else(invalid)?;
-            if level < u64::from(PNG_OPTIMIZATION_MIN) || level > u64::from(PNG_OPTIMIZATION_MAX)
-            {
+            if level < u64::from(PNG_OPTIMIZATION_MIN) || level > u64::from(PNG_OPTIMIZATION_MAX) {
                 return Err(invalid());
             }
         }
@@ -1058,12 +1062,14 @@ fn validate_setting_value(key: &str, value: &Value) -> AppResult<()> {
 }
 
 /// Whether a sqlx error is a UNIQUE-constraint violation (duplicate
-/// email on registration). SQLite reports it as error code 2067
-/// (`SQLITE_CONSTRAINT_UNIQUE`); the message text is never inspected
-/// for anything else.
+/// email on registration). SQLite reports it as
+/// [`SQLITE_UNIQUE_CONSTRAINT_CODE`]; the message text is never
+/// inspected for anything else.
 fn is_unique_violation(err: &sqlx::Error) -> bool {
     match err {
-        sqlx::Error::Database(db_err) => db_err.code().is_some_and(|code| code == "2067"),
+        sqlx::Error::Database(db_err) => db_err
+            .code()
+            .is_some_and(|code| code == SQLITE_UNIQUE_CONSTRAINT_CODE),
         _ => false,
     }
 }
@@ -1275,28 +1281,32 @@ impl AuthService {
         let fetch_limit = page_size.saturating_add(CURSOR_FETCH_EXTRA_ROWS);
         let cursor = params.cursor()?;
         let rows: Vec<ApiKeyRow> = match cursor {
-            Some(cursor) => sqlx::query_as(
-                "SELECT id, name, scopes, root_folder_id, origins, created_at, \
+            Some(cursor) => {
+                sqlx::query_as(
+                    "SELECT id, name, scopes, root_folder_id, origins, created_at, \
                  last_used_at, revoked_at FROM api_keys \
                  WHERE owner_id = ? AND (created_at < ? OR (created_at = ? AND id < ?)) \
                  ORDER BY created_at DESC, id DESC LIMIT ?",
-            )
-            .bind(owner_id)
-            .bind(cursor.created_at_ms)
-            .bind(cursor.created_at_ms)
-            .bind(&cursor.id)
-            .bind(i64::from(fetch_limit))
-            .fetch_all(self.db.pool())
-            .await?,
-            None => sqlx::query_as(
-                "SELECT id, name, scopes, root_folder_id, origins, created_at, \
+                )
+                .bind(owner_id)
+                .bind(cursor.created_at_ms)
+                .bind(cursor.created_at_ms)
+                .bind(&cursor.id)
+                .bind(i64::from(fetch_limit))
+                .fetch_all(self.db.pool())
+                .await?
+            }
+            None => {
+                sqlx::query_as(
+                    "SELECT id, name, scopes, root_folder_id, origins, created_at, \
                  last_used_at, revoked_at FROM api_keys \
                  WHERE owner_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
-            )
-            .bind(owner_id)
-            .bind(i64::from(fetch_limit))
-            .fetch_all(self.db.pool())
-            .await?,
+                )
+                .bind(owner_id)
+                .bind(i64::from(fetch_limit))
+                .fetch_all(self.db.pool())
+                .await?
+            }
         };
         let has_next = rows.len() > page_size as usize;
         let items: Vec<ApiKeyInfo> = rows
@@ -1446,7 +1456,10 @@ impl AuthService {
         let operations = match operations {
             Some(operations) if !operations.is_empty() => {
                 for operation in &operations {
-                    if !valid_upload_operations()?.iter().any(|known| known == operation) {
+                    if !valid_upload_operations()?
+                        .iter()
+                        .any(|known| known == operation)
+                    {
                         return Err(AppError::validation_failed("auth.unknown_upload_operation"));
                     }
                 }
@@ -1456,10 +1469,7 @@ impl AuthService {
         };
         let lifetime_secs = lifetime_secs
             .unwrap_or(self.config.upload_jwt_lifetime_secs)
-            .clamp(
-                UPLOAD_JWT_LIFETIME_SECS_MIN,
-                UPLOAD_JWT_LIFETIME_SECS_MAX,
-            );
+            .clamp(UPLOAD_JWT_LIFETIME_SECS_MIN, UPLOAD_JWT_LIFETIME_SECS_MAX);
         let now_secs = now_epoch_secs();
         let claims = UploadClaims {
             sub: key.owner_id.clone(),
@@ -1506,13 +1516,7 @@ impl AuthService {
                 )
             } else if let Some(token) = bearer_token {
                 let claims = self.verify_api_jwt(token)?;
-                (
-                    claims.sub,
-                    AuthMethod::ApiJwt,
-                    claims.scopes,
-                    None,
-                    None,
-                )
+                (claims.sub, AuthMethod::ApiJwt, claims.scopes, None, None)
             } else if let Some(raw_key) = api_key {
                 let key = self.verify_api_key(raw_key).await?;
                 (
@@ -1539,11 +1543,10 @@ impl AuthService {
     /// `AuthContext::is_admin` and the `CurrentUser` the auth
     /// middleware inserts for other streams).
     async fn user_is_admin(&self, user_id: &str) -> AppResult<bool> {
-        let role: Option<String> =
-            sqlx::query_scalar("SELECT role FROM users WHERE id = ?")
-                .bind(user_id)
-                .fetch_optional(self.db.pool())
-                .await?;
+        let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(self.db.pool())
+            .await?;
         Ok(role.as_deref() == Some("admin"))
     }
 }
@@ -1586,11 +1589,10 @@ async fn ensure_folder_owned(
     folder_id: &str,
     owner_id: &str,
 ) -> AppResult<()> {
-    let owner: Option<String> =
-        sqlx::query_scalar("SELECT owner_id FROM folders WHERE id = ?")
-            .bind(folder_id)
-            .fetch_optional(pool)
-            .await?;
+    let owner: Option<String> = sqlx::query_scalar("SELECT owner_id FROM folders WHERE id = ?")
+        .bind(folder_id)
+        .fetch_optional(pool)
+        .await?;
     match owner {
         Some(found) if found == owner_id => Ok(()),
         _ => Err(AppError::NotFound),
@@ -1649,10 +1651,7 @@ mod tests {
             .await
             .expect("migrations must run");
         let mut vars = std::collections::HashMap::new();
-        vars.insert(
-            "OPEN_DRIVE_SECRET_KEY".to_string(),
-            TEST_SECRET.to_string(),
-        );
+        vars.insert("OPEN_DRIVE_SECRET_KEY".to_string(), TEST_SECRET.to_string());
         let config = Arc::new(Config::from_map(&vars).expect("test config"));
         AuthService::new(Db::from_pool(pool), config, RateLimiter::new())
     }
@@ -1739,7 +1738,7 @@ mod tests {
             .expect("registration must work");
         assert_eq!(profile.email, "ada@example.com");
         assert_eq!(profile.role, "user");
-        assert_eq!(profile.compression_preset, "balanced");
+        assert_eq!(profile.compression_preset, COMPRESSION_PRESET_DEFAULT);
         assert!(!session.token.is_empty());
         let (user_id, _session_id) = service
             .authenticate_session(&session.token)
@@ -1769,7 +1768,12 @@ mod tests {
         let service = test_service().await;
         let profile = registered_user(&service).await;
         let err = service
-            .login("ada@example.com", "wrong-password", Some("203.0.113.1"), None)
+            .login(
+                "ada@example.com",
+                "wrong-password",
+                Some("203.0.113.1"),
+                None,
+            )
             .await
             .expect_err("wrong password must fail");
         assert_eq!(err.code(), "unauthorized");
@@ -1788,7 +1792,12 @@ mod tests {
     async fn unknown_email_login_is_unauthorized_and_logged_without_an_actor() {
         let service = test_service().await;
         let err = service
-            .login("ghost@example.com", TEST_PASSWORD, Some("203.0.113.1"), None)
+            .login(
+                "ghost@example.com",
+                TEST_PASSWORD,
+                Some("203.0.113.1"),
+                None,
+            )
             .await
             .expect_err("unknown email must fail");
         assert_eq!(err.code(), "unauthorized");
@@ -1808,13 +1817,23 @@ mod tests {
         registered_user(&service).await;
         for _ in 0..AUTH_RATE_LIMIT_MAX_ATTEMPTS {
             let err = service
-                .login("ada@example.com", "wrong-password", Some("203.0.113.9"), None)
+                .login(
+                    "ada@example.com",
+                    "wrong-password",
+                    Some("203.0.113.9"),
+                    None,
+                )
                 .await
                 .expect_err("wrong password must fail");
             assert_eq!(err.code(), "unauthorized");
         }
         let err = service
-            .login("ada@example.com", "wrong-password", Some("203.0.113.9"), None)
+            .login(
+                "ada@example.com",
+                "wrong-password",
+                Some("203.0.113.9"),
+                None,
+            )
             .await
             .expect_err("sixth attempt must be rate limited");
         assert_eq!(err.code(), "rate_limited");
@@ -1873,7 +1892,14 @@ mod tests {
             .await
             .expect("second session must resolve");
         let err = service
-            .change_password(&user_id, "not-the-password", "new-password-123", None, None, None)
+            .change_password(
+                &user_id,
+                "not-the-password",
+                "new-password-123",
+                None,
+                None,
+                None,
+            )
             .await
             .expect_err("wrong current password must fail");
         assert_eq!(err.code(), "unauthorized");
@@ -1889,23 +1915,31 @@ mod tests {
             .await
             .expect("password change must work");
         // The other session is revoked; the current one still works.
-        assert!(service
-            .authenticate_session(&first_session.token)
-            .await
-            .is_err());
-        assert!(service
-            .authenticate_session(&second_session.token)
-            .await
-            .is_ok());
+        assert!(
+            service
+                .authenticate_session(&first_session.token)
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .authenticate_session(&second_session.token)
+                .await
+                .is_ok()
+        );
         // The old password no longer works; the new one does.
-        assert!(service
-            .login("ada@example.com", TEST_PASSWORD, None, None)
-            .await
-            .is_err());
-        assert!(service
-            .login("ada@example.com", "new-password-123", None, None)
-            .await
-            .is_ok());
+        assert!(
+            service
+                .login("ada@example.com", TEST_PASSWORD, None, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .login("ada@example.com", "new-password-123", None, None)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1979,12 +2013,11 @@ mod tests {
             .expect("key creation must work");
         assert!(created.raw_key.starts_with(API_KEY_PREFIX));
         // Only the hash is stored: the raw key is not in the table.
-        let stored_hash: String =
-            sqlx::query_scalar("SELECT key_hash FROM api_keys WHERE id = ?")
-                .bind(&created.id)
-                .fetch_one(service.db().pool())
-                .await
-                .expect("fetch hash");
+        let stored_hash: String = sqlx::query_scalar("SELECT key_hash FROM api_keys WHERE id = ?")
+            .bind(&created.id)
+            .fetch_one(service.db().pool())
+            .await
+            .expect("fetch hash");
         assert_ne!(stored_hash, created.raw_key);
         assert_eq!(stored_hash, sha256_hex(created.raw_key.as_bytes()));
         let verified = service
@@ -2131,10 +2164,12 @@ mod tests {
             .verify_api_key(&key.raw_key)
             .await
             .expect("key must verify");
-        assert!(service
-            .mint_upload_token(&auth, &root_id, None, None)
-            .await
-            .is_ok());
+        assert!(
+            service
+                .mint_upload_token(&auth, &root_id, None, None)
+                .await
+                .is_ok()
+        );
         let err = service
             .mint_upload_token(&auth, &other_id, None, None)
             .await
@@ -2173,10 +2208,7 @@ mod tests {
     #[test]
     fn tampered_and_expired_jwts_are_rejected() {
         let mut vars = std::collections::HashMap::new();
-        vars.insert(
-            "OPEN_DRIVE_SECRET_KEY".to_string(),
-            TEST_SECRET.to_string(),
-        );
+        vars.insert("OPEN_DRIVE_SECRET_KEY".to_string(), TEST_SECRET.to_string());
         let config = Config::from_map(&vars).expect("test config");
         let secret = jwt_secret(&config).expect("secret");
         // An expired upload token, signed with the right secret. The

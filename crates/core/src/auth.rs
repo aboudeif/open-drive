@@ -7,8 +7,8 @@
 //! parameters from [`crate::config`]; plaintext passwords are never stored
 //! or logged.
 
-use argon2::{Algorithm, Argon2, Params, Version};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
 use rand::RngCore;
 
 use crate::config::{
@@ -34,7 +34,10 @@ fn argon2id() -> AppResult<Argon2<'static>> {
 /// is the only form ever stored. The same function hashes share-link
 /// passwords (FR-S2) — they are never stored plaintext either.
 pub fn hash_password(password: &str) -> AppResult<String> {
-    let salt = SaltString::generate(&mut rand::rng());
+    // Salt generation uses argon2's own `rand_core` (0.6) `OsRng`:
+    // the workspace `rand` (0.9) RNG does not implement argon2's
+    // `CryptoRngCore` trait, so it cannot generate the salt.
+    let salt = SaltString::generate(argon2::password_hash::rand_core::OsRng);
     let hash = argon2id()?
         .hash_password(password.as_bytes(), &salt)
         .map_err(|err| {

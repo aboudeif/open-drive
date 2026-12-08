@@ -12,7 +12,7 @@ use wasm_bindgen::JsCast;
 
 use crate::api::FileItem;
 use crate::constants::{FOCUSABLE_SELECTOR, LIGHTBOX_SWIPE_THRESHOLD_PX, THUMBNAIL_LIGHTBOX_PX};
-use crate::i18n::{tr, tr_params, use_locale};
+use crate::i18n::{tr, tr_params};
 
 /// Lightbox for a gallery. `origin_id` is the DOM id of the thumbnail
 /// that opened it, so focus returns there on close.
@@ -23,7 +23,6 @@ pub fn Lightbox(
     origin_id: String,
     #[prop(into)] on_close: Callback<()>,
 ) -> impl IntoView {
-    let locale = use_locale();
     let images = std::rc::Rc::new(images);
     let index: RwSignal<usize> = RwSignal::new(start_index.min(images.len().saturating_sub(1)));
     let touch_start_x: RwSignal<Option<i32>> = RwSignal::new(None);
@@ -50,7 +49,11 @@ pub fn Lightbox(
             return;
         }
         index.update(|current| {
-            *current = if *current == 0 { total - 1 } else { *current - 1 };
+            *current = if *current == 0 {
+                total - 1
+            } else {
+                *current - 1
+            };
         });
     });
     let go_next = std::rc::Rc::new(move || {
@@ -58,7 +61,11 @@ pub fn Lightbox(
             return;
         }
         index.update(|current| {
-            *current = if *current + 1 >= total { 0 } else { *current + 1 };
+            *current = if *current + 1 >= total {
+                0
+            } else {
+                *current + 1
+            };
         });
     });
     let go_first = std::rc::Rc::new(move || index.set(0));
@@ -111,14 +118,22 @@ pub fn Lightbox(
                     && let Ok(list) = dialog.query_selector_all(FOCUSABLE_SELECTOR)
                     && list.length() > 0
                 {
-                    let first = list.get(0).and_then(|node| node.dyn_into::<web_sys::HtmlElement>().ok());
+                    let first = list
+                        .get(0)
+                        .and_then(|node| node.dyn_into::<web_sys::HtmlElement>().ok());
                     let last = list
                         .get(list.length() - 1)
                         .and_then(|node| node.dyn_into::<web_sys::HtmlElement>().ok());
                     let active = document.active_element();
                     let shift = ev.shift_key();
-                    let at_first = active.as_ref().zip(first.as_ref()).map_or(false, |(a, f)| a.is_same_node(Some(f)));
-                    let at_last = active.as_ref().zip(last.as_ref()).map_or(false, |(a, l)| a.is_same_node(Some(l)));
+                    let at_first = active
+                        .as_ref()
+                        .zip(first.as_ref())
+                        .map_or(false, |(a, f)| a.is_same_node(Some(f)));
+                    let at_last = active
+                        .as_ref()
+                        .zip(last.as_ref())
+                        .map_or(false, |(a, l)| a.is_same_node(Some(l)));
                     if shift && at_first {
                         ev.prevent_default();
                         if let Some(last) = last {
@@ -173,7 +188,6 @@ pub fn Lightbox(
                     <span aria-live="polite">
                         {move || tr_params(
                             "images.lightbox_counter",
-                            locale.get(),
                             &[
                                 ("current", &(index.get() + 1).to_string()),
                                 ("total", &total.to_string()),

@@ -171,10 +171,7 @@ impl ActivityEvent {
 /// Record one event inside the caller's transaction and return the new
 /// event's id. The caller MUST pass the transaction that holds the change
 /// being recorded, so both commit or both roll back (FR-L2, NFR-R1).
-pub async fn record(
-    tx: &mut Transaction<'_, Sqlite>,
-    event: &ActivityEvent,
-) -> AppResult<String> {
+pub async fn record(tx: &mut Transaction<'_, Sqlite>, event: &ActivityEvent) -> AppResult<String> {
     if !is_known_action(&event.action)? {
         return Err(AppError::validation_failed("audit.unknown_action"));
     }

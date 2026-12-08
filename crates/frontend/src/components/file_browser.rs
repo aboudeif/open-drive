@@ -22,14 +22,14 @@ use crate::components::dialogs::{
 use crate::components::lightbox::Lightbox;
 use crate::components::share_dialog::ShareDialog;
 use crate::components::upload_zone::UploadZone;
+use crate::constants::THUMBNAIL_GRID_PX;
 use crate::format::format_size;
-use crate::i18n::{Locale, tr, tr_params, use_locale};
+use crate::i18n::{tr, tr_params};
 
 /// File browser. `category`: `""` (all files, D1), `"image"` or
 /// `"audio"`. `trash`: render the trash view. `gallery`: grid + lightbox.
 #[component]
 pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl IntoView {
-    let locale = use_locale();
     let parent_id: RwSignal<Option<String>> = RwSignal::new(None);
     let breadcrumbs: RwSignal<Vec<(String, String)>> = RwSignal::new(Vec::new());
     let items: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
@@ -100,7 +100,10 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
         load_page(None, true);
     };
 
-    let create_folder_submit = move |_| {
+    // `Callback` (Copy, `Send + Sync`): the submit button sits inside
+    // a `Show`, whose children closure must stay `Fn`, so the handler
+    // owns a `Copy` handle rather than the closure itself.
+    let create_folder_submit = Callback::new(move |_| {
         let name = new_folder_name.get();
         if name.trim().is_empty() {
             return;
@@ -116,16 +119,7 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
                 Err(err) => error.set(Some(err)),
             }
         });
-    };
-
-    let load_more = {
-        let load_page = load_page.clone();
-        move |_| {
-            if let Some(token) = next_token.get() {
-                load_page(Some(token), false);
-            }
-        }
-    };
+    });
 
     let title_key = if trash {
         "files.trash_title"
@@ -151,7 +145,7 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
                     {move || tr("files.breadcrumb_root")}
                 </button>
                 <For
-                    each=move || breadcrumbs.get().into_iter().enumerate().collect::<Vec<(usize, (String, String))>>()
+                    each={move || breadcrumbs.get().into_iter().enumerate().collect::<Vec<(usize, (String, String))>>()}
                     key=|(position, _)| *position
                     let:(position, crumb)
                 >
@@ -185,7 +179,7 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
                                 on:input=move |ev| new_folder_name.set(event_target_value(&ev))
                             />
                         </label>
-                        <button type="button" class="btn btn-primary" data-testid="new-folder-submit" on:click=create_folder_submit>
+                        <button type="button" class="btn btn-primary" data-testid="new-folder-submit" on:click=move |_| create_folder_submit.run(())>
                             {move || tr("files.create")}
                         </button>
                     </Show>
@@ -206,7 +200,7 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
 
@@ -214,7 +208,6 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
                 <FileTable
                     items=items
                     trash=trash
-                    locale=locale
                     on_open=open_folder
                     on_rename=move |file: FileItem| rename_target.set(Some(file))
                     on_move=move |file: FileItem| move_target.set(Some(file))
@@ -229,7 +222,18 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
             </Show>
 
             <Show when=move || next_token.get().is_some() fallback=|| view! { <></> }>
-                <button type="button" class="btn" data-testid="load-more" on:click=load_more>
+                <button type="button" class="btn" data-testid="load-more" on:click={
+                    // Fresh clone per render (same pattern as the
+                    // breadcrumbs handler): the `Show` children closure
+                    // must stay `Fn`, so it cannot move a pre-built
+                    // closure out of itself.
+                    let load_page = load_page.clone();
+                    move |_| {
+                        if let Some(token) = next_token.get() {
+                            load_page(Some(token), false);
+                        }
+                    }
+                }>
                     {move || tr("files.load_more")}
                 </button>
             </Show>
@@ -318,7 +322,6 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
 fn FileTable(
     items: RwSignal<Vec<FileItem>>,
     trash: bool,
-    locale: RwSignal<Locale>,
     #[prop(into)] on_open: Callback<FileItem>,
     #[prop(into)] on_rename: Callback<FileItem>,
     #[prop(into)] on_move: Callback<FileItem>,
@@ -343,7 +346,6 @@ fn FileTable(
                     <FileRow
                         item=item
                         trash=trash
-                        locale=locale
                         on_open=on_open
                         on_rename=on_rename
                         on_move=on_move
@@ -366,7 +368,6 @@ fn FileTable(
 fn FileRow(
     item: FileItem,
     trash: bool,
-    locale: RwSignal<Locale>,
     #[prop(into)] on_open: Callback<FileItem>,
     #[prop(into)] on_rename: Callback<FileItem>,
     #[prop(into)] on_move: Callback<FileItem>,
@@ -395,7 +396,10 @@ fn FileRow(
             };
             (
                 format_size(info.original_size_bytes),
-                format_size(info.compressed_size_bytes.unwrap_or(info.original_size_bytes)),
+                format_size(
+                    info.compressed_size_bytes
+                        .unwrap_or(info.original_size_bytes),
+                ),
                 info.saving_percent
                     .map(|percent| format!("{percent:.0}%"))
                     .unwrap_or_default(),
@@ -445,13 +449,12 @@ fn FileRow(
                             let parts = compression_parts_for_text.clone().unwrap_or_default();
                             tr_params(
                                 "files.compression",
-                                locale.get(),
                                 &[
                                     ("original", &parts.0),
                                     ("compressed", &parts.1),
                                     ("saving", &parts.2),
                                     ("quality", &parts.3),
-                                    ("mode", &tr(&parts.4, locale.get())),
+                                    ("mode", &tr(&parts.4)),
                                 ],
                             )
                         }}
@@ -477,7 +480,7 @@ fn FileRow(
                     </button>
                     <button type="button" class="btn" data-testid="file-comments" on:click=move |_| on_comments.run((*comments_item).clone())>
                         {move || tr("files.comments")}
-                        <Show when=move || unread > 0 fallback=|| view! { <></> }>
+                        <Show when={move || unread > 0} fallback=|| view! { <></> }>
                             <span class="badge">{unread}</span>
                         </Show>
                     </button>
@@ -514,7 +517,7 @@ fn GalleryGrid(
     view! {
         <div class="gallery-grid" data-testid="gallery-grid">
             <For
-                each=move || items.get().into_iter().filter(|item| item.is_image()).collect::<Vec<FileItem>>()
+                each={move || items.get().into_iter().filter(|item| item.is_image()).collect::<Vec<FileItem>>()}
                 key=|image| image.id.clone()
                 let:image
             >
@@ -537,7 +540,7 @@ fn GalleryGrid(
                             aria-label=move || tr("images.open_lightbox")
                             on:click=move |_| on_open_lightbox.run(index)
                         >
-                            <img src=thumb_src alt=alt loading="lazy" width="256" height="256" />
+                            <img src=thumb_src alt=alt loading="lazy" width=THUMBNAIL_GRID_PX.to_string() height=THUMBNAIL_GRID_PX.to_string() />
                             <span>{image.name.clone()}</span>
                         </button>
                     }

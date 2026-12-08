@@ -98,6 +98,10 @@ pub const EMAIL_MAX_CHARS: usize = 254;
 /// enough to bound storage and rendering.
 pub const DISPLAY_NAME_MAX_CHARS: usize = 100;
 
+/// Display-name fallback when a registering user gives no name: the
+/// local part of their email address, or this when there is none.
+pub const DISPLAY_NAME_FALLBACK: &str = "user";
+
 /// Maximum API-key display-name length in characters.
 /// Implementation choice: 100, same bound as display names.
 pub const API_KEY_NAME_MAX_CHARS: usize = 100;
@@ -151,6 +155,10 @@ pub const ACTIVITY_RETENTION_DAYS: u64 = 180;
 
 /// JPEG quality default (Balanced preset, FR-C2).
 pub const JPEG_QUALITY_DEFAULT: u8 = 85;
+
+/// Default compression preset for new users (FR-C1). Agrees with the
+/// `users.compression_preset` column default in migration 0001.
+pub const COMPRESSION_PRESET_DEFAULT: &str = "balanced";
 
 /// JPEG quality slider range (FR-C6).
 pub const JPEG_QUALITY_MIN: u8 = 60;
@@ -291,9 +299,10 @@ pub const SEARCH_MAX_TERMS: usize = 10;
 /// truncated to this length.
 pub const SEARCH_MAX_TERM_CHARS: usize = 64;
 
-/// Extra rows fetched per search page to detect a next page (FR-F8).
-/// The extra row is never returned.
-pub const SEARCH_PAGE_OVERFETCH_ROWS: i64 = 1;
+/// Extra rows fetched per page to detect a next page (FR-F8).
+/// The extra row is never returned. One shared budget for the file
+/// listing, the version listing and search.
+pub const PAGE_OVERFETCH_ROWS: i64 = 1;
 
 /// Maximum zip entries scanned when extracting one OOXML file (FR-Q2).
 /// Implementation choice: 512 — real OOXML documents have far fewer
@@ -446,6 +455,11 @@ pub const JOB_MAX_ATTEMPTS: u32 = 3;
 /// How often in seconds the job worker polls the `jobs` table for work.
 pub const JOB_POLL_INTERVAL_SECS: u64 = 5;
 
+/// How often in seconds the hourly maintenance sweep runs (FR-O1).
+/// The first tick fires immediately on startup, so a restart does not
+/// wait an hour for the first sweep.
+pub const MAINTENANCE_INTERVAL_SECS: u64 = 3600;
+
 /// Default per-job timeout in seconds.
 /// Implementation choice: 10 minutes; long enough for a large encode,
 /// short enough that a stuck job is noticed and retried.
@@ -464,6 +478,10 @@ pub const JOB_CONCURRENCY_DEFAULT: usize = 4;
 // Sharing policy knobs (FR-S5)
 // ---------------------------------------------------------------------------
 
+/// Default role for a new share link (FR-S1). Agrees with the
+/// `shares.role` column default in migration 0009.
+pub const SHARE_ROLE_DEFAULT: &str = "viewer";
+
 /// Default expiry for public share links in days.
 /// Implementation choice: 30 days; links are revocable at any time.
 pub const SHARE_DEFAULT_EXPIRY_DAYS: u64 = 30;
@@ -481,6 +499,12 @@ pub const MILLIS_PER_DAY: i64 = 86_400_000;
 
 /// Seconds in one day (unit conversion, not a business value).
 pub const SECS_PER_DAY: u64 = 86_400;
+
+/// Seconds in one hour (unit conversion, not a business value).
+pub const SECS_PER_HOUR: u64 = 3600;
+
+/// Seconds in one minute (unit conversion, not a business value).
+pub const SECS_PER_MINUTE: u64 = 60;
 
 /// Maximum share-link label length in characters (FR-S2).
 /// Implementation choice: 120 characters — long enough for a
@@ -632,10 +656,7 @@ impl Config {
             get("UPLOAD_JWT_LIFETIME_SECS"),
             UPLOAD_JWT_LIFETIME_SECS_DEFAULT,
         )?
-        .clamp(
-            UPLOAD_JWT_LIFETIME_SECS_MIN,
-            UPLOAD_JWT_LIFETIME_SECS_MAX,
-        );
+        .clamp(UPLOAD_JWT_LIFETIME_SECS_MIN, UPLOAD_JWT_LIFETIME_SECS_MAX);
 
         let (secret_key, secret_key_ephemeral) = match get("SECRET_KEY") {
             Some(value) if !value.trim().is_empty() => (value, false),
@@ -647,8 +668,7 @@ impl Config {
             port: parse_u16(get("PORT"), DEFAULT_PORT)?,
             public_url: get("PUBLIC_URL").unwrap_or_else(|| DEFAULT_PUBLIC_URL.to_string()),
             log_level: get("LOG_LEVEL").unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_string()),
-            database_url: get("DATABASE_URL")
-                .unwrap_or_else(|| DEFAULT_DATABASE_URL.to_string()),
+            database_url: get("DATABASE_URL").unwrap_or_else(|| DEFAULT_DATABASE_URL.to_string()),
             blob_root: PathBuf::from(
                 get("BLOB_ROOT").unwrap_or_else(|| DEFAULT_BLOB_ROOT.to_string()),
             ),
@@ -656,8 +676,7 @@ impl Config {
                 get("STAGING_DIR").unwrap_or_else(|| DEFAULT_STAGING_DIR.to_string()),
             ),
             frontend_dist_dir: PathBuf::from(
-                get("FRONTEND_DIST_DIR")
-                    .unwrap_or_else(|| DEFAULT_FRONTEND_DIST_DIR.to_string()),
+                get("FRONTEND_DIST_DIR").unwrap_or_else(|| DEFAULT_FRONTEND_DIST_DIR.to_string()),
             ),
             secret_key,
             secret_key_ephemeral,
@@ -680,20 +699,14 @@ impl Config {
                 get("ACTIVITY_RETENTION_DAYS"),
                 ACTIVITY_RETENTION_DAYS,
             )?,
-            jpeg_quality_default: parse_u8(
-                get("JPEG_QUALITY_DEFAULT"),
-                JPEG_QUALITY_DEFAULT,
-            )?
-            .clamp(JPEG_QUALITY_MIN, JPEG_QUALITY_MAX),
+            jpeg_quality_default: parse_u8(get("JPEG_QUALITY_DEFAULT"), JPEG_QUALITY_DEFAULT)?
+                .clamp(JPEG_QUALITY_MIN, JPEG_QUALITY_MAX),
             png_optimization_default: parse_u8(
                 get("PNG_OPTIMIZATION_DEFAULT"),
                 PNG_OPTIMIZATION_DEFAULT,
             )?
             .clamp(PNG_OPTIMIZATION_MIN, PNG_OPTIMIZATION_MAX),
-            keep_original_default: parse_bool(
-                get("KEEP_ORIGINAL_DEFAULT"),
-                KEEP_ORIGINAL_DEFAULT,
-            )?,
+            keep_original_default: parse_bool(get("KEEP_ORIGINAL_DEFAULT"), KEEP_ORIGINAL_DEFAULT)?,
             strip_metadata_default: parse_bool(
                 get("STRIP_METADATA_DEFAULT"),
                 STRIP_METADATA_DEFAULT,
@@ -716,18 +729,12 @@ impl Config {
                 get("SMALL_UPLOAD_MAX_BYTES"),
                 SMALL_UPLOAD_MAX_BYTES,
             )?,
-            tus_max_upload_bytes: parse_u64(
-                get("TUS_MAX_UPLOAD_BYTES"),
-                TUS_MAX_UPLOAD_BYTES,
-            )?,
+            tus_max_upload_bytes: parse_u64(get("TUS_MAX_UPLOAD_BYTES"), TUS_MAX_UPLOAD_BYTES)?,
             share_default_expiry_days: parse_u64(
                 get("SHARE_DEFAULT_EXPIRY_DAYS"),
                 SHARE_DEFAULT_EXPIRY_DAYS,
             )?,
-            share_max_expiry_days: parse_u64(
-                get("SHARE_MAX_EXPIRY_DAYS"),
-                SHARE_MAX_EXPIRY_DAYS,
-            )?,
+            share_max_expiry_days: parse_u64(get("SHARE_MAX_EXPIRY_DAYS"), SHARE_MAX_EXPIRY_DAYS)?,
             share_require_password_for_editor_links: parse_bool(
                 get("SHARE_REQUIRE_PASSWORD_FOR_EDITOR_LINKS"),
                 SHARE_REQUIRE_PASSWORD_FOR_EDITOR_LINKS_DEFAULT,
@@ -736,14 +743,8 @@ impl Config {
                 get("SHARE_SESSION_LIFETIME_SECS"),
                 SHARE_SESSION_LIFETIME_SECS,
             )?,
-            log_preview_shared: parse_bool(
-                get("LOG_PREVIEW_SHARED"),
-                LOG_PREVIEW_SHARED_DEFAULT,
-            )?,
-            log_preview_own: parse_bool(
-                get("LOG_PREVIEW_OWN"),
-                LOG_PREVIEW_OWN_DEFAULT,
-            )?,
+            log_preview_shared: parse_bool(get("LOG_PREVIEW_SHARED"), LOG_PREVIEW_SHARED_DEFAULT)?,
+            log_preview_own: parse_bool(get("LOG_PREVIEW_OWN"), LOG_PREVIEW_OWN_DEFAULT)?,
             activity_archive_dir: PathBuf::from(
                 get("ACTIVITY_ARCHIVE_DIR")
                     .unwrap_or_else(|| DEFAULT_ACTIVITY_ARCHIVE_DIR.to_string()),
@@ -870,10 +871,16 @@ mod tests {
         assert_eq!(config.secret_key.len(), SECRET_KEY_BYTES * 2);
         assert_eq!(config.share_max_expiry_days, SHARE_MAX_EXPIRY_DAYS);
         assert!(!config.share_require_password_for_editor_links);
-        assert_eq!(config.share_session_lifetime_secs, SHARE_SESSION_LIFETIME_SECS);
+        assert_eq!(
+            config.share_session_lifetime_secs,
+            SHARE_SESSION_LIFETIME_SECS
+        );
         assert!(config.log_preview_shared);
         assert!(!config.log_preview_own);
-        assert_eq!(config.activity_archive_dir, PathBuf::from(DEFAULT_ACTIVITY_ARCHIVE_DIR));
+        assert_eq!(
+            config.activity_archive_dir,
+            PathBuf::from(DEFAULT_ACTIVITY_ARCHIVE_DIR)
+        );
     }
 
     #[test]
@@ -893,7 +900,10 @@ mod tests {
         );
         let config = Config::from_map(&vars).expect("overrides must load");
         assert_eq!(config.port, PORT_OVERRIDE_TEST_VALUE);
-        assert_eq!(config.jpeg_quality_default, JPEG_QUALITY_OVERRIDE_TEST_VALUE);
+        assert_eq!(
+            config.jpeg_quality_default,
+            JPEG_QUALITY_OVERRIDE_TEST_VALUE
+        );
         assert_eq!(config.secret_key, SECRET_KEY_OVERRIDE_TEST_VALUE);
         assert!(!config.secret_key_ephemeral);
     }

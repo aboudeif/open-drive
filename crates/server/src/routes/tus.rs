@@ -40,24 +40,23 @@ use serde_json::json;
 use tokio_util::io::StreamReader;
 
 use crate::state::AppState;
+use open_drive_core::config::MILLIS_PER_SECOND;
 use open_drive_core::error::{AppError, AppResult};
 use open_drive_core::services::auth_service::AuthService;
 use open_drive_core::services::{Actor, tus::TusMetadata};
 
 use open_drive_core::services::tus::{
-    append_chunk, create_upload, expire_uploads, format_http_date, get_upload,
-    parse_upload_checksum, require_tus_resumable, terminate_upload,
-    TUS_CHECKSUM_ALGORITHM, TUS_EXTENSIONS, TUS_VERSION,
+    TUS_CHECKSUM_ALGORITHM, TUS_EXTENSIONS, TUS_VERSION, append_chunk, create_upload,
+    expire_uploads, format_http_date, get_upload, parse_upload_checksum, require_tus_resumable,
+    terminate_upload,
 };
 
-use super::auth::{request_meta, CurrentUser};
+use super::auth::{CurrentUser, request_meta};
 use super::auth_api::BEARER_SCHEME_PREFIX;
 
 /// tus checksum-extension status for a chunk checksum mismatch (460).
 /// Not a standard HTTP status; the tus checksum extension defines it.
 const TUS_CHECKSUM_MISMATCH_STATUS: u16 = 460;
-/// Milliseconds in one second (unit conversion for the expiry fallback).
-const MILLIS_PER_SECOND: i64 = 1000;
 
 /// A resolved tus caller: the actor, plus the folder a minted upload
 /// JWT binds the caller to (FR-E4), if the caller authenticated with
@@ -92,7 +91,11 @@ async fn resolve_tus_caller(
             state.auth_rate_limiter.clone(),
         );
         if let Ok(claims) = auth.verify_upload_token(&raw) {
-            if claims.operations.iter().any(|operation| operation == "upload") {
+            if claims
+                .operations
+                .iter()
+                .any(|operation| operation == "upload")
+            {
                 return Ok(TusCaller {
                     actor: Actor::new(&claims.sub, false),
                     upload_folder_id: Some(claims.folder_id),
@@ -165,13 +168,10 @@ fn tus_error_response(err: AppError) -> Response {
         AppError::ValidationFailed { detail } if *detail == "tus.upload_expired" => {
             (StatusCode::GONE, "tus.upload_expired")
         }
-        AppError::ValidationFailed { detail } if *detail == "tus.checksum_mismatch" => {
-            (
-                StatusCode::from_u16(TUS_CHECKSUM_MISMATCH_STATUS)
-                    .unwrap_or(StatusCode::CONFLICT),
-                "tus.checksum_mismatch",
-            )
-        }
+        AppError::ValidationFailed { detail } if *detail == "tus.checksum_mismatch" => (
+            StatusCode::from_u16(TUS_CHECKSUM_MISMATCH_STATUS).unwrap_or(StatusCode::CONFLICT),
+            "tus.checksum_mismatch",
+        ),
         other => (other.status_code(), other.code()),
     };
     let mut headers = tus_headers();
@@ -440,10 +440,11 @@ async fn patch_handler(
         )
             .into_response();
     }
-    let offset: u64 = match header_str(&headers, "upload-offset").and_then(|value| value.parse().ok()) {
-        Some(offset) => offset,
-        None => return tus_error_response(AppError::validation_failed("tus.missing_offset")),
-    };
+    let offset: u64 =
+        match header_str(&headers, "upload-offset").and_then(|value| value.parse().ok()) {
+            Some(offset) => offset,
+            None => return tus_error_response(AppError::validation_failed("tus.missing_offset")),
+        };
     let checksum = match parse_upload_checksum(header_str(&headers, "upload-checksum")) {
         Ok(checksum) => checksum,
         Err(err) => return tus_error_response(err),

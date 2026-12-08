@@ -9,7 +9,9 @@
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{ActivityEvent, ApiError, list_activity, list_file_activity, render_activity_event};
+use crate::api::{
+    ActivityEvent, ApiError, list_activity, list_file_activity, render_activity_event,
+};
 use crate::constants::ACTIVITY_CATEGORIES;
 use crate::format::format_timestamp_ms;
 use crate::i18n::{Locale, tr, use_locale};
@@ -158,7 +160,7 @@ pub fn ActivityTimeline(file_id: Option<String>) -> impl IntoView {
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
         </section>
@@ -168,7 +170,6 @@ pub fn ActivityTimeline(file_id: Option<String>) -> impl IntoView {
 /// One category filter chip.
 #[component]
 fn ActivityChip(category_name: &'static str, category: RwSignal<Option<String>>) -> impl IntoView {
-    let locale = use_locale();
     let is_active = move || category.get().as_deref() == Some(category_name);
     let set = move |_| {
         category.set(if is_active() {
@@ -184,7 +185,7 @@ fn ActivityChip(category_name: &'static str, category: RwSignal<Option<String>>)
             class:chip-active=move || category.get().as_deref() == Some(category_name)
             aria-pressed=move || (category.get().as_deref() == Some(category_name)).to_string()
             on:click=set
-        >{move || tr(&format!("activity.category_{category_name}"), locale.get())}</button>
+        >{move || tr(&format!("activity.category_{category_name}"))}</button>
     }
 }
 

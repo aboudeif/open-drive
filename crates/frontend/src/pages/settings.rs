@@ -8,11 +8,14 @@
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{ApiError, SettingsPatch, change_password, get_me, get_quota, update_me, use_session};
+use crate::api::{
+    ApiError, SettingsPatch, change_password, get_me, get_quota, update_me, use_session,
+};
 use crate::constants::{
-    COMPRESSION_PRESETS, JPEG_QUALITY_DEFAULT, JPEG_QUALITY_MAX, JPEG_QUALITY_MIN,
-    JPEG_QUALITY_MAXIMUM_MAX, JPEG_QUALITY_MAXIMUM_MIN, PASSWORD_MIN_CHARS, PNG_LEVEL_DEFAULT,
-    PNG_LEVEL_MAX, PNG_LEVEL_MAXIMUM, PNG_LEVEL_MIN,
+    COMPRESSION_PRESET_DEFAULT, COMPRESSION_PRESETS, JPEG_QUALITY_DEFAULT, JPEG_QUALITY_MAX,
+    JPEG_QUALITY_MAXIMUM_MAX, JPEG_QUALITY_MAXIMUM_MIN, JPEG_QUALITY_MIN, KEEP_ORIGINAL_DEFAULT,
+    PASSWORD_MIN_CHARS, PNG_LEVEL_DEFAULT, PNG_LEVEL_MAX, PNG_LEVEL_MAXIMUM, PNG_LEVEL_MIN,
+    STRIP_METADATA_DEFAULT,
 };
 use crate::format::format_size;
 use crate::i18n::{Locale, set_locale, tr, tr_params, use_locale};
@@ -22,7 +25,7 @@ use crate::i18n::{Locale, set_locale, tr, tr_params, use_locale};
 pub fn SettingsPage() -> impl IntoView {
     let locale = use_locale();
     let session = use_session();
-    let preset: RwSignal<String> = RwSignal::new("balanced".to_string());
+    let preset: RwSignal<String> = RwSignal::new(COMPRESSION_PRESET_DEFAULT.to_string());
     let jpeg_quality: RwSignal<u8> = RwSignal::new(JPEG_QUALITY_DEFAULT);
     let png_level: RwSignal<u8> = RwSignal::new(PNG_LEVEL_DEFAULT);
     let strip_metadata: RwSignal<bool> = RwSignal::new(true);
@@ -42,7 +45,10 @@ pub fn SettingsPage() -> impl IntoView {
         spawn_local(async move {
             if let Ok(me) = get_me().await {
                 session.set(Some(me.clone()));
-                preset.set(me.compression_preset.unwrap_or_else(|| "balanced".to_string()));
+                preset.set(
+                    me.compression_preset
+                        .unwrap_or_else(|| COMPRESSION_PRESET_DEFAULT.to_string()),
+                );
                 jpeg_quality.set(
                     me.jpeg_quality
                         .or_else(|| me.setting_u8("jpeg_quality"))
@@ -56,12 +62,12 @@ pub fn SettingsPage() -> impl IntoView {
                 strip_metadata.set(
                     me.strip_metadata
                         .or_else(|| me.setting_bool("strip_metadata"))
-                        .unwrap_or(true),
+                        .unwrap_or(STRIP_METADATA_DEFAULT),
                 );
                 keep_original.set(
                     me.keep_original
                         .or_else(|| me.setting_bool("keep_original"))
-                        .unwrap_or(true),
+                        .unwrap_or(KEEP_ORIGINAL_DEFAULT),
                 );
             }
             if let Ok(quota) = get_quota().await {
@@ -133,12 +139,12 @@ pub fn SettingsPage() -> impl IntoView {
                     on:change=move |ev| preset.set(event_target_value(&ev))
                 >
                     <For each=move || COMPRESSION_PRESETS key=|name| *name let:preset_name>
-                        <option value=preset_name>{move || tr(&format!("settings.preset_{preset_name}"), locale.get())}</option>
+                        <option value=preset_name>{move || tr(&format!("settings.preset_{preset_name}"))}</option>
                     </For>
                 </select>
             </label>
             <p class="hint">
-                {move || tr(&format!("settings.preset_{}_hint", preset.get()), locale.get())}
+                {move || tr(&format!("settings.preset_{}_hint", preset.get()))}
             </p>
             <label class="form-field">
                 <span>
@@ -160,7 +166,6 @@ pub fn SettingsPage() -> impl IntoView {
             <p class="hint">
                 {move || tr_params(
                     "settings.jpeg_quality_maximum",
-                    locale.get(),
                     &[
                         ("min", &JPEG_QUALITY_MAXIMUM_MIN.to_string()),
                         ("max", &JPEG_QUALITY_MAXIMUM_MAX.to_string()),
@@ -187,7 +192,6 @@ pub fn SettingsPage() -> impl IntoView {
             <p class="hint">
                 {move || tr_params(
                     "settings.png_level_maximum",
-                    locale.get(),
                     &[("level", &PNG_LEVEL_MAXIMUM.to_string())],
                 )}
             </p>
@@ -234,7 +238,6 @@ pub fn SettingsPage() -> impl IntoView {
             <p>
                 {move || tr_params(
                     "settings.quota_used",
-                    locale.get(),
                     &[
                         ("used", &format_size(quota_used.get())),
                         (
@@ -242,7 +245,7 @@ pub fn SettingsPage() -> impl IntoView {
                             &quota_total
                                 .get()
                                 .map(format_size)
-                                .unwrap_or_else(|| tr("settings.quota_unlimited", locale.get())),
+                                .unwrap_or_else(|| tr("settings.quota_unlimited")),
                         ),
                     ],
                 )}
@@ -250,7 +253,6 @@ pub fn SettingsPage() -> impl IntoView {
             <p>
                 {move || tr_params(
                     "settings.quota_versions",
-                    locale.get(),
                     &[("size", &format_size(version_storage.get()))],
                 )}
             </p>
@@ -284,7 +286,7 @@ pub fn SettingsPage() -> impl IntoView {
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
                 </p>
             </Show>
         </section>

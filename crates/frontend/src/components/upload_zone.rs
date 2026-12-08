@@ -15,7 +15,7 @@ use web_sys::HtmlInputElement;
 
 use crate::api::{ApiError, upload_small};
 use crate::constants::SMALL_UPLOAD_MAX_BYTES;
-use crate::i18n::{Locale, tr, tr_params, use_locale};
+use crate::i18n::{tr, tr_params};
 use crate::tus::{TusStatus, tus_upload};
 
 /// One in-flight or finished upload, rendered as a progress row.
@@ -41,7 +41,6 @@ pub fn UploadZone(
     parent_id: RwSignal<Option<String>>,
     #[prop(into)] on_uploaded: Callback<()>,
 ) -> impl IntoView {
-    let locale = use_locale();
     let entries: RwSignal<Vec<UploadEntry>> = RwSignal::new(Vec::new());
     let drag_over: RwSignal<bool> = RwSignal::new(false);
     let input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
@@ -67,7 +66,10 @@ pub fn UploadZone(
             let entry_index = entries.get_untracked().len() - 1;
             let entries = entries;
             spawn_local(async move {
-                let set_entry = move |progress: f64, status_key: Option<String>, error_key: Option<String>, done: bool| {
+                let set_entry = move |progress: f64,
+                                      status_key: Option<String>,
+                                      error_key: Option<String>,
+                                      done: bool| {
                     entries.update(|list| {
                         if let Some(entry) = list.get_mut(entry_index) {
                             entry.progress = progress;
@@ -175,7 +177,7 @@ pub fn UploadZone(
                     key=|entry| entry.name.clone()
                     let:entry
                 >
-                    <UploadRow entry=entry locale=locale />
+                    <UploadRow entry=entry />
                 </For>
             </ul>
         </section>
@@ -184,7 +186,7 @@ pub fn UploadZone(
 
 /// One upload's progress row.
 #[component]
-fn UploadRow(entry: UploadEntry, locale: RwSignal<Locale>) -> impl IntoView {
+fn UploadRow(entry: UploadEntry) -> impl IntoView {
     let percent = (entry.progress * 100.0) as u64;
     let name = entry.name.clone();
     // A separate clone for the aria-label closure, so the closure's
@@ -193,19 +195,16 @@ fn UploadRow(entry: UploadEntry, locale: RwSignal<Locale>) -> impl IntoView {
     let status_text = entry
         .status_key
         .clone()
-        .map(|key| tr(&key, locale.get()))
+        .map(|key| tr(&key))
         .unwrap_or_default();
-    let error_text = entry
-        .error_key
-        .clone()
-        .map(|key| tr(&key, locale.get()));
+    let error_text = entry.error_key.clone().map(|key| tr(&key));
     let has_error = error_text.is_some();
     let error_text = error_text.unwrap_or_default();
     view! {
         <li class="upload-row" data-testid="upload-row">
             <span class="upload-name">{name}</span>
             <progress value=entry.progress.to_string() max="1" aria-label=move || {
-                tr_params("upload.progress", locale.get(), &[("name", &aria_name)])
+                tr_params("upload.progress", &[("name", &aria_name)])
             }>{percent}"%"</progress>
             <span class="upload-status">
                 {status_text} " " {move || format!("{percent}%")}
@@ -227,9 +226,7 @@ async fn upload_one(
     if size <= SMALL_UPLOAD_MAX_BYTES {
         match upload_small(parent_id, file).await {
             Ok(item) => Ok(item),
-            Err(err) if err.code == "payload_too_large" => {
-                upload_with_tus(file, parent_id).await
-            }
+            Err(err) if err.code == "payload_too_large" => upload_with_tus(file, parent_id).await,
             Err(err) => Err(err),
         }
     } else {

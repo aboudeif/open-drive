@@ -21,10 +21,10 @@ use base64::Engine;
 use serde::Serialize;
 
 use crate::config::{
-    SEARCH_CONTENT_WEIGHT, SEARCH_EXCERPT_FALLBACK_CHARS, SEARCH_INDEXED_TRUE,
-    SEARCH_MAX_TERM_CHARS, SEARCH_MAX_TERMS, SEARCH_NAME_WEIGHT, SEARCH_PAGE_OVERFETCH_ROWS,
-    SEARCH_QUERY_MAX_CHARS, SEARCH_SNIPPET_ELLIPSIS, SEARCH_SNIPPET_END_MARK,
-    SEARCH_SNIPPET_START_MARK, SEARCH_SNIPPET_TOKENS,
+    PAGE_OVERFETCH_ROWS, SEARCH_CONTENT_WEIGHT, SEARCH_EXCERPT_FALLBACK_CHARS, SEARCH_INDEXED_TRUE,
+    SEARCH_MAX_TERM_CHARS, SEARCH_MAX_TERMS, SEARCH_NAME_WEIGHT, SEARCH_QUERY_MAX_CHARS,
+    SEARCH_SNIPPET_ELLIPSIS, SEARCH_SNIPPET_END_MARK, SEARCH_SNIPPET_START_MARK,
+    SEARCH_SNIPPET_TOKENS,
 };
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -258,15 +258,11 @@ struct SearchHitRow {
 /// The partially-bound form of the ranked query: the CTE binds are
 /// shared by both page shapes, so they live in one helper.
 type RankedQuery<'q> =
-    sqlx::query::QueryAs<'q, sqlx::Sqlite, SearchHitRow, sqlx::sqlite::SqliteArguments<'q>>;
+    sqlx::query::QueryAs<'q, sqlx::Sqlite, SearchHitRow, sqlx::sqlite::SqliteArguments>;
 
 /// Bind the CTE parameters (snippet marks/tokens, excerpt fallback,
 /// BM25 weights, `MATCH` expression, access scope) in SQL order.
-fn ranked_query<'q>(
-    sql: &'q str,
-    actor: &'q Actor,
-    match_expr: &'q str,
-) -> RankedQuery<'q> {
+fn ranked_query<'q>(sql: &'q str, actor: &'q Actor, match_expr: &'q str) -> RankedQuery<'q> {
     sqlx::query_as(sql)
         .bind(SEARCH_SNIPPET_START_MARK)
         .bind(SEARCH_SNIPPET_END_MARK)
@@ -297,7 +293,7 @@ pub async fn search_files(
     cursor: Option<SearchCursor>,
 ) -> AppResult<(Vec<SearchHit>, Option<SearchCursor>)> {
     let match_expr = sanitize_match_query(raw_query)?;
-    let limit = i64::from(page_size) + SEARCH_PAGE_OVERFETCH_ROWS;
+    let limit = i64::from(page_size) + PAGE_OVERFETCH_ROWS;
     let rows: Vec<SearchHitRow> = match &cursor {
         None => {
             ranked_query(SEARCH_SQL, actor, &match_expr)
@@ -407,7 +403,9 @@ mod tests {
         assert!(sanitize_match_query("   ").is_err());
         assert!(sanitize_match_query("*** (((").is_err());
         assert_eq!(
-            sanitize_match_query("").expect_err("empty must fail").code(),
+            sanitize_match_query("")
+                .expect_err("empty must fail")
+                .code(),
             "validation_failed"
         );
     }
@@ -441,10 +439,7 @@ mod tests {
         assert_eq!(out.matches(" AND ").count() + 1, SEARCH_MAX_TERMS);
         let long_term: String = std::iter::repeat_n('x', SEARCH_MAX_TERM_CHARS + 20).collect();
         let out = sanitize_match_query(&long_term).expect("sanitise");
-        assert_eq!(
-            out,
-            format!("\"{}\"", "x".repeat(SEARCH_MAX_TERM_CHARS))
-        );
+        assert_eq!(out, format!("\"{}\"", "x".repeat(SEARCH_MAX_TERM_CHARS)));
     }
 
     #[test]
