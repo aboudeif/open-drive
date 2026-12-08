@@ -26,8 +26,8 @@ pub fn SearchPage() -> impl IntoView {
     // `Callback` (Copy, `Send + Sync`) so the `Show` children closure
     // that owns the load-more button and the debounced input handler
     // stay `Fn`: each owns a `Copy` handle, not the runner itself.
-    let run_search: Callback<(String, Option<String>, bool)> =
-        Callback::new(move |(query_text, token, reset)| {
+    let run_search: Callback<(String, Option<String>, bool)> = Callback::new(
+        move |(query_text, token, reset): (String, Option<String>, bool)| {
             searching.set(true);
             spawn_local(async move {
                 match search(&query_text, token.as_deref()).await {
@@ -45,7 +45,8 @@ pub fn SearchPage() -> impl IntoView {
                 }
                 searching.set(false);
             });
-        });
+        },
+    );
 
     let on_input = move |ev: leptos::ev::Event| {
         let value = event_target_value(&ev);

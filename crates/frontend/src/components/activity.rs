@@ -34,54 +34,55 @@ pub fn ActivityTimeline(file_id: Option<String>) -> impl IntoView {
     // `Callback` (Copy, `Send + Sync`) so the `Show` children closures
     // that own the filter / load-more buttons stay `Fn`: each handler
     // owns a `Copy` handle, not the loader itself.
-    let load_page: Callback<(Option<String>, bool)> = Callback::new(move |(token, reset)| {
-        let file_id = file_id_for_load.clone();
-        let category_value = category.get();
-        let actor_value = actor.get();
-        let from_value = from.get();
-        let to_value = to.get();
-        loading.set(true);
-        spawn_local(async move {
-            let result = match &file_id {
-                Some(id) => list_file_activity(id, token.as_deref()).await,
-                None => {
-                    list_activity(
-                        category_value.as_deref(),
-                        if actor_value.is_empty() {
-                            None
-                        } else {
-                            Some(&actor_value)
-                        },
-                        if from_value.is_empty() {
-                            None
-                        } else {
-                            Some(&from_value)
-                        },
-                        if to_value.is_empty() {
-                            None
-                        } else {
-                            Some(&to_value)
-                        },
-                        token.as_deref(),
-                    )
-                    .await
-                }
-            };
-            loading.set(false);
-            match result {
-                Ok(list) => {
-                    error.set(None);
-                    next_token.set(list.next_page_token);
-                    if reset {
-                        events.set(list.items);
-                    } else {
-                        events.update(|current| current.extend(list.items));
+    let load_page: Callback<(Option<String>, bool)> =
+        Callback::new(move |(token, reset): (Option<String>, bool)| {
+            let file_id = file_id_for_load.clone();
+            let category_value = category.get();
+            let actor_value = actor.get();
+            let from_value = from.get();
+            let to_value = to.get();
+            loading.set(true);
+            spawn_local(async move {
+                let result = match &file_id {
+                    Some(id) => list_file_activity(id, token.as_deref()).await,
+                    None => {
+                        list_activity(
+                            category_value.as_deref(),
+                            if actor_value.is_empty() {
+                                None
+                            } else {
+                                Some(&actor_value)
+                            },
+                            if from_value.is_empty() {
+                                None
+                            } else {
+                                Some(&from_value)
+                            },
+                            if to_value.is_empty() {
+                                None
+                            } else {
+                                Some(&to_value)
+                            },
+                            token.as_deref(),
+                        )
+                        .await
                     }
+                };
+                loading.set(false);
+                match result {
+                    Ok(list) => {
+                        error.set(None);
+                        next_token.set(list.next_page_token);
+                        if reset {
+                            events.set(list.items);
+                        } else {
+                            events.update(|current| current.extend(list.items));
+                        }
+                    }
+                    Err(err) => error.set(Some(err)),
                 }
-                Err(err) => error.set(Some(err)),
-            }
+            });
         });
-    });
     load_page.run((None, true));
 
     // `Callback` is `Copy`, so these handlers own a handle each and the

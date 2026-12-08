@@ -21,24 +21,25 @@ pub fn MusicPage() -> impl IntoView {
     // `Callback` (Copy, `Send + Sync`) so the `Show` children closure
     // that owns the load-more button stays `Fn`: the handler owns a
     // `Copy` handle, not the loader itself.
-    let load_page: Callback<(Option<String>, bool)> = Callback::new(move |(token, reset)| {
-        loading.set(true);
-        spawn_local(async move {
-            match list_files(None, Some("audio"), false, token.as_deref()).await {
-                Ok(list) => {
-                    error.set(None);
-                    next_token.set(list.next_page_token);
-                    if reset {
-                        tracks.set(list.items);
-                    } else {
-                        tracks.update(|current| current.extend(list.items));
+    let load_page: Callback<(Option<String>, bool)> =
+        Callback::new(move |(token, reset): (Option<String>, bool)| {
+            loading.set(true);
+            spawn_local(async move {
+                match list_files(None, Some("audio"), false, token.as_deref()).await {
+                    Ok(list) => {
+                        error.set(None);
+                        next_token.set(list.next_page_token);
+                        if reset {
+                            tracks.set(list.items);
+                        } else {
+                            tracks.update(|current| current.extend(list.items));
+                        }
                     }
+                    Err(err) => error.set(Some(err)),
                 }
-                Err(err) => error.set(Some(err)),
-            }
-            loading.set(false);
+                loading.set(false);
+            });
         });
-    });
     load_page.run((None, true));
 
     let load_more = move |_| {

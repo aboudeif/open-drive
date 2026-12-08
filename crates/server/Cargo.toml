@@ -13,7 +13,7 @@ name = "open-drive"
 path = "src/main.rs"
 
 [dependencies]
-open-drive-core = { path = "../core" }
+open-drive-core = { path = "../core", version = "0.1.0" }
 anyhow.workspace = true
 axum = { workspace = true, features = ["multipart"] }
 base64.workspace = true

@@ -73,6 +73,9 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
     // `Callback` for the same reason as `load` above: the submit
     // button sits inside the panel view, whose children closure must
     // stay `Fn`, so the handler owns a `Copy` handle, not the closure.
+    // The submit closure gets its own clone so the component-scope
+    // `file_id` stays available for the view below.
+    let file_id_for_submit = file_id.clone();
     let submit = Callback::new(move |_| {
         let body = new_body.get();
         if body.trim().is_empty() || body.chars().count() > COMMENT_MAX_CHARS {
@@ -82,7 +85,7 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
             }));
             return;
         }
-        let file_id = file_id.clone();
+        let file_id = file_id_for_submit.clone();
         spawn_local(async move {
             match post_comment(&file_id, &body).await {
                 Ok(_) => {

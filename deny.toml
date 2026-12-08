@@ -24,6 +24,12 @@ allow = [
     "CDLA-Permissive-2.0",
     "BlueOak-1.0.0",
     "BSL-1.0",
+    # Permissive licences of transitive dependencies (cargo-deny
+    # round-3 findings): bzip2-1.0.6 is the BSD-style licence of
+    # libbz2-rs-sys (via zip -> bzip2); IJG is the permissive
+    # Independent JPEG Group licence of mozjpeg / mozjpeg-sys.
+    "bzip2-1.0.6",
+    "IJG",
 ]
 # Crates whose licence text cargo-deny cannot classify automatically.
 # Keep this list empty and fix it only with an explicit, recorded reason.

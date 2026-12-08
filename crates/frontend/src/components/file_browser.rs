@@ -56,25 +56,27 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
     // `Callback` (Copy, `Send + Sync`) so the `Show` children closures
     // that own the load-more button stay `Fn`: each handler owns a
     // `Copy` handle, not the loader itself.
-    let load_page: Callback<(Option<String>, bool)> = Callback::new(move |(token, reset)| {
-        let parent = parent_id.get();
-        loading.set(true);
-        spawn_local(async move {
-            match list_files(parent.as_deref(), category_filter, trash, token.as_deref()).await {
-                Ok(list) => {
-                    error.set(None);
-                    next_token.set(list.next_page_token);
-                    if reset {
-                        items.set(list.items);
-                    } else {
-                        items.update(|current| current.extend(list.items));
+    let load_page: Callback<(Option<String>, bool)> =
+        Callback::new(move |(token, reset): (Option<String>, bool)| {
+            let parent = parent_id.get();
+            loading.set(true);
+            spawn_local(async move {
+                match list_files(parent.as_deref(), category_filter, trash, token.as_deref()).await
+                {
+                    Ok(list) => {
+                        error.set(None);
+                        next_token.set(list.next_page_token);
+                        if reset {
+                            items.set(list.items);
+                        } else {
+                            items.update(|current| current.extend(list.items));
+                        }
                     }
+                    Err(err) => error.set(Some(err)),
                 }
-                Err(err) => error.set(Some(err)),
-            }
-            loading.set(false);
+                loading.set(false);
+            });
         });
-    });
     load_page.run((None, true));
     // `Copy` reload handle for every dialog / upload callback.
     let reload: Callback<()> = Callback::new(move |_| load_page.run((None, true)));
