@@ -1,8 +1,12 @@
 # cargo-deny configuration (Stream 1 choice, see COMPLIANCE.md).
-# Licences: allow the permissive set used by the Rust ecosystem; forbid
-# copyleft (GPL/LGPL/AGPL) outright — this project is Apache-2.0 and must
-# stay embeddable without copyleft obligations. In particular this forbids
-# tree_magic (GPL magic database) and MinIO-adjacent AGPL code.
+# Licences: allow the permissive set used by the Rust ecosystem; every
+# licence not listed here is denied by default (cargo-deny removed the
+# `deny` / `copyleft` / `default` keys in PR #611, finished in PR #681:
+# there is no deny list anymore — omission from `allow` is the denial).
+# In particular this forbids copyleft (GPL/LGPL/AGPL) outright — this
+# project is Apache-2.0 and must stay embeddable without copyleft
+# obligations — which forbids tree_magic (GPL magic database) and
+# MinIO-adjacent AGPL code. Unlicensed crates are errors by default.
 [licenses]
 allow = [
     "Apache-2.0",
@@ -21,18 +25,6 @@ allow = [
     "BlueOak-1.0.0",
     "BSL-1.0",
 ]
-deny = [
-    "GPL-1.0",
-    "GPL-2.0",
-    "GPL-3.0",
-    "LGPL-2.0",
-    "LGPL-2.1",
-    "LGPL-3.0",
-    "AGPL-1.0",
-    "AGPL-3.0",
-]
-copyleft = "deny"
-default = "deny"
 # Crates whose licence text cargo-deny cannot classify automatically.
 # Keep this list empty and fix it only with an explicit, recorded reason.
 exceptions = []
@@ -54,7 +46,17 @@ allow-git = []
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
+# `unmaintained` / `unsound` now take a scope, not a lint level:
+# `all` means any crate matching such an advisory fails the check
+# (the old `vulnerability` key is gone — vulnerability advisories are
+# denied by default, as are unsound/notice advisories). The two
+# unmaintained advisories below have no fixed upgrade available
+# (per `cargo audit`, 2026-12-08) and are accepted explicitly in
+# `ignore`, so the strict `all` scope does not fail the gate on
+# transitive crates we cannot fix; anything new still fails.
 unmaintained = "all"
 unsound = "all"
-vulnerability = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained with no fixed upgrade available; transitive via leptos/lofty" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained with no fixed upgrade available; transitive via lopdf" },
+]

@@ -47,6 +47,7 @@ pub fn SettingsPage() -> impl IntoView {
                 session.set(Some(me.clone()));
                 preset.set(
                     me.compression_preset
+                        .clone()
                         .unwrap_or_else(|| COMPRESSION_PRESET_DEFAULT.to_string()),
                 );
                 jpeg_quality.set(

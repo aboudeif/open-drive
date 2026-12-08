@@ -262,7 +262,11 @@ type RankedQuery<'q> =
 
 /// Bind the CTE parameters (snippet marks/tokens, excerpt fallback,
 /// BM25 weights, `MATCH` expression, access scope) in SQL order.
-fn ranked_query<'q>(sql: &'q str, actor: &'q Actor, match_expr: &'q str) -> RankedQuery<'q> {
+/// `sql` is `&'static str` because sqlx 0.9's `query_as` takes
+/// `impl SqlSafeStr`, which is only implemented for `&'static str`
+/// (and `AssertSqlSafe`); a borrowed `&str` would require `'static`.
+/// Both callers pass the `SEARCH_SQL*` constants, so this costs nothing.
+fn ranked_query<'q>(sql: &'static str, actor: &'q Actor, match_expr: &'q str) -> RankedQuery<'q> {
     sqlx::query_as(sql)
         .bind(SEARCH_SNIPPET_START_MARK)
         .bind(SEARCH_SNIPPET_END_MARK)

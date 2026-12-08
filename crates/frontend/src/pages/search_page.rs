@@ -23,8 +23,11 @@ pub fn SearchPage() -> impl IntoView {
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let generation: RwSignal<u64> = RwSignal::new(0);
 
-    let run_search = std::rc::Rc::new(
-        move |query_text: String, token: Option<String>, reset: bool| {
+    // `Callback` (Copy, `Send + Sync`) so the `Show` children closure
+    // that owns the load-more button and the debounced input handler
+    // stay `Fn`: each owns a `Copy` handle, not the runner itself.
+    let run_search: Callback<(String, Option<String>, bool)> =
+        Callback::new(move |(query_text, token, reset)| {
             searching.set(true);
             spawn_local(async move {
                 match search(&query_text, token.as_deref()).await {
@@ -42,8 +45,7 @@ pub fn SearchPage() -> impl IntoView {
                 }
                 searching.set(false);
             });
-        },
-    );
+        });
 
     let on_input = move |ev: leptos::ev::Event| {
         let value = event_target_value(&ev);
@@ -51,24 +53,20 @@ pub fn SearchPage() -> impl IntoView {
         // Debounce: only the latest keystroke's generation fires.
         let my_generation = generation.get() + 1;
         generation.set(my_generation);
-        let run_search = run_search.clone();
         spawn_local(async move {
             sleep_ms(SEARCH_DEBOUNCE_MS).await;
             if generation.get_untracked() == my_generation
                 && !value.trim().is_empty()
                 && value.chars().count() >= crate::constants::SEARCH_MIN_CHARS
             {
-                run_search(value, None, true);
+                run_search.run((value, None, true));
             }
         });
     };
 
-    let load_more = {
-        let run_search = run_search.clone();
-        move |_| {
-            if let Some(token) = next_token.get() {
-                run_search(query.get(), Some(token), false);
-            }
+    let load_more = move |_| {
+        if let Some(token) = next_token.get() {
+            run_search.run((query.get(), Some(token), false));
         }
     };
 

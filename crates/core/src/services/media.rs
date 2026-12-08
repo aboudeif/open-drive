@@ -263,14 +263,15 @@ const MAX_SECOND: i64 = 60;
 /// empty metadata; a corrupt audio file must not fail its upload.
 pub fn extract_audio_metadata(bytes: &[u8]) -> FileMetadata {
     use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::probe::Probe;
     use lofty::tag::Accessor;
     let mut metadata = FileMetadata::default();
     let cursor = Cursor::new(bytes);
-    // lofty 0.26 reads from a `Probe`, not from a bare reader:
-    // `guess_file_type` identifies the container, `read` parses it.
-    // Either failure yields empty metadata, as before.
-    let mut probe = lofty::Probe::new(cursor);
-    let tagged = match probe.guess_file_type() {
+    // lofty 0.26 keeps `Probe` in `lofty::probe` (there is no
+    // `lofty::Probe` at the crate root): `guess_file_type` identifies
+    // the container from its bytes, `read` parses it. Either failure
+    // yields empty metadata, as before.
+    let tagged = match Probe::new(cursor).guess_file_type() {
         Ok(probe) => match probe.read() {
             Ok(tagged) => tagged,
             Err(err) => {

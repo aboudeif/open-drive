@@ -35,7 +35,7 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
     // handler and every thread's `on_changed` can each own a handle to
     // the same loader, and the loader converts into the `Callback<()>`
     // `on_changed` prop with no `Rc` in the view's children closure.
-    let load: Callback<()> = Callback::new(move || {
+    let load: Callback<()> = Callback::new(move |_| {
         let file_id = file_id_for_load.clone();
         spawn_local(async move {
             match list_comments(&file_id).await {
@@ -321,7 +321,11 @@ fn CommentRow(
     let file_id_for_edit = file_id.clone();
     let file_id_for_delete = file_id.clone();
 
-    let save_edit = move |_| {
+    // `Callback` (Copy, `Send + Sync`) for the same reason as `load`
+    // above: the save button sits inside a `Show` fallback, whose
+    // children closure must stay `Fn`, so the handler owns a `Copy`
+    // handle, not the closure itself.
+    let save_edit = Callback::new(move |_| {
         let body = edit_body.get();
         if body.trim().is_empty() || body.chars().count() > COMMENT_MAX_CHARS {
             return;
@@ -338,8 +342,8 @@ fn CommentRow(
                 Err(err) => error.set(Some(err)),
             }
         });
-    };
-    let delete = move |_| {
+    });
+    let delete = Callback::new(move |_| {
         let file_id = file_id_for_delete.clone();
         let comment_id = comment_id_for_delete.clone();
         let on_changed = on_changed;
@@ -348,7 +352,7 @@ fn CommentRow(
                 on_changed.run(());
             }
         });
-    };
+    });
 
     view! {
         <div class="comment" class:unread=is_unread data-testid="comment">
@@ -364,27 +368,36 @@ fn CommentRow(
             </p>
             <Show
                 when=move || is_deleted
-                fallback=move || view! {
-                    <Show
-                        when=move || editing.get()
-                        fallback=move || view! { <p class="comment-body">{body.clone()}</p> }
-                    >
-                        <label class="form-field">
-                            <span>{move || tr("comments.edit")}</span>
-                            <textarea
-                                data-testid="comment-edit-input"
-                                maxlength=COMMENT_MAX_CHARS.to_string()
-                                prop:value=move || edit_body.get()
-                                on:input=move |ev| edit_body.set(event_target_value(&ev))
-                            />
-                        </label>
-                        <button type="button" class="btn btn-primary" data-testid="comment-edit-save" on:click=save_edit>
-                            {move || tr("common.save")}
-                        </button>
-                        <button type="button" class="btn" on:click=move |_| editing.set(false)>
-                            {move || tr("common.cancel")}
-                        </button>
-                    </Show>
+                fallback={
+                    // Fresh clone per render: the fallback closure must
+                    // stay `Fn`, so it cannot move the row's `body` out
+                    // of the view's children closure.
+                    let body = body.clone();
+                    move || view! {
+                        <Show
+                            when=move || editing.get()
+                            fallback={
+                                let body = body.clone();
+                                move || view! { <p class="comment-body">{body.clone()}</p> }
+                            }
+                        >
+                            <label class="form-field">
+                                <span>{move || tr("comments.edit")}</span>
+                                <textarea
+                                    data-testid="comment-edit-input"
+                                    maxlength=COMMENT_MAX_CHARS.to_string()
+                                    prop:value=move || edit_body.get()
+                                    on:input=move |ev| edit_body.set(event_target_value(&ev))
+                                />
+                            </label>
+                            <button type="button" class="btn btn-primary" data-testid="comment-edit-save" on:click=move |_| save_edit.run(())>
+                                {move || tr("common.save")}
+                            </button>
+                            <button type="button" class="btn" on:click=move |_| editing.set(false)>
+                                {move || tr("common.cancel")}
+                            </button>
+                        </Show>
+                    }
                 }
             >
                 <p class="comment-deleted" data-testid="comment-deleted">{move || tr("comments.deleted")}</p>
@@ -393,7 +406,7 @@ fn CommentRow(
                 <button type="button" class="btn" data-testid="comment-edit" on:click=move |_| editing.set(true)>
                     {move || tr("comments.edit")}
                 </button>
-                <button type="button" class="btn btn-danger" data-testid="comment-delete" on:click=delete>
+                <button type="button" class="btn btn-danger" data-testid="comment-delete" on:click=move |_| delete.run(())>
                     {move || tr("comments.delete")}
                 </button>
             </Show>

@@ -23,7 +23,9 @@ pub fn Lightbox(
     origin_id: String,
     #[prop(into)] on_close: Callback<()>,
 ) -> impl IntoView {
-    let images = std::rc::Rc::new(images);
+    // Plain `Vec` clones (not `Rc`): the `Show` closures below must be
+    // `Fn + Send + Sync`, and `Rc` is neither `Send` nor `Sync`, so each
+    // closure owns its own clone of the list.
     let index: RwSignal<usize> = RwSignal::new(start_index.min(images.len().saturating_sub(1)));
     let touch_start_x: RwSignal<Option<i32>> = RwSignal::new(None);
     let total = images.len();
@@ -211,10 +213,13 @@ pub fn Lightbox(
                         on:click=move |_| prev_for_button()
                     >"‹"</button>
                     <Show
-                        when=move || !images.is_empty()
+                        when={
+                            let images = images.clone();
+                            move || !images.is_empty()
+                        }
                         fallback=|| view! { <p>{move || tr("images.empty")}</p> }
                     >
-                        {move || {
+                        {let images_for_view = images_for_view.clone(); move || {
                             let current = images_for_view.get(index.get()).cloned();
                             current.map(|image| {
                                 let alt = image.name.clone();
@@ -239,7 +244,7 @@ pub fn Lightbox(
                     >"›"</button>
                 </div>
                 <p class="lightbox-name">
-                    {move || images_for_name.get(index.get()).map(|image| image.name.clone()).unwrap_or_default()}
+                    {let images_for_name = images_for_name.clone(); move || images_for_name.get(index.get()).map(|image| image.name.clone()).unwrap_or_default()}
                 </p>
             </div>
         </div>

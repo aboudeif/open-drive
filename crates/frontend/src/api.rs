@@ -622,7 +622,7 @@ async fn fetch_raw(
         opts.set_headers(&headers);
     }
     if let Some(body) = body {
-        opts.set_body(Some(&body));
+        opts.set_body(&body);
     }
     let request = Request::new_with_str_and_init(url, &opts).map_err(|_| ApiError::network())?;
     let window = web_sys::window().ok_or_else(ApiError::network)?;
@@ -698,7 +698,7 @@ pub async fn fetch_response(
         opts.set_headers(&header_map);
     }
     if let Some(body) = body {
-        opts.set_body(Some(&body));
+        opts.set_body(&body);
     }
     let request = Request::new_with_str_and_init(url, &opts).map_err(|_| ApiError::network())?;
     let window = web_sys::window().ok_or_else(ApiError::network)?;

@@ -30,9 +30,13 @@ pub fn ShareDialog(file: FileItem, #[prop(into)] on_close: Callback<()>) -> impl
     let file_id = file.id.clone();
     let file_is_folder = file.is_folder();
 
+    // One clone per closure: `load_links` and `create` are both `move`
+    // closures, and neither may take the `file_id` the other (or the
+    // view below) still needs.
+    let file_id_for_load = file_id.clone();
     let load_links = move || {
         let links = links;
-        let file_id = file_id.clone();
+        let file_id = file_id_for_load.clone();
         spawn_local(async move {
             if let Ok(list) = list_shares(&file_id).await {
                 links.set(list.items);
@@ -41,16 +45,17 @@ pub fn ShareDialog(file: FileItem, #[prop(into)] on_close: Callback<()>) -> impl
     };
     load_links();
 
+    let file_id_for_create = file_id.clone();
     let create = move |_| {
-        let reload_id = file_id.clone();
+        let reload_id = file_id_for_create.clone();
         let request = ShareCreateRequest {
             file_id: if file_is_folder {
                 None
             } else {
-                Some(file_id.clone())
+                Some(file_id_for_create.clone())
             },
             folder_id: if file_is_folder {
-                Some(file_id.clone())
+                Some(file_id_for_create.clone())
             } else {
                 None
             },

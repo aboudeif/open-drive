@@ -31,7 +31,10 @@ pub fn ActivityTimeline(file_id: Option<String>) -> impl IntoView {
     let to: RwSignal<String> = RwSignal::new(String::new());
     let file_id_for_load = file_id.clone();
 
-    let load_page = std::rc::Rc::new(move |token: Option<String>, reset: bool| {
+    // `Callback` (Copy, `Send + Sync`) so the `Show` children closures
+    // that own the filter / load-more buttons stay `Fn`: each handler
+    // owns a `Copy` handle, not the loader itself.
+    let load_page: Callback<(Option<String>, bool)> = Callback::new(move |(token, reset)| {
         let file_id = file_id_for_load.clone();
         let category_value = category.get();
         let actor_value = actor.get();
@@ -79,18 +82,14 @@ pub fn ActivityTimeline(file_id: Option<String>) -> impl IntoView {
             }
         });
     });
-    load_page(None, true);
+    load_page.run((None, true));
 
-    let apply_filters = {
-        let load_page = load_page.clone();
-        move |_| load_page(None, true)
-    };
-    let load_more = {
-        let load_page = load_page.clone();
-        move |_| {
-            if let Some(token) = next_token.get() {
-                load_page(Some(token), false);
-            }
+    // `Callback` is `Copy`, so these handlers own a handle each and the
+    // view's children closure stays `Fn`.
+    let apply_filters = move |_| load_page.run((None, true));
+    let load_more = move |_| {
+        if let Some(token) = next_token.get() {
+            load_page.run((Some(token), false));
         }
     };
 

@@ -132,14 +132,25 @@ fn ShareContent(share: ShareInfo, token: String, uploaded: RwSignal<bool>) -> im
             </Show>
             <p class="share-role">{move || tr(&role_key)}</p>
 
-            <Show when=move || is_uploader fallback=|| view! {
-                <ShareFileView
-                    file=file.clone()
-                    hide_download=hide_download
-                    role=role.clone()
-                    token=token_for_view.clone()
-                    session_token=session_for_view.clone()
-                />
+            <Show when=move || is_uploader fallback={
+                // Fresh clones per render: the fallback closure must be
+                // `'static` (and `Fn`), so it cannot borrow the values
+                // owned by this component function, nor move them out of
+                // the view's children closure. (`hide_download` is
+                // `bool`, so the closure copies it as-is.)
+                let file = file.clone();
+                let role = role.clone();
+                let token_for_view = token_for_view.clone();
+                let session_for_view = session_for_view.clone();
+                move || view! {
+                    <ShareFileView
+                        file=file.clone()
+                        hide_download=hide_download
+                        role=role.clone()
+                        token=token_for_view.clone()
+                        session_token=session_for_view.clone()
+                    />
+                }
             }>
                 <p>{move || tr("share.upload_here")}</p>
                 <p class="hint">{move || tr("share.uploader_hint")}</p>
@@ -174,7 +185,10 @@ fn ShareFileView(
                 when=move || has_file
                 fallback=|| view! { <p>{move || tr("share.no_listing")}</p> }
             >
-                {move || file.clone().map(|item| {
+                {let file = file.clone();
+                let token = token.clone();
+                let session_token = session_token.clone();
+                move || file.clone().map(|item| {
                     let mut share_content_url = format!(
                         "/s/{}/content?file_id={}",
                         crate::api::url_encode(&token),

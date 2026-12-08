@@ -34,10 +34,20 @@ fn argon2id() -> AppResult<Argon2<'static>> {
 /// is the only form ever stored. The same function hashes share-link
 /// passwords (FR-S2) — they are never stored plaintext either.
 pub fn hash_password(password: &str) -> AppResult<String> {
-    // Salt generation uses argon2's own `rand_core` (0.6) `OsRng`:
-    // the workspace `rand` (0.9) RNG does not implement argon2's
-    // `CryptoRngCore` trait, so it cannot generate the salt.
-    let salt = SaltString::generate(argon2::password_hash::rand_core::OsRng);
+    // Salt generation: argon2 0.5.3 re-exports rand_core 0.6, whose
+    // `OsRng` is gated behind the `getrandom` feature argon2 does not
+    // enable, and the workspace `rand` (0.9) RNG does not implement
+    // argon2's `CryptoRngCore` trait, so neither can feed
+    // `SaltString::generate` directly. Instead fill 16 random bytes
+    // from the workspace RNG (already used for tokens below) and
+    // encode them with `SaltString::encode_b64` — exactly what
+    // `generate` does internally with its own random bytes.
+    let mut salt_bytes = [0u8; PASSWORD_SALT_BYTES];
+    rand::rng().fill_bytes(&mut salt_bytes);
+    let salt = SaltString::encode_b64(&salt_bytes).map_err(|err| {
+        tracing::error!(error = %err, "password salt generation failed");
+        crate::error::AppError::Internal
+    })?;
     let hash = argon2id()?
         .hash_password(password.as_bytes(), &salt)
         .map_err(|err| {

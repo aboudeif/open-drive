@@ -30,6 +30,11 @@ pub fn LoginPage() -> impl IntoView {
             }));
             return;
         }
+        // Clone per submit: `navigate` is `Clone`, and the `async move`
+        // block below would otherwise move it out of this handler on
+        // every call, leaving the handler `FnOnce` where `on:click`
+        // needs `FnMut`.
+        let navigate = navigate.clone();
         spawn_local(async move {
             match login(&email_value, &password_value).await {
                 Ok(user) => {
@@ -102,6 +107,11 @@ pub fn RegisterPage() -> impl IntoView {
             }));
             return;
         }
+        // Clone per submit: `navigate` is `Clone`, and the `async move`
+        // block below would otherwise move it out of this handler on
+        // every call, leaving the handler `FnOnce` where `on:click`
+        // needs `FnMut`.
+        let navigate = navigate.clone();
         spawn_local(async move {
             match register(&email_value, &password_value, &display_name_value).await {
                 Ok(user) => {

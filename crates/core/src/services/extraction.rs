@@ -403,10 +403,9 @@ fn extract_ooxml(bytes: &[u8], kind: OoxmlKind) -> Result<String, ExtractError> 
     }
     let mut part_names: Vec<String> = Vec::new();
     for index in 0..archive.len() {
-        // zip 0.9 returns the entry name as `Result<Cow<str>, ZipError>`.
-        let name = archive
-            .name_for_index(index)
-            .map_err(|_| ExtractError::Corrupt)?;
+        // zip 9.4.1 returns the entry name as `Option<Cow<str>>`
+        // (`None` for an out-of-range index), not a `Result`.
+        let name = archive.name_for_index(index).ok_or(ExtractError::Corrupt)?;
         if is_wanted_part(kind, &name) {
             part_names.push(name.into_owned());
         }

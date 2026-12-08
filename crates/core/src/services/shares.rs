@@ -31,9 +31,11 @@ use sqlx::{Sqlite, Transaction};
 
 use crate::audit::{ActivityEvent, ActorKind, Outcome, record as audit_record};
 use crate::auth::{generate_token_hex, hash_password, verify_password};
+#[cfg(test)]
+use crate::config::SHARE_ROLE_DEFAULT;
 use crate::config::{
     Config, MILLIS_PER_DAY, MILLIS_PER_SECOND, PAGE_SIZE_DEFAULT, PASSWORD_MAX_CHARS,
-    PASSWORD_MIN_CHARS, SHARE_LABEL_MAX_CHARS, SHARE_ROLE_DEFAULT, SHARE_TOKEN_BYTES,
+    PASSWORD_MIN_CHARS, SHARE_LABEL_MAX_CHARS, SHARE_TOKEN_BYTES,
 };
 use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};

@@ -7,9 +7,10 @@
 //! Breadcrumbs are kept locally: the server has no ancestor endpoint
 //! yet (NEED N2), so a fresh page load starts at the root.
 //!
-//! Ownership note: row handlers each own an `Rc` clone of the row's
-//! item, so no `move` closure takes a value another handler still
-//! needs; the reload action is a `Copy` `Callback<()>`.
+//! Ownership note: row handlers each own a `Copy` `Callback<()>` handle
+//! wrapping their own clone of the row's item, so no `move` closure
+//! takes a value another handler still needs; the reload action is a
+//! `Copy` `Callback<()>`.
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -52,7 +53,10 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
         Some(category)
     };
 
-    let load_page = std::rc::Rc::new(move |token: Option<String>, reset: bool| {
+    // `Callback` (Copy, `Send + Sync`) so the `Show` children closures
+    // that own the load-more button stay `Fn`: each handler owns a
+    // `Copy` handle, not the loader itself.
+    let load_page: Callback<(Option<String>, bool)> = Callback::new(move |(token, reset)| {
         let parent = parent_id.get();
         loading.set(true);
         spawn_local(async move {
@@ -71,19 +75,16 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
             loading.set(false);
         });
     });
-    load_page(None, true);
+    load_page.run((None, true));
     // `Copy` reload handle for every dialog / upload callback.
-    let reload: Callback<()> = Callback::new({
-        let load_page = load_page.clone();
-        move |_| load_page(None, true)
-    });
+    let reload: Callback<()> = Callback::new(move |_| load_page.run((None, true)));
 
     let open_folder = move |folder: FileItem| {
         breadcrumbs.update(|crumbs| crumbs.push((folder.id.clone(), folder.name.clone())));
         parent_id.set(Some(folder.id));
-        load_page(None, true);
+        load_page.run((None, true));
     };
-    let go_crumb = std::rc::Rc::new(move |position: usize| {
+    let go_crumb: Callback<usize> = Callback::new(move |position: usize| {
         let parent = {
             let mut crumbs = breadcrumbs.get();
             crumbs.truncate(position);
@@ -92,12 +93,12 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
             parent
         };
         parent_id.set(parent);
-        load_page(None, true);
+        load_page.run((None, true));
     });
     let go_root = move |_| {
         breadcrumbs.set(Vec::new());
         parent_id.set(None);
-        load_page(None, true);
+        load_page.run((None, true));
     };
 
     // `Callback` (Copy, `Send + Sync`): the submit button sits inside
@@ -145,19 +146,16 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
                     {move || tr("files.breadcrumb_root")}
                 </button>
                 <For
-                    each={move || breadcrumbs.get().into_iter().enumerate().collect::<Vec<(usize, (String, String))>>()}
+                    each={move || breadcrumbs.get().into_iter().enumerate().map(|(position, crumb)| (position, crumb.1)).collect::<Vec<(usize, String)>>()}
                     key=|(position, _)| *position
-                    let:(position, crumb)
+                    let:crumb_item
                 >
                     <span class="breadcrumb-sep">"/"</span>
                     <button
                         type="button"
                         class="btn btn-link"
-                        on:click={
-                            let go_crumb = go_crumb.clone();
-                            move |_| go_crumb(position + 1)
-                        }
-                    >{crumb.1.clone()}</button>
+                        on:click=move |_| go_crumb.run(crumb_item.0 + 1)
+                    >{crumb_item.1.clone()}</button>
                 </For>
             </nav>
 
@@ -222,16 +220,9 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
             </Show>
 
             <Show when=move || next_token.get().is_some() fallback=|| view! { <></> }>
-                <button type="button" class="btn" data-testid="load-more" on:click={
-                    // Fresh clone per render (same pattern as the
-                    // breadcrumbs handler): the `Show` children closure
-                    // must stay `Fn`, so it cannot move a pre-built
-                    // closure out of itself.
-                    let load_page = load_page.clone();
-                    move |_| {
-                        if let Some(token) = next_token.get() {
-                            load_page(Some(token), false);
-                        }
+                <button type="button" class="btn" data-testid="load-more" on:click=move |_| {
+                    if let Some(token) = next_token.get() {
+                        load_page.run((Some(token), false));
                     }
                 }>
                     {move || tr("files.load_more")}
@@ -361,8 +352,9 @@ fn FileTable(
     }
 }
 
-/// One file/folder row. The item is shared by `Rc` so each action
-/// handler owns its own handle to it.
+/// One file/folder row. Each action handler is a `Copy` `Callback<()>`
+/// wrapping its own clone of the row item, so no `move` closure takes
+/// the item another handler (or the view) still needs.
 #[component]
 #[allow(clippy::too_many_arguments)]
 fn FileRow(
@@ -415,15 +407,40 @@ fn FileRow(
     let name_for_folder = item.name.clone();
     let updated_at = crate::format::format_timestamp_ms(item.updated_at);
     let size_text = format_size(item.size_bytes);
-    let item = std::rc::Rc::new(item);
-    let open_item = item.clone();
-    let share_item = item.clone();
-    let comments_item = item.clone();
-    let rename_item = item.clone();
-    let move_item = item.clone();
-    let versions_item = item.clone();
-    let delete_item = item.clone();
-    let delete_item_permanent = delete_item.clone();
+    // One `Callback<()>` per action, each owning its own clone of the
+    // row item: the row view's children closures must stay `Fn` (and
+    // `Send + Sync`), so a handler cannot move a shared `Rc` out of
+    // them. `Callback` is `Copy`, so every handler site owns a handle.
+    let open_click = Callback::new({
+        let item = item.clone();
+        move |_| on_open.run(item.clone())
+    });
+    let share_click = Callback::new({
+        let item = item.clone();
+        move |_| on_share.run(item.clone())
+    });
+    let comments_click = Callback::new({
+        let item = item.clone();
+        move |_| on_comments.run(item.clone())
+    });
+    let rename_click = Callback::new({
+        let item = item.clone();
+        move |_| on_rename.run(item.clone())
+    });
+    let move_click = Callback::new({
+        let item = item.clone();
+        move |_| on_move.run(item.clone())
+    });
+    let versions_click = Callback::new({
+        let item = item.clone();
+        move |_| on_versions.run(item.clone())
+    });
+    let delete_click = Callback::new({
+        let item = item.clone();
+        move |_| on_delete.run(item.clone())
+    });
+    // Clone for the trash view's restore button (borrowed, never moved,
+    // by the `Show` children below).
     let restore_item = item.clone();
 
     view! {
@@ -431,22 +448,31 @@ fn FileRow(
             <td>
                 <Show
                     when=move || is_folder
-                    fallback=move || view! { <span class="file-name">{name_for_file}</span> }
+                    fallback={
+                        // Fresh clone per render: the fallback closure
+                        // must stay `Fn`, so it cannot move the row's
+                        // name out of the view's children closure.
+                        let name_for_file = name_for_file.clone();
+                        move || view! { <span class="file-name">{name_for_file.clone()}</span> }
+                    }
                 >
                     <button
                         type="button"
                         class="btn btn-link file-name"
                         data-testid="folder-open"
-                        on:click=move |_| on_open.run((*open_item).clone())
-                    >{name_for_folder}</button>
+                        on:click=move |_| open_click.run(())
+                    >{name_for_folder.clone()}</button>
                 </Show>
                 <Show when=move || mime_mismatch fallback=|| view! { <></> }>
                     <span class="warning" role="alert">{move || tr("files.mime_mismatch_warning")}</span>
                 </Show>
-                <Show when=move || compression_parts_for_when.is_some() fallback=|| view! { <></> }>
+                <Show when={
+                    let parts = compression_parts_for_when.clone();
+                    move || parts.is_some()
+                } fallback=|| view! { <></> }>
                     <span class="compression-info">
-                        {move || {
-                            let parts = compression_parts_for_text.clone().unwrap_or_default();
+                        {let parts_source = compression_parts_for_text.clone(); move || {
+                            let parts = parts_source.clone().unwrap_or_default();
                             tr_params(
                                 "files.compression",
                                 &[
@@ -465,40 +491,40 @@ fn FileRow(
             <td>{updated_at}</td>
             <td class="row-actions">
                 <Show when=move || !is_folder fallback=|| view! { <></> }>
-                    <a class="btn" href=download_href data-testid="file-download" download>
+                    <a class="btn" href=download_href.clone() data-testid="file-download" download>
                         {move || tr("files.download")}
                     </a>
                 </Show>
                 <Show when=move || !is_folder && has_compressed fallback=|| view! { <></> }>
-                    <a class="btn" href=compressed_href download>
+                    <a class="btn" href=compressed_href.clone() download>
                         {move || tr("files.download_compressed")}
                     </a>
                 </Show>
-                <Show when=move || trash fallback=|| view! {
-                    <button type="button" class="btn" data-testid="file-share" on:click=move |_| on_share.run((*share_item).clone())>
-                        {move || tr("files.share")}
-                    </button>
-                    <button type="button" class="btn" data-testid="file-comments" on:click=move |_| on_comments.run((*comments_item).clone())>
-                        {move || tr("files.comments")}
-                        <Show when={move || unread > 0} fallback=|| view! { <></> }>
-                            <span class="badge">{unread}</span>
-                        </Show>
-                    </button>
-                    <button type="button" class="btn" data-testid="file-rename" on:click=move |_| on_rename.run((*rename_item).clone())>
-                        {move || tr("files.rename")}
-                    </button>
-                    <button type="button" class="btn" data-testid="file-move" on:click=move |_| on_move.run((*move_item).clone())>
-                        {move || tr("files.move")}
-                    </button>
-                    <button type="button" class="btn" data-testid="file-versions" on:click=move |_| on_versions.run((*versions_item).clone())>
-                        {move || tr("files.versions")}
-                    </button>
-                    <button type="button" class="btn btn-danger" data-testid="file-delete" on:click=move |_| on_delete.run((*delete_item).clone())>
-                        {move || tr("files.delete")}
-                    </button>
-                }>
-                    <TrashRestoreButton file=(*restore_item).clone() on_restored=move || on_reload.run(()) />
-                    <button type="button" class="btn btn-danger" data-testid="file-delete-permanent" on:click=move |_| on_delete.run((*delete_item_permanent).clone())>
+                <Show when=move || trash fallback=move || view! {
+                    <button type="button" class="btn" data-testid="file-share" on:click=move |_| share_click.run(())>
+                            {move || tr("files.share")}
+                        </button>
+                        <button type="button" class="btn" data-testid="file-comments" on:click=move |_| comments_click.run(())>
+                            {move || tr("files.comments")}
+                            <Show when={move || unread > 0} fallback=|| view! { <></> }>
+                                <span class="badge">{unread}</span>
+                            </Show>
+                        </button>
+                        <button type="button" class="btn" data-testid="file-rename" on:click=move |_| rename_click.run(())>
+                            {move || tr("files.rename")}
+                        </button>
+                        <button type="button" class="btn" data-testid="file-move" on:click=move |_| move_click.run(())>
+                            {move || tr("files.move")}
+                        </button>
+                        <button type="button" class="btn" data-testid="file-versions" on:click=move |_| versions_click.run(())>
+                            {move || tr("files.versions")}
+                        </button>
+                        <button type="button" class="btn btn-danger" data-testid="file-delete" on:click=move |_| delete_click.run(())>
+                            {move || tr("files.delete")}
+                        </button>
+                    }>
+                    <TrashRestoreButton file=restore_item.clone() on_restored=move || on_reload.run(()) />
+                    <button type="button" class="btn btn-danger" data-testid="file-delete-permanent" on:click=move |_| delete_click.run(())>
                         {move || tr("files.delete")}
                     </button>
                 </Show>
