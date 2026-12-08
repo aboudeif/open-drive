@@ -260,7 +260,7 @@ async fn password_share_unlock_flow() {
     assert!(session["expires_at"].as_i64().expect("expiry") > now_epoch_ms());
 
     // Preview with the session works; with a bogus session it does not.
-    let (status, preview) = call_raw(
+    let (status, _headers, preview) = call_raw(
         &app.app,
         Method::GET,
         &format!("/s/{token}/preview"),
@@ -271,7 +271,7 @@ async fn password_share_unlock_flow() {
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     assert!(!preview.is_empty());
-    let (status, _) = call_raw(
+    let (status, _, _) = call_raw(
         &app.app,
         Method::GET,
         &format!("/s/{token}/preview"),

@@ -12,6 +12,13 @@
 //! so the image stays decodable while carrying a real Exif marker for
 //! the strip test.
 
+#![allow(dead_code)]
+// Shared harness: this file is compiled as its own test target AND
+// included by `media_api.rs` (`mod stream4_common`). Items used only
+// through the latter (`TestApp`, `test_app`, `count_events`) look
+// unused to the standalone target, so dead-code lints are silenced
+// for this file only.
+
 #[path = "common.rs"]
 mod common;
 
