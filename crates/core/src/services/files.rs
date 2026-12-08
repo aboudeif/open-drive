@@ -470,6 +470,16 @@ pub async fn create_folder(
     }
     let now_ms = now_epoch_ms();
     let id = Id::new().to_string();
+    // Snapshot the parent BEFORE opening the transaction: the snapshot
+    // reads through the pool (a second connection) while the
+    // transaction below writes `folders`, and on the shared-cache
+    // `:memory:` SQLite the core tests use, a second connection can
+    // never read a table an open transaction has written — the read
+    // waits until the transaction commits, which waits for the read.
+    // The parent row is already committed, so the snapshot is the same
+    // either way; the new folder's path is the parent path plus its
+    // own name.
+    let (_, parent_path) = folder_snapshot(db, &parent.id).await?;
     let mut tx = db.pool().begin().await?;
     sqlx::query(
         "INSERT INTO folders (id, parent_id, owner_id, name, version, is_deleted, created_at, updated_at) \
@@ -483,9 +493,6 @@ pub async fn create_folder(
     .bind(now_ms)
     .execute(&mut *tx)
     .await?;
-    // The parent row is already committed, so its snapshot is visible;
-    // the new folder's path is the parent path plus its own name.
-    let (_, parent_path) = folder_snapshot(db, &parent.id).await?;
     let path = match parent_path {
         Some(prefix) => format!("{prefix}/{name}"),
         None => name.to_string(),
@@ -686,6 +693,11 @@ pub async fn rename_or_move_file(
     }
     let now_ms = now_epoch_ms();
     let current_version_id = file.current_version_id.clone();
+    // Snapshot BEFORE opening the transaction (see `create_folder`):
+    // the snapshot reads `files` through the pool while the transaction
+    // below writes it. The event needs the pre-change name/path, which
+    // is what a pre-transaction snapshot returns.
+    let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
     let mut tx = db.pool().begin().await?;
     let changed = sqlx::query(
         "UPDATE files SET name = ?, folder_id = ?, metadata_version = metadata_version + 1, updated_at = ? \
@@ -704,7 +716,6 @@ pub async fn rename_or_move_file(
         tx.rollback().await?;
         return Err(AppError::Conflict);
     }
-    let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
     if target_name != file.name {
         let mut event =
             ActivityEvent::file_action(&actor.user_id, "file.renamed", file_id, &target_name);
@@ -788,6 +799,11 @@ pub async fn rename_or_move_folder(
         }
     }
     let now_ms = now_epoch_ms();
+    // Snapshot BEFORE opening the transaction (see `create_folder`):
+    // the snapshot reads `folders` through the pool while the
+    // transaction below writes it. The event needs the pre-change
+    // name/path.
+    let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
     let mut tx = db.pool().begin().await?;
     let changed = sqlx::query(
         "UPDATE folders SET name = ?, parent_id = ?, version = version + 1, updated_at = ? \
@@ -805,7 +821,6 @@ pub async fn rename_or_move_folder(
         tx.rollback().await?;
         return Err(AppError::Conflict);
     }
-    let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
     if target_name != folder.name {
         let mut event =
             ActivityEvent::file_action(&actor.user_id, "folder.renamed", folder_id, &target_name);
@@ -889,6 +904,11 @@ pub async fn trash_file(
     let next_version = next_version_number(db.pool(), file_id).await?;
     let now_ms = now_epoch_ms();
     let marker_id = Id::new().to_string();
+    // Snapshot BEFORE opening the transaction (see `create_folder`):
+    // the snapshot reads `files` through the pool while the transaction
+    // below writes it. Trash changes neither the name nor the path, so
+    // the pre-transaction snapshot is the event's snapshot.
+    let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
     let mut tx = db.pool().begin().await?;
     sqlx::query(
         "INSERT INTO versions (id, file_id, version, blob_hash, size_bytes, created_by, created_at, is_delete_marker) \
@@ -924,7 +944,6 @@ pub async fn trash_file(
         tx.rollback().await?;
         return Err(AppError::Conflict);
     }
-    let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
     let mut event = ActivityEvent::file_action(&actor.user_id, "file.deleted", file_id, &file.name);
     event.file_name_snapshot = name_snapshot;
     event.file_path_snapshot = path_snapshot;
@@ -960,6 +979,10 @@ pub async fn restore_file(
         .fetch_optional(db.pool())
         .await?
         .ok_or(AppError::Conflict)?;
+    // Snapshot BEFORE opening the transaction (see `create_folder`):
+    // the snapshot reads `files` through the pool while the transaction
+    // below writes it. Restore changes neither the name nor the path.
+    let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
     let mut tx = db.pool().begin().await?;
     let mut restored_version_id: Option<String> = None;
     if is_marker != 0 {
@@ -1021,7 +1044,6 @@ pub async fn restore_file(
         tx.rollback().await?;
         return Err(AppError::Conflict);
     }
-    let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
     let mut event =
         ActivityEvent::file_action(&actor.user_id, "file.restored", file_id, &file.name);
     event.file_name_snapshot = name_snapshot;
@@ -1053,8 +1075,13 @@ pub async fn permanently_delete_file(
     if now_epoch_ms() - deleted_at < TRASH_RETENTION_MS {
         return Err(AppError::Conflict);
     }
-    let mut tx = db.pool().begin().await?;
+    // Snapshot BEFORE opening the transaction (see `create_folder`):
+    // the snapshot reads `files` through the pool, and the transaction
+    // below deletes the row. The snapshot is taken before any write
+    // here, but keeping it outside the transaction removes the hazard
+    // entirely.
     let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
+    let mut tx = db.pool().begin().await?;
     let mut event = ActivityEvent::file_action(&actor.user_id, "file.deleted", file_id, &file.name);
     event.file_name_snapshot = name_snapshot;
     event.file_path_snapshot = path_snapshot;
@@ -1089,6 +1116,11 @@ pub async fn trash_folder(
     }
     let ids = subtree_folder_ids(db.pool(), folder_id).await?;
     let now_ms = now_epoch_ms();
+    // Snapshot BEFORE opening the transaction (see `create_folder`):
+    // the snapshot reads `folders` through the pool while the
+    // transaction below writes it. Trash changes neither the name nor
+    // the path.
+    let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
     let mut tx = db.pool().begin().await?;
     for id in &ids {
         sqlx::query(
@@ -1112,7 +1144,6 @@ pub async fn trash_folder(
         .execute(&mut *tx)
         .await?;
     }
-    let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
     let mut event =
         ActivityEvent::file_action(&actor.user_id, "folder.deleted", folder_id, &folder.name);
     event.target_type = Some("folder".to_string());
@@ -1146,6 +1177,11 @@ pub async fn restore_folder(
     }
     let ids = subtree_folder_ids(db.pool(), folder_id).await?;
     let now_ms = now_epoch_ms();
+    // Snapshot BEFORE opening the transaction (see `create_folder`):
+    // the snapshot reads `folders` through the pool while the
+    // transaction below writes it. Restore changes neither the name
+    // nor the path.
+    let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
     let mut tx = db.pool().begin().await?;
     for id in &ids {
         sqlx::query(
@@ -1191,7 +1227,6 @@ pub async fn restore_folder(
         builder.push("))");
         builder.build().execute(&mut *tx).await?;
     }
-    let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
     let mut event =
         ActivityEvent::file_action(&actor.user_id, "folder.restored", folder_id, &folder.name);
     event.target_type = Some("folder".to_string());
@@ -1226,8 +1261,13 @@ pub async fn permanently_delete_folder(
         return Err(AppError::Conflict);
     }
     let ids = subtree_folder_ids(db.pool(), folder_id).await?;
-    let mut tx = db.pool().begin().await?;
+    // Snapshot BEFORE opening the transaction (see `create_folder`):
+    // the snapshot reads `folders` through the pool, and the
+    // transaction below deletes those rows. The snapshot is taken
+    // before any write here, but keeping it outside the transaction
+    // removes the hazard entirely.
     let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
+    let mut tx = db.pool().begin().await?;
     let mut event =
         ActivityEvent::file_action(&actor.user_id, "folder.deleted", folder_id, &folder.name);
     event.target_type = Some("folder".to_string());
@@ -1637,6 +1677,11 @@ async fn finalize_transaction(
     size_bytes: u64,
 ) -> AppResult<CompletedUpload> {
     let now_ms = now_epoch_ms();
+    // Snapshot BEFORE opening the transaction (see `create_folder`):
+    // keep every pool read outside the write transaction, even though
+    // this transaction never writes `folders`. The destination folder
+    // is unchanged by the upload, so the snapshot is the same.
+    let (_, parent_path) = folder_snapshot(db, &folder.id).await?;
     let mut tx = db.pool().begin().await?;
     let ref_count: i64 = sqlx::query_scalar(
         "INSERT INTO blobs (hash, size_bytes, ref_count, sha256, created_at) \
@@ -1710,7 +1755,6 @@ async fn finalize_transaction(
         .bind(&file_id)
         .execute(&mut *tx)
         .await?;
-    let (_, parent_path) = folder_snapshot(db, &folder.id).await?;
     let path = match parent_path {
         Some(prefix) => format!("{prefix}/{name}"),
         None => name.to_string(),

@@ -111,8 +111,9 @@ impl UploadSession {
 }
 
 /// Parsed `Upload-Metadata`: `key base64value` pairs. Values are kept
-/// as the base64 strings the client sent (so HEAD can echo them back
-/// verbatim) and decoded on demand.
+/// as the raw strings the client sent (so HEAD can echo them back
+/// verbatim) and decoded on demand — except the `sha256` key, whose
+/// value is a raw hex digest, not a base64 value (see [`Self::sha256_hex`]).
 #[derive(Debug, Clone, Default)]
 pub struct TusMetadata {
     entries: Vec<(String, String)>,
@@ -121,7 +122,11 @@ pub struct TusMetadata {
 impl TusMetadata {
     /// Parse an `Upload-Metadata` header value. Duplicate keys, a key
     /// containing a space or comma, or a non-base64 value is a validation
-    /// error. `None` (header absent) is empty metadata.
+    /// error. `None` (header absent) is empty metadata. The `sha256`
+    /// key is exempt from the base64 check: its value is a raw hex
+    /// digest, not a base64 value, and a short malformed digest such as
+    /// `zz` must reach [`Self::sha256_hex`] (which rejects it) rather
+    /// than failing parse.
     pub fn parse(header: Option<&str>) -> AppResult<Self> {
         let Some(header) = header else {
             return Ok(Self::default());
@@ -149,7 +154,7 @@ impl TusMetadata {
             if entries.iter().any(|(existing, _)| existing == key) {
                 return Err(AppError::validation_failed("tus.invalid_metadata"));
             }
-            if !value.is_empty() {
+            if !value.is_empty() && key != METADATA_SHA256_KEY {
                 base64::engine::general_purpose::STANDARD
                     .decode(value)
                     .map_err(|_| AppError::validation_failed("tus.invalid_metadata"))?;
@@ -209,6 +214,16 @@ impl TusMetadata {
         String::from_utf8(bytes).ok()
     }
 
+    /// Raw stored value for `key` (the string as sent), if present.
+    /// Unlike [`Self::get_string`], this does not base64-decode: the
+    /// `sha256` key carries a raw hex digest, not a base64 value.
+    pub fn get_raw(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, value)| value.as_str())
+    }
+
     /// The `filename` metadata value, if present.
     pub fn filename(&self) -> Option<String> {
         self.get_string(METADATA_FILENAME_KEY)
@@ -216,8 +231,14 @@ impl TusMetadata {
 
     /// The `sha256` metadata value (expected end-to-end hex digest), if
     /// present and well-formed.
+    ///
+    /// The value is the hex digest itself, not base64 of it: a 64-char
+    /// hex string is valid base64 alphabet, so decoding it first would
+    /// mangle it (64 hex chars decode to 48 bytes and fail the length
+    /// check). Validated against the raw stored value; `None` when
+    /// absent or malformed.
     pub fn sha256_hex(&self) -> Option<String> {
-        let value = self.get_string(METADATA_SHA256_KEY)?;
+        let value = self.get_raw(METADATA_SHA256_KEY)?;
         if value.len() == SHA256_HEX_LEN && value.chars().all(|c| c.is_ascii_hexdigit()) {
             Some(value.to_lowercase())
         } else {
@@ -247,7 +268,12 @@ pub async fn create_upload(
         .filename()
         .ok_or_else(|| AppError::validation_failed("tus.missing_filename"))?;
     validate_name(&filename)?;
-    if metadata.sha256_hex().is_none() && metadata.get_string(METADATA_SHA256_KEY).is_some() {
+    // A present-but-malformed sha256 is rejected: presence is judged
+    // on the raw value, since `sha256_hex` validates the raw hex
+    // digest (a malformed value such as `zz` decodes to nothing, so
+    // `get_string` would miss it and the upload would silently skip
+    // the integrity check).
+    if metadata.sha256_hex().is_none() && metadata.get_raw(METADATA_SHA256_KEY).is_some() {
         return Err(AppError::validation_failed("tus.invalid_metadata"));
     }
     // Destination folder: the `folder_id` argument (the `?folder_id=`

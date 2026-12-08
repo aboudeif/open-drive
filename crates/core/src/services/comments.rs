@@ -152,8 +152,10 @@ pub struct EditCommentRequest {
 }
 
 /// Parse `@mention` tokens from a comment body, in order, deduplicated.
-/// A token is `@` followed by one or more of `[A-Za-z0-9._%+-]` — i.e.
-/// an email address or a spaceless display name. Pure function, unit
+/// A token is `@` followed by one or more of `[A-Za-z0-9._%+@-]` — i.e.
+/// an email address or a spaceless display name. The `@` itself is a
+/// token character so an email address parses as one token instead of
+/// splitting at the `@` into a name plus a domain. Pure function, unit
 /// tested below.
 pub fn parse_mentions(body: &str) -> Vec<String> {
     let mut mentions: Vec<String> = Vec::new();
@@ -180,7 +182,7 @@ pub fn parse_mentions(body: &str) -> Vec<String> {
 }
 
 fn is_mention_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-')
+    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-' | '@')
 }
 
 /// The resolve/reopen state machine (FR-M3), as a pure function:

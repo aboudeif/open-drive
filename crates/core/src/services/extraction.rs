@@ -450,19 +450,42 @@ fn extract_ooxml(bytes: &[u8], kind: OoxmlKind) -> Result<String, ExtractError> 
 /// Collect the text nodes of an XML document, joined with spaces, with
 /// entities unescaped. Malformed XML is an extraction failure (the
 /// document is corrupt), not a partial result.
+///
+/// Two quick-xml 0.42 facts this relies on: `BytesText::xml10_content`
+/// only normalises line endings — the stored content stays escaped, so
+/// entities are resolved here with `quick_xml::escape::unescape`
+/// (the old `BytesText::unescape` method is gone); and the streaming
+/// reader never checks tag balance, so open elements are tracked on a
+/// stack and EOF with an unclosed element (or a mismatched end tag) is
+/// an error.
 fn xml_text_nodes(xml: &str) -> Result<String, quick_xml::Error> {
+    use quick_xml::errors::IllFormedError;
     use quick_xml::events::Event;
     use quick_xml::reader::Reader;
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut out = String::new();
+    let mut open: Vec<Vec<u8>> = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(event)) => {
+                open.push(event.name().as_ref().to_vec());
+            }
+            Ok(Event::End(event)) => {
+                let name = event.name();
+                match open.pop() {
+                    Some(open_name) if open_name == name.as_ref() => {}
+                    _ => {
+                        return Err(IllFormedError::UnmatchedEndTag(
+                            String::from_utf8_lossy(name.as_ref()).into_owned(),
+                        )
+                        .into());
+                    }
+                }
+            }
             Ok(Event::Text(event)) => {
-                // quick-xml 0.42 removed `unescape()`; `xml10_content`
-                // returns the unescaped text directly.
-                let text = event.xml10_content();
+                let text = quick_xml::escape::unescape(&event.xml10_content())?;
                 if !text.is_empty() {
                     if !out.is_empty() {
                         out.push(' ');
@@ -470,7 +493,15 @@ fn xml_text_nodes(xml: &str) -> Result<String, quick_xml::Error> {
                     out.push_str(&text);
                 }
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                if let Some(unclosed) = open.pop() {
+                    return Err(IllFormedError::MissingEndTag(
+                        String::from_utf8_lossy(&unclosed).into_owned(),
+                    )
+                    .into());
+                }
+                break;
+            }
             Err(err) => return Err(err),
             _ => {}
         }
@@ -972,11 +1003,16 @@ mod tests {
         .execute(db.pool())
         .await
         .expect("seed blob row");
-        sqlx::query("INSERT INTO files (id, folder_id, owner_id, name, detected_mime, category, current_version_id, created_at, updated_at) VALUES (?, 'folder-1', 'user-1', ?, ?, 'other', ?, 1000, 1000)")
+        // `files.current_version_id` references `versions (id)` and
+        // `versions.file_id` references `files (id)` (migration 0005),
+        // so neither row can be inserted first with the link in place:
+        // insert the file with a NULL current version, then the
+        // version, then link the file to it — all under enforced
+        // foreign keys (`Db::connect` sets `foreign_keys = ON`).
+        sqlx::query("INSERT INTO files (id, folder_id, owner_id, name, detected_mime, category, current_version_id, created_at, updated_at) VALUES (?, 'folder-1', 'user-1', ?, ?, 'other', NULL, 1000, 1000)")
             .bind(file_id)
             .bind(name)
             .bind(mime)
-            .bind(version_id)
             .execute(db.pool())
             .await
             .expect("seed file");
@@ -988,6 +1024,12 @@ mod tests {
             .execute(db.pool())
             .await
             .expect("seed version");
+        sqlx::query("UPDATE files SET current_version_id = ? WHERE id = ?")
+            .bind(version_id)
+            .bind(file_id)
+            .execute(db.pool())
+            .await
+            .expect("seed file version");
         hash
     }
 

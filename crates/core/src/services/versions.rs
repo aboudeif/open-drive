@@ -162,6 +162,10 @@ pub async fn restore_version(
         return Err(AppError::validation_failed("version.is_delete_marker"));
     }
     let now_ms = now_epoch_ms();
+    // Snapshot BEFORE opening the transaction (see `files::create_folder`):
+    // the snapshot reads `files` through the pool while the transaction
+    // below writes it. Restore changes neither the name nor the path.
+    let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
     let mut tx = db.pool().begin().await?;
     let next_version: i64 =
         sqlx::query_scalar("SELECT COALESCE(MAX(version), 0) + 1 FROM versions WHERE file_id = ?")
@@ -195,7 +199,6 @@ pub async fn restore_version(
     .bind(file_id)
     .execute(&mut *tx)
     .await?;
-    let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
     let mut event = ActivityEvent::file_action(
         &actor.user_id,
         "file.version_restored",
