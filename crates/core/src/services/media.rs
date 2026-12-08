@@ -31,8 +31,8 @@ use serde::{Deserialize, Serialize};
 use crate::calendar::days_from_civil;
 use crate::config::{
     IMAGE_BYTES_PER_PIXEL_RGBA, MAX_DECODED_BYTES, MAX_IMAGE_PIXELS, MEDIA_SNIFF_BYTES,
-    MILLIS_PER_SECOND, SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MINUTE, THUMBNAIL_DIR_NAME,
-    THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX,
+    MILLIS_PER_SECOND, MIME_ALIASES, SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MINUTE,
+    THUMBNAIL_DIR_NAME, THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX,
 };
 use crate::error::{AppError, AppResult};
 
@@ -104,6 +104,16 @@ pub fn mime_from_extension(filename: &str) -> Option<String> {
 /// Classify bytes + filename: magic-first via `infer`, extension
 /// fallback via `mime_guess`. Only the first [`MEDIA_SNIFF_BYTES`]
 /// are sniffed; the whole file is never read for classification.
+///
+/// Category: a recognised magic type decides — an archive, document
+/// or executable wearing an image/audio extension is `Other`, never
+/// the extension's category (magic wins over extension, FR-D2). The
+/// extension fallback applies only when the magic is unrecognised.
+///
+/// Mismatch: the detected and extension MIME strings are compared
+/// through [`mime_equivalent`], so equivalent spellings for one format
+/// (`audio/x-wav` vs `audio/wav`) do not flag a mismatch, while a real
+/// disagreement (ZIP bytes named `.jpg`) still does.
 pub fn detect(bytes: &[u8], filename: &str) -> Detection {
     let sniff_len = bytes.len().min(MEDIA_SNIFF_BYTES);
     let sniffed = &bytes[..sniff_len];
@@ -114,12 +124,18 @@ pub fn detect(bytes: &[u8], filename: &str) -> Detection {
         Some(kind) => match kind.matcher_type() {
             infer::MatcherType::Image => FileCategory::Image,
             infer::MatcherType::Audio => FileCategory::Audio,
-            _ => category_from_mime(extension_mime.as_deref()),
+            // Recognised magic that is neither image nor audio: the
+            // file is what its bytes say it is, not what its name
+            // claims. Falling back to the extension here used to
+            // classify a ZIP archive named `.jpg` as an image, which
+            // sent non-image bytes into the thumbnail decoder and
+            // failed the thumbnails job with `Internal`.
+            _ => FileCategory::Other,
         },
         None => category_from_mime(extension_mime.as_deref()),
     };
     let mime_mismatch = match (&detected_mime, &extension_mime) {
-        (Some(detected), Some(claimed)) => detected != claimed,
+        (Some(detected), Some(claimed)) => !mime_equivalent(detected, claimed),
         _ => false,
     };
     Detection {
@@ -128,6 +144,20 @@ pub fn detect(bytes: &[u8], filename: &str) -> Detection {
         category,
         mime_mismatch,
     }
+}
+
+/// Whether two MIME strings name the same format: an exact match
+/// (case-insensitive) or two members of one alias group in
+/// [`MIME_ALIASES`] (e.g. `audio/x-wav` and `audio/wav`).
+fn mime_equivalent(left: &str, right: &str) -> bool {
+    let left = left.trim().to_ascii_lowercase();
+    let right = right.trim().to_ascii_lowercase();
+    if left == right {
+        return true;
+    }
+    MIME_ALIASES.iter().any(|group| {
+        group.iter().any(|alias| *alias == left) && group.iter().any(|alias| *alias == right)
+    })
 }
 
 /// Category from a MIME string alone (extension fallback path).
@@ -411,8 +441,11 @@ impl ThumbnailStore {
 
 /// Generate one thumbnail's PNG bytes: decode with the decompression
 /// limits enforced from the header first (FR-C12), then scale to fit
-/// inside a `long_edge_px` square, preserving aspect ratio. CPU work:
-/// call from `spawn_blocking`, never on the async runtime (FR-C8).
+/// inside a `long_edge_px` square, preserving aspect ratio — never
+/// upscaling: a source smaller than the requested size keeps its own
+/// dimensions, so the 1280 px lightbox of a 512 px source is 512 px.
+/// CPU work: call from `spawn_blocking`, never on the async runtime
+/// (FR-C8).
 pub fn generate_thumbnail_png(bytes: &[u8], long_edge_px: u32) -> AppResult<Vec<u8>> {
     // `with_guessed_format` returns `io::Result` (not `ImageResult`),
     // so its error converts through `From<std::io::Error>` instead of
@@ -421,6 +454,10 @@ pub fn generate_thumbnail_png(bytes: &[u8], long_edge_px: u32) -> AppResult<Vec<
     let (width, height) = reader.into_dimensions().map_err(map_image_error)?;
     check_thumbnail_limits(width, height)?;
     let image = image::load_from_memory(bytes).map_err(map_image_error)?;
+    // `DynamicImage::thumbnail` upscales a smaller source to the
+    // requested size; cap the request at the source's own long edge
+    // so a small source is never enlarged.
+    let long_edge_px = long_edge_px.min(width.max(height));
     let thumbnail = image.thumbnail(long_edge_px, long_edge_px);
     let mut buf = Cursor::new(Vec::new());
     thumbnail
@@ -607,6 +644,71 @@ mod tests {
                 "duration {duration} should be ~1s"
             );
         }
+    }
+
+    #[test]
+    fn mime_alias_spellings_do_not_flag_a_mismatch() {
+        // WAV: `infer` reports `audio/x-wav`, `mime_guess` reports
+        // `audio/wav` for `.wav` — same format, no mismatch.
+        let wav = test_wav_bytes();
+        let detection = detect(&wav, "song.wav");
+        assert_eq!(detection.category, FileCategory::Audio);
+        assert!(!detection.mime_mismatch);
+
+        // FLAC: `audio/x-flac` (magic) vs `audio/flac` (extension).
+        let mut flac = b"fLaC".to_vec();
+        flac.extend(std::iter::repeat_n(0u8, 64));
+        let detection = detect(&flac, "song.flac");
+        assert_eq!(detection.detected_mime.as_deref(), Some("audio/x-flac"));
+        assert_eq!(detection.category, FileCategory::Audio);
+        assert!(!detection.mime_mismatch);
+
+        // AIFF: `audio/x-aiff` (magic) vs `audio/aiff` (extension).
+        let mut aiff = b"FORM".to_vec();
+        aiff.extend_from_slice(&[0, 0, 0, 0]);
+        aiff.extend_from_slice(b"AIFF");
+        aiff.extend(std::iter::repeat_n(0u8, 64));
+        let detection = detect(&aiff, "song.aiff");
+        assert_eq!(detection.detected_mime.as_deref(), Some("audio/x-aiff"));
+        assert_eq!(detection.category, FileCategory::Audio);
+        assert!(!detection.mime_mismatch);
+
+        // A real disagreement still flags: ZIP bytes named `.jpg`.
+        let detection = detect(&ZIP_MAGIC, "photo.jpg");
+        assert_eq!(detection.detected_mime.as_deref(), Some("application/zip"));
+        assert_eq!(detection.category, FileCategory::Other);
+        assert!(detection.mime_mismatch);
+    }
+
+    #[test]
+    fn thumbnails_never_upscale_a_smaller_source() {
+        // A 512x384 source: the 256 px grid scales down, the 1280 px
+        // lightbox keeps the source size.
+        let mut pixels = Vec::new();
+        for y in 0..384 {
+            for x in 0..512 {
+                pixels.push((x % 256) as u8);
+                pixels.push((y % 256) as u8);
+                pixels.push(128u8);
+            }
+        }
+        let image =
+            image::RgbImage::from_raw(512, 384, pixels).expect("fixture pixels must form an image");
+        let dynamic = image::DynamicImage::ImageRgb8(image);
+        let mut buf = Cursor::new(Vec::new());
+        dynamic
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .expect("fixture PNG must encode");
+        let png = buf.into_inner();
+
+        let grid = generate_thumbnail_png(&png, THUMBNAIL_GRID_PX).expect("grid thumbnail");
+        let decoded = image::load_from_memory(&grid).expect("grid decodes");
+        assert_eq!((decoded.width(), decoded.height()), (256, 192));
+
+        let lightbox =
+            generate_thumbnail_png(&png, THUMBNAIL_LIGHTBOX_PX).expect("lightbox thumbnail");
+        let decoded = image::load_from_memory(&lightbox).expect("lightbox decodes");
+        assert_eq!((decoded.width(), decoded.height()), (512, 384));
     }
 
     #[test]

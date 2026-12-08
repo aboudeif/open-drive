@@ -25,6 +25,17 @@ pub const SEARCH_DEBOUNCE_MS: u64 = 300;
 /// Minimum search-query length in characters before a request is sent.
 pub const SEARCH_MIN_CHARS: usize = 1;
 
+/// Delay in milliseconds between automatic re-runs of an active search
+/// while background text extraction may still be catching up (doc 02
+/// FR-Q2: content search needs the extraction job; the UI re-queries
+/// instead of leaving a stale name-only list on screen).
+pub const SEARCH_CONTENT_REFRESH_INTERVAL_MS: u64 = 5000;
+
+/// Maximum automatic re-runs of an active search. Bounded so a search
+/// page left open does not poll forever; with the interval above this
+/// covers the 60 s window the content-search flow waits in.
+pub const SEARCH_CONTENT_REFRESH_MAX_ATTEMPTS: u32 = 12;
+
 /// Maximum characters in a comment body (MIRROR of core
 /// `COMMENT_MAX_CHARS`, doc 02 D5 approved: 2000).
 pub const COMMENT_MAX_CHARS: usize = 2000;

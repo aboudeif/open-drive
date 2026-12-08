@@ -87,7 +87,10 @@ pub fn MusicPlayer(tracks: RwSignal<Vec<FileItem>>) -> impl IntoView {
                                         when=move || can_play
                                         fallback=move || view! {
                                             <p class="hint">{move || tr("music.cannot_play")}</p>
-                                            <a class="btn" href=download_href.clone() download data-testid="music-download-fallback">
+                                            // No test id here: the track row already
+                                            // carries `music-download-fallback`, and
+                                            // the id must stay unique on the page.
+                                            <a class="btn" href=download_href.clone() download>
                                                 {move || tr("music.download_instead")}
                                             </a>
                                         }
@@ -111,6 +114,16 @@ pub fn MusicPlayer(tracks: RwSignal<Vec<FileItem>>) -> impl IntoView {
     }
 }
 
+/// Whether the browser can decode `mime`, probed with
+/// `canPlayType()` on a fresh element (an empty answer means "cannot
+/// play", doc 02 FR-D5). Used per row so an unplayable format shows
+/// its download fallback without being selected first.
+fn browser_can_play(mime: &str) -> bool {
+    web_sys::HtmlAudioElement::new()
+        .map(|probe| !probe.can_play_type(mime).is_empty())
+        .unwrap_or(false)
+}
+
 /// One track row; selecting it loads it into the player.
 #[component]
 fn TrackRow(track: FileItem, selected: RwSignal<Option<String>>) -> impl IntoView {
@@ -123,6 +136,11 @@ fn TrackRow(track: FileItem, selected: RwSignal<Option<String>>) -> impl IntoVie
     let album = track.album.clone().unwrap_or_default();
     let size = format_size(track.size_bytes);
     let title = track.track_title();
+    // The row's own download fallback for formats the browser cannot
+    // decode (FR-D5): it lives in the row so it is visible without
+    // selecting the track first.
+    let playable = browser_can_play(&track.mime());
+    let download_href = track.content_url("original");
     view! {
         <tr class:selected=is_selected data-testid="track-row">
             <td>{title}</td>
@@ -134,6 +152,11 @@ fn TrackRow(track: FileItem, selected: RwSignal<Option<String>>) -> impl IntoVie
                 <button type="button" class="btn" data-testid="track-play" on:click=select>
                     {move || tr("music.play")}
                 </button>
+                <Show when=move || !playable fallback=|| view! { <></> }>
+                    <a class="btn" href=download_href download data-testid="music-download-fallback">
+                        {move || tr("music.download_instead")}
+                    </a>
+                </Show>
             </td>
         </tr>
     }

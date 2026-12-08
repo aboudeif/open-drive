@@ -176,7 +176,23 @@ fn CommentThread(
     let thread_id_for_resolve = thread.id.clone();
     let file_id_for_resolve = file_id.clone();
     let thread_for_replies = thread.clone();
-    let is_resolved = thread.resolved;
+    // The thread's `resolved` flag must be read from the shared
+    // `comments` signal on every render, not snapshotted from the
+    // `thread` prop: `<For>` reuses this component for a thread id
+    // across reloads, so a snapshot taken at creation never reflects
+    // a later resolve/reopen (the reopen button never appeared and
+    // the reply toggle never disappeared).
+    let is_resolved_initial = thread.resolved;
+    let thread_id_for_resolved = RwSignal::new(thread.id.clone());
+    let is_resolved = move || {
+        let id = thread_id_for_resolved.get();
+        comments
+            .get()
+            .into_iter()
+            .find(|comment| comment.id == id)
+            .map(|comment| comment.resolved)
+            .unwrap_or(is_resolved_initial)
+    };
     let thread_for_view = thread.clone();
 
     // `Callback` (Copy, `Send + Sync`) for the same reason as the
@@ -232,9 +248,10 @@ fn CommentThread(
             .collect::<Vec<Comment>>()
     };
     view! {
-        <li class="comment-thread" class:resolved=is_resolved data-testid="comment-thread">
+        <li class="comment-thread" class:resolved=move || is_resolved() data-testid="comment-thread">
             <CommentRow
                 comment=thread_for_view
+                comments=comments
                 my_id=my_id.clone()
                 file_id=file_id.clone()
                 unread_ids=unread_ids
@@ -245,6 +262,7 @@ fn CommentThread(
                     <li>
                         <CommentRow
                             comment=reply
+                            comments=comments
                             my_id=my_id.clone()
                             file_id=file_id.clone()
                             unread_ids=unread_ids
@@ -253,7 +271,7 @@ fn CommentThread(
                     </li>
                 </For>
             </ul>
-            <Show when=move || !is_resolved fallback=|| view! { <p class="hint">{move || tr("comments.resolved")}</p> }>
+            <Show when=move || !is_resolved() fallback=|| view! { <p class="hint">{move || tr("comments.resolved")}</p> }>
                 <button
                     type="button"
                     class="btn"
@@ -267,7 +285,7 @@ fn CommentThread(
                     on:click=move |_| resolve_action.run("resolve")
                 >{move || tr("comments.resolve")}</button>
             </Show>
-            <Show when=move || is_resolved fallback=|| view! { <></> }>
+            <Show when=move || is_resolved() fallback=|| view! { <></> }>
                 <button
                     type="button"
                     class="btn"
@@ -303,6 +321,7 @@ fn CommentThread(
 #[component]
 fn CommentRow(
     comment: Comment,
+    comments: RwSignal<Vec<Comment>>,
     my_id: Option<String>,
     file_id: String,
     unread_ids: RwSignal<Vec<String>>,
@@ -312,7 +331,42 @@ fn CommentRow(
     let edit_body: RwSignal<String> = RwSignal::new(comment.body.clone().unwrap_or_default());
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let is_author = my_id.as_deref() == Some(comment.author_id.as_str());
-    let is_deleted = comment.deleted;
+    // The row's display state (body, deleted flag, edited flag) must
+    // be read from the shared `comments` signal on every render, not
+    // snapshotted from the `comment` prop: `<For>` reuses this row for
+    // a comment id across reloads, so a snapshot taken at creation
+    // never reflects a later edit or delete.
+    let is_deleted_initial = comment.deleted;
+    let was_edited_initial = comment.edited_at.is_some();
+    let body_initial = RwSignal::new(comment.body.clone().unwrap_or_default());
+    let comment_id_for_current = RwSignal::new(comment.id.clone());
+    let current_body = move || {
+        let id = comment_id_for_current.get();
+        comments
+            .get()
+            .into_iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.body)
+            .unwrap_or_else(|| body_initial.get())
+    };
+    let current_deleted = move || {
+        let id = comment_id_for_current.get();
+        comments
+            .get()
+            .into_iter()
+            .find(|item| item.id == id)
+            .map(|item| item.deleted)
+            .unwrap_or(is_deleted_initial)
+    };
+    let current_edited = move || {
+        let id = comment_id_for_current.get();
+        comments
+            .get()
+            .into_iter()
+            .find(|item| item.id == id)
+            .map(|item| item.edited_at.is_some())
+            .unwrap_or(was_edited_initial)
+    };
     // Read once at render: `unread_ids` is set just before the comments
     // that render this row, and a reload re-creates the row.
     let is_unread = unread_ids.get().contains(&comment.id);
@@ -323,8 +377,6 @@ fn CommentRow(
     // Precomputed display values: the view's `move` closures each take
     // their own copy, so none of them moves the `comment` itself.
     let created_at = crate::format::format_timestamp_ms(comment.created_at);
-    let was_edited = comment.edited_at.is_some();
-    let body = comment.body.clone().unwrap_or_default();
     let comment_id_for_edit = comment.id.clone();
     let comment_id_for_delete = comment.id.clone();
     let file_id_for_edit = file_id.clone();
@@ -368,7 +420,7 @@ fn CommentRow(
             <p class="comment-meta">
                 <span>{author}</span>
                 <span>{created_at}</span>
-                <Show when=move || was_edited fallback=|| view! { <></> }>
+                <Show when=move || current_edited() fallback=|| view! { <></> }>
                     <span>{move || tr("comments.edited")}</span>
                 </Show>
                 <Show when=move || is_unread fallback=|| view! { <></> }>
@@ -376,21 +428,19 @@ fn CommentRow(
                 </Show>
             </p>
             <Show
-                when=move || is_deleted
-                fallback={
-                    // Fresh clone per render: the fallback closure must
-                    // stay `Fn`, so it cannot move the row's `body` out
-                    // of the view's children closure.
-                    let body = body.clone();
-                    move || view! {
-                        <Show
-                            when=move || editing.get()
-                            fallback={
-                                let body = body.clone();
-                                move || view! { <p class="comment-body">{body.clone()}</p> }
-                            }
-                        >
-                            <label class="form-field">
+                when=move || current_deleted()
+                fallback=move || view! {
+                    <Show
+                        when=move || editing.get()
+                        fallback=move || view! { <p class="comment-body">{current_body}</p> }
+                    >
+                        // The current body stays visible above the edit
+                        // form: without it the row's text disappears
+                        // while editing (a textarea's value is not text
+                        // content), so the row can no longer be found
+                        // by its text.
+                        <p class="comment-body">{current_body}</p>
+                        <label class="form-field">
                                 <span>{move || tr("comments.edit")}</span>
                                 <textarea
                                     data-testid="comment-edit-input"
@@ -407,12 +457,11 @@ fn CommentRow(
                             </button>
                         </Show>
                     }
-                }
-            >
+                >
                 <p class="comment-deleted" data-testid="comment-deleted">{move || tr("comments.deleted")}</p>
             </Show>
-            <Show when=move || is_author && !is_deleted fallback=|| view! { <></> }>
-                <button type="button" class="btn" data-testid="comment-edit" on:click=move |_| editing.set(true)>
+            <Show when=move || is_author && !current_deleted() fallback=|| view! { <></> }>
+                <button type="button" class="btn" data-testid="comment-edit" on:click=move |_| { edit_body.set(current_body()); editing.set(true); }>
                     {move || tr("comments.edit")}
                 </button>
                 <button type="button" class="btn btn-danger" data-testid="comment-delete" on:click=move |_| delete.run(())>

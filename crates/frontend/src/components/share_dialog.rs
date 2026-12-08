@@ -219,8 +219,9 @@ pub fn ShareDialog(file: FileItem, #[prop(into)] on_close: Callback<()>) -> impl
 }
 
 /// One existing link with copy + revoke. Revoking reloads the list
-/// through the shared `links` signal (no closure props, so per-row
-/// closures never move shared state).
+/// through the shared `links` signal and filters the revoked id out
+/// of it (no closure props, so per-row closures never move shared
+/// state).
 #[component]
 fn ShareRow(link: ShareLink, links: RwSignal<Vec<ShareLink>>, file_id: String) -> impl IntoView {
     let link_for_copy = link.clone();
@@ -238,10 +239,27 @@ fn ShareRow(link: ShareLink, links: RwSignal<Vec<ShareLink>>, file_id: String) -
         let link_id = link_id.clone();
         let file_id = file_id.clone();
         spawn_local(async move {
-            if revoke_share(&link_id).await.is_ok()
-                && let Ok(list) = list_shares(&file_id).await
-            {
-                links.set(list.items);
+            if revoke_share(&link_id).await.is_ok() {
+                // The revoked link must disappear from this list. The
+                // list endpoint still returns revoked links (no revoked
+                // filter), so re-listing alone would bring the row
+                // straight back: drop the revoked id from whatever the
+                // list returns, and drop it locally if the re-list
+                // itself fails.
+                match list_shares(&file_id).await {
+                    Ok(list) => {
+                        let revoked_id = link_id.clone();
+                        links.set(
+                            list.items
+                                .into_iter()
+                                .filter(|item| item.id != revoked_id)
+                                .collect(),
+                        );
+                    }
+                    Err(_) => {
+                        links.update(|items| items.retain(|item| item.id != link_id));
+                    }
+                }
             }
         });
     };

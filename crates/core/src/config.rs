@@ -207,6 +207,29 @@ pub const GENERIC_COMPRESS_MIN_BYTES: u64 = 1024;
 /// extension fallback (`mime_guess`) — FR-D2.
 pub const MEDIA_SNIFF_BYTES: usize = 8192;
 
+/// MIME spellings that name the same format (FR-D2). Magic detection
+/// (`infer`) and extension lookup (`mime_guess`) disagree on the
+/// spelling for a few formats: `infer` reports the legacy `x-` form
+/// while `mime_guess` reports the registered form, so a plain string
+/// comparison would flag an honest file as a mismatch. Each group
+/// lists equivalent spellings; the first entry is the canonical form.
+/// Verified against `infer` 0.22's type table and the mime-db spellings
+/// `mime_guess` returns: WAV (`audio/x-wav` vs `audio/wav`), FLAC
+/// (`audio/x-flac` vs `audio/flac`), AIFF (`audio/x-aiff` vs
+/// `audio/aiff`), M4A (`audio/m4a` vs `audio/mp4`). The MP3 row is
+/// defensive: both libraries currently emit `audio/mpeg` for `.mp3`,
+/// but `audio/mp3` is a spelling seen in the wild. MP3 and SVG
+/// (`image/svg+xml` from both libraries) were checked and need no row
+/// beyond this one — `infer` has no SVG matcher, so an SVG is
+/// classified by extension alone and never mismatches.
+pub const MIME_ALIASES: &[&[&str]] = &[
+    &["audio/wav", "audio/x-wav"],
+    &["audio/flac", "audio/x-flac"],
+    &["audio/aiff", "audio/x-aiff"],
+    &["audio/mp4", "audio/m4a"],
+    &["audio/mpeg", "audio/mp3"],
+];
+
 /// Directory under the blob root holding derived thumbnails
 /// (`<blob_root>/thumbnails/<file_id>/<size>.png`, FR-D4).
 pub const THUMBNAIL_DIR_NAME: &str = "thumbnails";

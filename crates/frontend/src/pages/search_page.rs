@@ -9,8 +9,18 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{ApiError, SearchResult, search, sleep_ms};
-use crate::constants::SEARCH_DEBOUNCE_MS;
+use crate::constants::{
+    SEARCH_CONTENT_REFRESH_INTERVAL_MS, SEARCH_CONTENT_REFRESH_MAX_ATTEMPTS, SEARCH_DEBOUNCE_MS,
+};
 use crate::i18n::{tr, tr_params};
+
+/// A query is searchable when it contains at least one alphanumeric
+/// character. Punctuation-only input has no FTS terms and the server
+/// rejects it with `search.empty_query` (doc 02 FR-Q3); the UI shows
+/// an empty result instead of surfacing that as an error.
+fn has_searchable_text(query: &str) -> bool {
+    query.chars().any(|ch| ch.is_alphanumeric())
+}
 
 /// Search page.
 #[component]
@@ -48,6 +58,25 @@ pub fn SearchPage() -> impl IntoView {
         },
     );
 
+    // Re-run the current query on a bounded schedule after it first
+    // fires: the text-extraction job runs in the background, so a
+    // content match may only exist seconds after the upload. Without a
+    // re-query the page keeps its first (name-only) result forever and
+    // a content match never appears. The loop stops early when the
+    // query changes, and it never schedules further refreshes itself,
+    // so re-runs cannot fan out.
+    let schedule_content_refresh = move |query_text: String| {
+        spawn_local(async move {
+            for _ in 0..SEARCH_CONTENT_REFRESH_MAX_ATTEMPTS {
+                sleep_ms(SEARCH_CONTENT_REFRESH_INTERVAL_MS).await;
+                if query.get_untracked() != query_text {
+                    break;
+                }
+                run_search.run((query_text.clone(), None, true));
+            }
+        });
+    };
+
     let on_input = move |ev: leptos::ev::Event| {
         let value = event_target_value(&ev);
         query.set(value.clone());
@@ -56,12 +85,25 @@ pub fn SearchPage() -> impl IntoView {
         generation.set(my_generation);
         spawn_local(async move {
             sleep_ms(SEARCH_DEBOUNCE_MS).await;
-            if generation.get_untracked() == my_generation
-                && !value.trim().is_empty()
-                && value.chars().count() >= crate::constants::SEARCH_MIN_CHARS
-            {
-                run_search.run((value, None, true));
+            if generation.get_untracked() != my_generation {
+                return;
             }
+            if value.trim().is_empty() || value.chars().count() < crate::constants::SEARCH_MIN_CHARS
+            {
+                return;
+            }
+            if !has_searchable_text(&value) {
+                // Punctuation-only: no FTS terms exist, so no request
+                // is sent; the page shows an empty result, never an
+                // error banner (doc 02 FR-Q3).
+                results.set(Vec::new());
+                next_token.set(None);
+                searched.set(true);
+                error.set(None);
+                return;
+            }
+            run_search.run((value.clone(), None, true));
+            schedule_content_refresh(value);
         });
     };
 

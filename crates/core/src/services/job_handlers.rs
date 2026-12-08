@@ -347,13 +347,28 @@ async fn handle_thumbnails(payload: Value, ctx: &JobCtx) -> AppResult<()> {
         return Ok(());
     }
     let timeout = Duration::from_secs(JOB_TIMEOUT_SECS_DEFAULT);
-    let thumbnails =
-        tokio::time::timeout(timeout, run_blocking(move || generate_thumbnails(&bytes)))
-            .await
-            .map_err(|_| {
-                tracing::error!(file_id = %file.id, "thumbnails job timed out");
-                AppError::Internal
-            })??;
+    // A generation failure here is permanent, not retryable: the bytes
+    // reached the decoder only when classification called them an
+    // image, so a decode failure (or a decompression-bomb rejection)
+    // means the file has no usable thumbnails — retrying three times
+    // cannot change that. Log it and succeed without thumbnails; only
+    // a timeout stays `Internal` (transient, worth retrying).
+    let thumbnails = match tokio::time::timeout(
+        timeout,
+        run_blocking(move || generate_thumbnails(&bytes)),
+    )
+    .await
+    {
+        Ok(Ok(thumbnails)) => thumbnails,
+        Ok(Err(err)) => {
+            tracing::warn!(file_id = %file.id, error = %err, "thumbnails job: image undecodable, skipping thumbnails");
+            return Ok(());
+        }
+        Err(_) => {
+            tracing::error!(file_id = %file.id, "thumbnails job timed out");
+            return Err(AppError::Internal);
+        }
+    };
     for (size_px, png_bytes) in thumbnails {
         store.put(&file.id, size_px, &png_bytes).await?;
     }

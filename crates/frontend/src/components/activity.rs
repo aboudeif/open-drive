@@ -184,6 +184,7 @@ fn ActivityChip(category_name: &'static str, category: RwSignal<Option<String>>)
             class="chip"
             class:chip-active=move || category.get().as_deref() == Some(category_name)
             aria-pressed=move || (category.get().as_deref() == Some(category_name)).to_string()
+            data-testid=format!("activity-filter-{category_name}")
             on:click=set
         >{move || tr(&format!("activity.category_{category_name}"))}</button>
     }
@@ -209,7 +210,7 @@ fn group_events(events: &[ActivityEvent]) -> Vec<(String, Vec<ActivityEvent>)> {
 #[component]
 fn ActivityGroups(events: RwSignal<Vec<ActivityEvent>>, locale: RwSignal<Locale>) -> impl IntoView {
     view! {
-        <div class="timeline">
+        <div class="timeline" data-testid="activity-list">
             <For each=move || group_events(&events.get()) key=|group| group.0.clone() let:group>
                 <section class="timeline-day">
                     <h3>{group.0.clone()}</h3>
@@ -222,7 +223,7 @@ fn ActivityGroups(events: RwSignal<Vec<ActivityEvent>>, locale: RwSignal<Locale>
                             key=|event| event.seq
                             let:event
                         >
-                            <li class="timeline-row" data-testid="activity-row">
+                            <li class="timeline-row" data-testid="activity-event">
                                 <span class="timeline-actor">
                                     {event.actor_label.clone().unwrap_or_default()}
                                 </span>

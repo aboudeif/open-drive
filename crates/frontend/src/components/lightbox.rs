@@ -181,13 +181,14 @@ pub fn Lightbox(
                 aria-modal="true"
                 aria-label=move || tr("images.lightbox_title")
                 tabindex="-1"
+                data-testid="lightbox"
                 on:click=move |ev| ev.stop_propagation()
                 on:keydown=on_keydown
                 on:touchstart=on_touch_start
                 on:touchend=on_touch_end
             >
                 <div class="lightbox-bar">
-                    <span aria-live="polite">
+                    <span aria-live="polite" data-testid="lightbox-counter">
                         {move || tr_params(
                             "images.lightbox_counter",
                             &[

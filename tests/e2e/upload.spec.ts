@@ -10,6 +10,7 @@
 //   test uploads a 105 MiB file; it needs the loopback server and a
 //   generous timeout.
 import { expect, test } from '@playwright/test';
+import { writeFile } from 'node:fs/promises';
 import { loginAsNewUser } from './helpers/auth';
 import { loginViaApi, registerViaApi, uploadViaApi } from './helpers/api';
 
@@ -109,22 +110,26 @@ test('tus upload in the UI resumes after an aborted chunk', async ({ page }) => 
 
   const big = Buffer.alloc(TUS_TEST_SIZE_BYTES, 0x61);
   expect(big.length).toBeGreaterThan(SMALL_UPLOAD_MAX_BYTES);
-  await page
-    .getByTestId('file-input')
-    .setInputFiles({ name: 'big-resume.bin', mimeType: 'application/octet-stream', buffer: big });
+  // Playwright refuses a buffer over 50 MiB in setInputFiles, so the
+  // bytes live in a temp file and only its path is handed over.
+  const bigPath = test.info().outputPath('big-resume.bin');
+  await writeFile(bigPath, big);
+  await page.getByTestId('file-input').setInputFiles(bigPath);
   await expect.poll(() => aborted, { timeout: 30_000 }).toBe(true);
   await expect(page.getByTestId('file-row').filter({ hasText: 'big-resume.bin' })).toBeVisible({
     timeout: 120_000,
   });
 });
 
-test('the same file uploaded twice is listed once per upload (dedup is server-side)', async ({
+test('the same file uploaded twice creates a new version of one row (dedup is server-side)', async ({
   page,
 }) => {
   await loginAsNewUser(page);
   const first = await uploadViaApi(page.request, 'twice.txt', Buffer.from('same content'));
   const second = await uploadViaApi(page.request, 'twice.txt', Buffer.from('same content'));
-  expect(first.id).not.toBe(second.id);
+  // FR-V1: an overwrite creates a new version of the SAME file row,
+  // never a second row; the blob is deduped server-side.
+  expect(second.id).toBe(first.id);
   await page.goto('/files');
-  await expect(page.getByTestId('file-row').filter({ hasText: 'twice.txt' })).toHaveCount(2);
+  await expect(page.getByTestId('file-row').filter({ hasText: 'twice.txt' })).toHaveCount(1);
 });
