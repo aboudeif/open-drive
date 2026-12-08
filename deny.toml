@@ -1,0 +1,60 @@
+# cargo-deny configuration (Stream 1 choice, see COMPLIANCE.md).
+# Licences: allow the permissive set used by the Rust ecosystem; forbid
+# copyleft (GPL/LGPL/AGPL) outright — this project is Apache-2.0 and must
+# stay embeddable without copyleft obligations. In particular this forbids
+# tree_magic (GPL magic database) and MinIO-adjacent AGPL code.
+[licenses]
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-DFS-2016",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "OpenSSL",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+    "BlueOak-1.0.0",
+    "BSL-1.0",
+]
+deny = [
+    "GPL-1.0",
+    "GPL-2.0",
+    "GPL-3.0",
+    "LGPL-2.0",
+    "LGPL-2.1",
+    "LGPL-3.0",
+    "AGPL-1.0",
+    "AGPL-3.0",
+]
+copyleft = "deny"
+default = "deny"
+# Crates whose licence text cargo-deny cannot classify automatically.
+# Keep this list empty and fix it only with an explicit, recorded reason.
+exceptions = []
+
+[bans]
+# No crate is banned by name today; the licence rules above are the gate.
+# Add entries here only with a recorded reason in COMPLIANCE.md.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+unmaintained = "warn"
+unsound = "warn"
+vulnerability = "deny"
+ignore = []

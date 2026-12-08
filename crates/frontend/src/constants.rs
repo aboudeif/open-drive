@@ -1,0 +1,171 @@
+//! Frontend constants (doc 02 NFR-C1, NFR-C4).
+//!
+//! Every numeric value the UI uses lives here, named, with units.
+//! Values that mirror the server config (`crates/core/src/config.rs`)
+//! are marked MIRROR: the server remains authoritative and enforces them;
+//! the frontend copy is a UX-only hint (validation ranges, thumbnail URL
+//! parameters, the multipart-vs-tus routing threshold). There is no
+//! `GET /v1/config` endpoint to read them from (see NEED N1 in
+//! `crates/frontend/README.md`); until one exists the mirror is the only
+//! way to keep the UI from hardcoding literals in components.
+//! A bare numeric literal in a component is a §6 violation.
+
+/// API base path, relative to the same origin (NFR-C3: no hardcoded host).
+/// The server serves the UI and the API from one origin (doc 03 §1).
+pub const API_BASE: &str = "/v1";
+
+/// Default page size for cursor-paginated listings (MIRROR of core
+/// `PAGE_SIZE_DEFAULT`, doc 02 FR-F8).
+pub const PAGE_SIZE_DEFAULT: u32 = 100;
+
+/// Maximum page size for cursor-paginated listings (MIRROR of core
+/// `PAGE_SIZE_MAX`, doc 02 FR-F8).
+pub const PAGE_SIZE_MAX: u32 = 1000;
+
+/// Debounce delay in milliseconds before a search keystroke triggers a
+/// `GET /v1/search` request.
+pub const SEARCH_DEBOUNCE_MS: u64 = 300;
+
+/// Minimum search-query length in characters before a request is sent.
+pub const SEARCH_MIN_CHARS: usize = 1;
+
+/// Maximum characters in a comment body (MIRROR of core
+/// `COMMENT_MAX_CHARS`, doc 02 D5 approved: 2000).
+pub const COMMENT_MAX_CHARS: usize = 2000;
+
+/// Maximum file/folder name length in characters (MIRROR of core
+/// `MAX_NAME_CHARS`, doc 02 FR-F1).
+pub const MAX_NAME_CHARS: usize = 255;
+
+/// Minimum password length in characters (MIRROR of core
+/// `PASSWORD_MIN_CHARS`, doc 02 FR-A1).
+pub const PASSWORD_MIN_CHARS: usize = 8;
+
+/// Maximum password length in characters (MIRROR of core
+/// `PASSWORD_MAX_CHARS`).
+pub const PASSWORD_MAX_CHARS: usize = 128;
+
+/// Small-file (single-request multipart) upload cap in bytes (MIRROR of
+/// core `SMALL_UPLOAD_MAX_BYTES`, doc 02 FR-F2). Files at or below this
+/// size use multipart; larger files use tus. The server enforces the cap
+/// (413); a 413 from multipart falls back to tus.
+pub const SMALL_UPLOAD_MAX_BYTES: u64 = 100 * 1024 * 1024;
+
+/// tus chunk size in bytes for `PATCH` requests (8 MiB). One chunk is held
+/// in memory at a time (doc 02 NFR-P2).
+pub const TUS_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum tus attempts per chunk (creation + each `PATCH`) before the
+/// upload is reported failed. Retries re-read the offset with `HEAD`
+/// first, so a retried chunk never double-writes.
+pub const TUS_MAX_ATTEMPTS: u32 = 5;
+
+/// Base delay in milliseconds for tus retry backoff (exponential).
+pub const TUS_RETRY_BASE_DELAY_MS: u64 = 1000;
+
+/// Ceiling in milliseconds for tus retry backoff.
+pub const TUS_RETRY_MAX_DELAY_MS: u64 = 30_000;
+
+/// Delay in milliseconds between polls while waiting for a finished tus
+/// upload to be promoted to a durable file.
+pub const TUS_COMPLETION_POLL_INTERVAL_MS: u64 = 500;
+
+/// Maximum completion polls before giving up waiting for promotion.
+pub const TUS_COMPLETION_POLL_ATTEMPTS: u32 = 20;
+
+/// Thumbnail width/height in pixels for the grid view (MIRROR of core
+/// `THUMBNAIL_GRID_PX`, doc 02 FR-D4).
+pub const THUMBNAIL_GRID_PX: u32 = 256;
+
+/// Thumbnail width/height in pixels for the lightbox view (MIRROR of core
+/// `THUMBNAIL_LIGHTBOX_PX`, doc 02 FR-D4). The lightbox image is a
+/// separate, larger image than the grid thumbnail (doc 02 FR-D3).
+pub const THUMBNAIL_LIGHTBOX_PX: u32 = 1280;
+
+/// Minimum horizontal swipe distance in pixels that moves the lightbox
+/// to the previous/next image (doc 02 FR-D3).
+pub const LIGHTBOX_SWIPE_THRESHOLD_PX: i32 = 50;
+
+/// JPEG quality slider minimum (MIRROR of core `JPEG_QUALITY_MIN`,
+/// doc 02 FR-C6).
+pub const JPEG_QUALITY_MIN: u8 = 60;
+
+/// JPEG quality default, Balanced preset (MIRROR of core
+/// `JPEG_QUALITY_DEFAULT`, doc 02 FR-C2).
+pub const JPEG_QUALITY_DEFAULT: u8 = 85;
+
+/// JPEG quality slider maximum (MIRROR of core `JPEG_QUALITY_MAX`,
+/// doc 02 FR-C6).
+pub const JPEG_QUALITY_MAX: u8 = 95;
+
+/// JPEG quality range for the Maximum preset (MIRROR of core
+/// `JPEG_QUALITY_MAXIMUM_MIN` / `JPEG_QUALITY_MAXIMUM_MAX`, doc 02 FR-C4).
+pub const JPEG_QUALITY_MAXIMUM_MIN: u8 = 75;
+/// JPEG quality range for the Maximum preset (MIRROR, doc 02 FR-C4).
+pub const JPEG_QUALITY_MAXIMUM_MAX: u8 = 80;
+
+/// PNG optimisation level minimum (MIRROR of core `PNG_OPTIMIZATION_MIN`,
+/// doc 02 FR-C6).
+pub const PNG_LEVEL_MIN: u8 = 0;
+
+/// PNG optimisation level default (MIRROR of core
+/// `PNG_OPTIMIZATION_DEFAULT`, doc 02 FR-C2).
+pub const PNG_LEVEL_DEFAULT: u8 = 2;
+
+/// PNG optimisation level maximum (MIRROR of core `PNG_OPTIMIZATION_MAX`,
+/// doc 02 FR-C6).
+pub const PNG_LEVEL_MAX: u8 = 6;
+
+/// PNG optimisation level for the Maximum preset (MIRROR of core
+/// `PNG_OPTIMIZATION_MAXIMUM`, doc 02 FR-C4).
+pub const PNG_LEVEL_MAXIMUM: u8 = 4;
+
+/// localStorage key for the persisted UI locale (not user-facing copy).
+pub const LOCALE_STORAGE_KEY: &str = "open-drive-locale";
+
+/// localStorage key for the persisted UI language name (unused; the locale
+/// code in [`LOCALE_STORAGE_KEY`] is the single source of truth).
+/// Kept out on purpose: one key, one home (NFR-C4).
+
+/// Bytes per kibibyte, used by human-readable size formatting.
+pub const BYTES_PER_KIB: u64 = 1024;
+
+/// Bytes per mebibyte, used by human-readable size formatting.
+pub const BYTES_PER_MIB: u64 = 1024 * 1024;
+
+/// Bytes per gibibyte, used by human-readable size formatting.
+pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
+
+/// Seconds per minute, used by track-duration formatting.
+pub const SECONDS_PER_MINUTE: u64 = 60;
+
+/// Milliseconds in one day (unit conversion, not a business value).
+pub const MILLIS_PER_DAY: i64 = 86_400_000;
+
+/// Scale for the random part of a client-generated idempotency key
+/// (see `tus.rs`): a uniform integer in `[0, 1_000_000_000)`.
+pub const IDEMPOTENCY_RANDOM_SCALE: f64 = 1_000_000_000.0;
+
+/// CSS selector for focusable elements inside a dialog, used by the
+/// lightbox focus trap (doc 02 FR-D3 / NFR-I1).
+pub const FOCUSABLE_SELECTOR: &str =
+    "button, [href], input, select, textarea, [tabindex]:not([tabindex=\"-1\"])";
+
+/// Event categories for the Activity page filter chips, mirroring
+/// `crates/core/data/event-catalogue.json` (NFR-C5: catalogue data, not
+/// inline logic). Order is the display order.
+pub const ACTIVITY_CATEGORIES: [&str; 7] = [
+    "admin",
+    "authentication",
+    "comment",
+    "file",
+    "organisation",
+    "sharing",
+    "system",
+];
+
+/// Share roles, in display order (doc 02 FR-S1).
+pub const SHARE_ROLES: [&str; 3] = ["viewer", "editor", "uploader"];
+
+/// Compression presets, in display order (doc 02 FR-C1).
+pub const COMPRESSION_PRESETS: [&str; 4] = ["off", "lossless", "balanced", "maximum"];

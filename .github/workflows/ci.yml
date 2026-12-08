@@ -1,0 +1,210 @@
+# Open Drive CI (Stream 1).
+#
+# Jobs: lockfile (generates Cargo.lock when absent — this VM has no cargo,
+# so the lockfile cannot be generated locally; see COMPLIANCE.md), fmt,
+# clippy, test, build, audit (cargo-audit report-only + cargo-deny hard
+# gate), frontend (trunk build), e2e (Playwright smoke test against the
+# real server). No `continue-on-error` except the cargo-audit step.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lockfile:
+    name: lockfile
+    runs-on: ubuntu-latest
+    # Needs write permission to commit a generated lockfile back.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A token is required to push the generated lockfile back.
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Generate Cargo.lock when absent or out of date
+        run: |
+          if [ ! -f Cargo.lock ] || ! cargo fetch --locked 2>/dev/null; then
+            echo "Cargo.lock missing or out of date; generating it."
+            cargo fetch
+            cargo generate-lockfile
+            if [ "${{ github.event_name }}" = "push" ]; then
+              git config user.name "github-actions[bot]"
+              git config user.email "github-actions[bot]@users.noreply.github.com"
+              git add Cargo.lock
+              git commit -m "chore: generate Cargo.lock" || echo "nothing to commit"
+              git push
+            else
+              echo "Pull request: lockfile generated but not committed back."
+              echo "Merge the generated Cargo.lock into the PR branch."
+            fi
+          else
+            echo "Cargo.lock is present and up to date."
+          fi
+
+  fmt:
+    name: fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install nasm + C compiler (mozjpeg-sys needs them)
+        run: sudo apt-get update && sudo apt-get install -y nasm gcc
+      - name: Fetch dependencies (locked once Cargo.lock exists)
+        run: |
+          if [ -f Cargo.lock ]; then cargo fetch --locked; else cargo fetch; fi
+      - name: Clippy (warnings denied)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install nasm + C compiler (mozjpeg-sys needs them)
+        run: sudo apt-get update && sudo apt-get install -y nasm gcc
+      - name: Fetch dependencies (locked once Cargo.lock exists)
+        run: |
+          if [ -f Cargo.lock ]; then cargo fetch --locked; else cargo fetch; fi
+      - name: Run tests
+        run: cargo test --workspace
+
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install nasm + C compiler (mozjpeg-sys needs them)
+        run: sudo apt-get update && sudo apt-get install -y nasm gcc
+      - name: Fetch dependencies (locked once Cargo.lock exists)
+        run: |
+          if [ -f Cargo.lock ]; then cargo fetch --locked; else cargo fetch; fi
+      - name: Release build
+        run: cargo build --workspace --release
+      - name: Upload server binary for the e2e job
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-drive-server
+          path: target/release/open-drive
+          if-no-files-found: error
+
+  audit:
+    name: audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install nasm + C compiler (mozjpeg-sys needs them)
+        run: sudo apt-get update && sudo apt-get install -y nasm gcc
+      - name: Fetch dependencies (locked once Cargo.lock exists)
+        run: |
+          if [ -f Cargo.lock ]; then cargo fetch --locked; else cargo fetch; fi
+      - uses: taiki-e/install-action@cargo-audit
+      - name: cargo audit (report-only)
+        run: cargo audit
+        continue-on-error: true
+      - uses: taiki-e/install-action@cargo-deny
+      - name: cargo deny check (licences + bans; hard gate)
+        run: cargo deny check
+
+  frontend:
+    name: frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install nasm + C compiler (mozjpeg-sys needs them)
+        run: sudo apt-get update && sudo apt-get install -y nasm gcc
+      - name: Fetch dependencies (locked once Cargo.lock exists)
+        run: |
+          if [ -f Cargo.lock ]; then cargo fetch --locked; else cargo fetch; fi
+      - name: Install trunk 0.22.2
+        run: cargo install trunk --version 0.22.2 --locked
+      - name: Build frontend
+        working-directory: crates/frontend
+        run: trunk build
+      - name: Upload frontend dist for the e2e job
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-drive-frontend-dist
+          path: crates/frontend/dist
+          if-no-files-found: error
+
+  e2e:
+    name: e2e
+    runs-on: ubuntu-latest
+    needs: [build, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Download server binary
+        uses: actions/download-artifact@v4
+        with:
+          name: open-drive-server
+          path: ./e2e-bin
+      - name: Download frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: open-drive-frontend-dist
+          path: ./e2e-dist
+      - name: Install Playwright + Chromium
+        working-directory: tests/e2e
+        run: |
+          npm install
+          npx playwright install --with-deps chromium
+      - name: Start server and run Playwright tests
+        run: |
+          chmod +x ./e2e-bin/open-drive
+          mkdir -p ./e2e-data
+          OPEN_DRIVE_PORT=3000 \
+          OPEN_DRIVE_DATABASE_URL="sqlite://./e2e-data/e2e.db" \
+          OPEN_DRIVE_BLOB_ROOT="./e2e-data/blobs" \
+          OPEN_DRIVE_STAGING_DIR="./e2e-data/staging" \
+          OPEN_DRIVE_FRONTEND_DIST_DIR="./e2e-dist" \
+          OPEN_DRIVE_SECRET_KEY="e2e-test-only-secret" \
+          ./e2e-bin/open-drive &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID" EXIT
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:3000/healthz
+          cd tests/e2e
+          npx playwright test

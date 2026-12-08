@@ -1,0 +1,51 @@
+[package]
+name = "open-drive-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared core library for Open Drive: config, errors, SQLite, blob store, hashing, auth helpers, jobs, audit"
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "open_drive_core"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+argon2.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+futures.workspace = true
+image.workspace = true
+imagesize.workspace = true
+infer.workspace = true
+jsonwebtoken.workspace = true
+kamadak-exif.workspace = true
+lofty.workspace = true
+mime_guess.workspace = true
+mozjpeg.workspace = true
+oxipng.workspace = true
+pdf-extract.workspace = true
+quick-xml.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zip.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }

@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "categories": {
+    "admin": [
+      "admin.user_created",
+      "admin.user_suspended",
+      "admin.user_deleted",
+      "admin.role_granted",
+      "admin.role_revoked",
+      "admin.settings_changed",
+      "admin.quota_changed"
+    ],
+    "authentication": [
+      "auth.login_success",
+      "auth.login_failure",
+      "auth.logout",
+      "auth.password_change",
+      "auth.session_revoked",
+      "auth.api_key_created",
+      "auth.api_key_revoked"
+    ],
+    "comment": [
+      "comment.created",
+      "comment.replied",
+      "comment.edited",
+      "comment.deleted",
+      "comment.resolved",
+      "comment.reopened"
+    ],
+    "file": [
+      "file.uploaded",
+      "file.downloaded",
+      "file.viewed",
+      "file.previewed",
+      "file.renamed",
+      "file.moved",
+      "file.copied",
+      "file.deleted",
+      "file.restored",
+      "file.compressed",
+      "file.version_restored"
+    ],
+    "organisation": [
+      "folder.created",
+      "folder.renamed",
+      "folder.moved",
+      "folder.deleted",
+      "folder.restored"
+    ],
+    "sharing": [
+      "share.created",
+      "share.changed",
+      "share.revoked",
+      "share.link_expired",
+      "share.visibility_changed",
+      "share.permission_granted",
+      "share.permission_revoked"
+    ],
+    "system": [
+      "system.access_denied",
+      "system.bulk_download",
+      "system.log_exported",
+      "system.log_archived"
+    ]
+  },
+  "description": "Event catalogue for the comprehensive activity log (doc 02 FR-L2). The single source of truth for valid action names (resource.verb). audit::record rejects any action not listed here. Categories follow FR-L2; denied and failed attempts are events too."
+}

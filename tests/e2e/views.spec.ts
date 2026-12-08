@@ -1,0 +1,101 @@
+// Filtered views, lightbox keyboard behaviour and the music player
+// (doc 02 FR-D1, FR-D4, FR-D5, NFR-I1).
+//
+// - /images shows only images; /music only audio; /files shows all.
+// - Lightbox: Enter opens, arrows move, Home/End jump, Escape closes
+//   and focus returns to the originating thumbnail.
+// - Music: a playable WAV seeks; an unplayable .mid shows a download
+//   button instead of a broken player.
+import { expect, test } from '@playwright/test';
+import { loginAsNewUser } from './helpers/auth';
+import { silenceWav, tinyMidi, tinyPng, uploadViaApi } from './helpers/api';
+
+test('filtered views show only their category; Files shows everything', async ({ page }) => {
+  await loginAsNewUser(page);
+  await uploadViaApi(page.request, 'view-photo.png', tinyPng(), 'image/png');
+  await uploadViaApi(page.request, 'view-song.wav', silenceWav(2), 'audio/wav');
+  await uploadViaApi(page.request, 'view-note.txt', Buffer.from('plain text'));
+
+  await page.goto('/files');
+  await expect(page.getByTestId('file-row').filter({ hasText: 'view-photo.png' })).toBeVisible();
+  await expect(page.getByTestId('file-row').filter({ hasText: 'view-song.wav' })).toBeVisible();
+  await expect(page.getByTestId('file-row').filter({ hasText: 'view-note.txt' })).toBeVisible();
+
+  await page.goto('/images');
+  await expect(page.getByTestId('gallery-thumb')).toHaveCount(1);
+  await expect(page.getByText('view-photo.png')).toBeVisible();
+
+  await page.goto('/music');
+  await expect(page.getByTestId('track-row').filter({ hasText: 'view-song.wav' })).toBeVisible();
+  await expect(page.getByTestId('track-row').filter({ hasText: 'view-note.txt' })).toHaveCount(0);
+});
+
+test('lightbox keyboard behaviour and focus restore', async ({ page }) => {
+  await loginAsNewUser(page);
+  await uploadViaApi(page.request, 'lb-one.png', tinyPng(), 'image/png');
+  await uploadViaApi(page.request, 'lb-two.png', tinyPng(), 'image/png');
+  await page.goto('/images');
+  await expect(page.getByTestId('gallery-thumb')).toHaveCount(2);
+
+  const firstThumb = page.getByTestId('gallery-thumb').first();
+  await firstThumb.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('lightbox')).toBeVisible();
+  await expect(page.getByTestId('lightbox-image')).toBeVisible();
+  await expect(page.getByTestId('lightbox-counter')).toHaveText('Image 1 of 2');
+
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByTestId('lightbox-counter')).toHaveText('Image 2 of 2');
+  await page.keyboard.press('ArrowLeft');
+  await expect(page.getByTestId('lightbox-counter')).toHaveText('Image 1 of 2');
+  await page.keyboard.press('End');
+  await expect(page.getByTestId('lightbox-counter')).toHaveText('Image 2 of 2');
+  await page.keyboard.press('Home');
+  await expect(page.getByTestId('lightbox-counter')).toHaveText('Image 1 of 2');
+
+  // Escape closes and focus returns to the thumbnail that opened it.
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('lightbox')).toHaveCount(0);
+  await expect(
+    page.evaluate(() => document.activeElement?.getAttribute('data-testid')),
+  ).resolves.toBe('gallery-thumb');
+});
+
+test('music seeks; unplayable format shows a download button', async ({ page }) => {
+  await loginAsNewUser(page);
+  await uploadViaApi(page.request, 'seek-song.wav', silenceWav(10), 'audio/wav');
+  await uploadViaApi(page.request, 'unplayable.mid', tinyMidi(), 'audio/midi');
+  await page.goto('/music');
+
+  const song = page.getByTestId('track-row').filter({ hasText: 'seek-song.wav' });
+  await song.getByTestId('track-play').click();
+  const audio = page.getByTestId('audio-element');
+  await expect(audio).toBeVisible();
+  await expect
+    .poll(
+      async () =>
+        audio.evaluate((element: HTMLAudioElement) => element.duration),
+      { timeout: 10_000 },
+    )
+    .toBeGreaterThan(0);
+  const seeked = await audio.evaluate((element: HTMLAudioElement) => {
+    element.currentTime = 5;
+    return element.currentTime;
+  });
+  expect(seeked).toBeCloseTo(5, 0);
+
+  const midi = page.getByTestId('track-row').filter({ hasText: 'unplayable.mid' });
+  await expect(midi).toBeVisible();
+  await expect(midi.getByTestId('music-download-fallback')).toBeVisible();
+  await expect(midi.getByTestId('audio-element')).toHaveCount(0);
+});
+
+test('activity timeline groups by day and filters by category', async ({ page }) => {
+  await loginAsNewUser(page);
+  await uploadViaApi(page.request, 'activity-file.txt', Buffer.from('x'));
+  await page.goto('/activity');
+  await expect(page.getByTestId('activity-list')).toBeVisible();
+  await expect(page.getByTestId('activity-event')).not.toHaveCount(0);
+  await page.getByTestId('activity-filter-file').click();
+  await expect(page.getByTestId('activity-event')).not.toHaveCount(0);
+});

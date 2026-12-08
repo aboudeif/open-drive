@@ -1,0 +1,2138 @@
+//! Files and folders service (doc 03 §6 step 3.3; doc 02 FR-F1–F10,
+//! FR-V1–V2, FR-E1–E2).
+//!
+//! Owns the folder tree, file CRUD, trash/restore/permanent delete,
+//! cursor pagination, optimistic concurrency, streaming multipart
+//! completion and the download target lookup. Blob bytes live behind the
+//! foundation [`BlobStore`]; classification (detected MIME, category,
+//! dimensions, audio tags) is Stream 4's media service — this module
+//! only stores what it is given ([`Classification`]/[`apply_classification`])
+//! and never derives a MIME type from an extension (FR-D2, FR-F9).
+//!
+//! Conventions:
+//! - Every mutation records its audit event in the same transaction as
+//!   the change (FR-L2, NFR-R1), via [`crate::audit::record`].
+//! - Ownership is checked on every call: another owner's id behaves as
+//!   "not found" (no existence oracle).
+//! - Optimistic concurrency (FR-F5): files use the current version
+//!   number as `base_version`; folders use their own `version` counter
+//!   (migration 0013). The check is enforced by a conditional UPDATE, so
+//!   two concurrent writers cannot both win.
+//! - Trash (FR-F6): a file's trash creates a delete-marker version that
+//!   becomes the current version (S3-style); the marker points at the
+//!   same blob, so it costs one refcount, not one copy. Folder trash
+//!   flags the folder and all descendants; activity events survive
+//!   permanent deletion because `activity_events.file_id` has no FK.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::json;
+use sqlx::SqlitePool;
+
+use crate::audit::{ActivityEvent, Outcome};
+use crate::config::{MAX_NAME_CHARS, MEDIA_SNIFF_BYTES, ROOT_FOLDER_NAME, TRASH_RETENTION_DAYS};
+use crate::db::{now_epoch_ms, Db};
+use crate::error::{AppError, AppResult};
+use crate::hash::BLAKE3_HEX_LEN;
+use crate::jobs::{JobKind, JobQueue};
+use crate::storage::BlobStore;
+use crate::types::{Cursor, Id, Page, PageParams};
+
+use super::compression::find_report_for_version;
+use super::versions::current_usage_bytes;
+use super::{Actor, RequestMeta, file_snapshot, folder_snapshot};
+
+/// Seconds in one day (unit conversion for the trash-retention window).
+const SECS_PER_DAY: u64 = 86_400;
+/// Milliseconds in one second (unit conversion).
+const MS_PER_SEC: i64 = 1000;
+/// Milliseconds in the trash-retention window (FR-F6, [`TRASH_RETENTION_DAYS`]).
+const TRASH_RETENTION_MS: i64 = TRASH_RETENTION_DAYS as i64 * SECS_PER_DAY as i64 * MS_PER_SEC;
+/// Retries for a version insert that loses a race on the
+/// `UNIQUE (file_id, version)` constraint (SQLite error code 2067).
+/// A retry re-reads `MAX(version)` inside a fresh transaction.
+const VERSION_INSERT_MAX_ATTEMPTS: u32 = 3;
+/// SQLite extended error code for a unique-constraint violation.
+const SQLITE_UNIQUE_CONSTRAINT_CODE: &str = "2067";
+
+/// Validate a file or folder name (FR-F1): non-empty, at most
+/// [`MAX_NAME_CHARS`] characters, no path separators, no NUL, and never
+/// `.` or `..`.
+pub fn validate_name(name: &str) -> AppResult<()> {
+    if name.is_empty()
+        || name.chars().count() > MAX_NAME_CHARS
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name == "."
+        || name == ".."
+    {
+        return Err(AppError::validation_failed("file.invalid_name"));
+    }
+    Ok(())
+}
+
+/// File category, as classified once at upload (FR-D2). The stored
+/// string is the contract; `files` is the default view (D1: all files).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    Image,
+    Audio,
+    Other,
+}
+
+impl Category {
+    /// The stored string form.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Audio => "audio",
+            Self::Other => "other",
+        }
+    }
+
+    /// Parse a stored or query string. Unknown values are a validation
+    /// error (never silently treated as `other`).
+    pub fn from_str(value: &str) -> AppResult<Self> {
+        match value {
+            "image" => Ok(Self::Image),
+            "audio" => Ok(Self::Audio),
+            "other" => Ok(Self::Other),
+            _ => Err(AppError::validation_failed("file.invalid_category")),
+        }
+    }
+}
+
+/// One file row, as returned by the API (current version number and size
+/// joined from the `versions` table; `None` while a file has no version,
+/// which only happens for a row created outside this service).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileDto {
+    pub id: String,
+    pub folder_id: String,
+    pub owner_id: String,
+    pub name: String,
+    pub detected_mime: Option<String>,
+    pub extension_mime: Option<String>,
+    pub category: String,
+    pub mime_mismatch: bool,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration_secs: Option<f64>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub title: Option<String>,
+    pub track_no: Option<i64>,
+    pub date_taken: Option<i64>,
+    pub has_gps: bool,
+    pub current_version_id: Option<String>,
+    /// Current version number — the content version (FR-V1).
+    pub current_version: Option<i64>,
+    /// Metadata version — the `base_version` for PATCH (FR-F5). Bumped
+    /// on rename/move/trash/restore, never on content overwrite.
+    pub version: i64,
+    /// Size in bytes of the current version.
+    pub size_bytes: Option<i64>,
+    pub is_deleted: bool,
+    pub deleted_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One folder row, as returned by the API. `version` is the
+/// optimistic-concurrency counter for folder rename/move (FR-F5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderDto {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub owner_id: String,
+    pub name: String,
+    pub version: i64,
+    pub is_deleted: bool,
+    pub deleted_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One item of a unified listing: a file or a folder (FR-F8).
+///
+/// Serialized FLAT: the inner DTO's fields plus `"kind": "file" |
+/// "folder"` — the frontend parses a flat DTO with a `kind`
+/// discriminator, not serde's externally-tagged `{"File": {...}}`
+/// shape. Null-valued keys are stripped: the frontend's DTOs use
+/// `#[serde(default)]`, so a missing field defaults, but an explicit
+/// `null` into a non-`Option` field would fail to parse.
+#[derive(Debug, Clone)]
+pub enum ListItem {
+    File(FileDto),
+    Folder(FolderDto),
+}
+
+impl Serialize for ListItem {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (mut value, kind) = match self {
+            Self::File(file) => (
+                serde_json::to_value(file).map_err(serde::ser::Error::custom)?,
+                "file",
+            ),
+            Self::Folder(folder) => (
+                serde_json::to_value(folder).map_err(serde::ser::Error::custom)?,
+                "folder",
+            ),
+        };
+        let object = value.as_object_mut().ok_or_else(|| {
+            serde::ser::Error::custom("ListItem DTO must serialize to a JSON object")
+        })?;
+        object.retain(|_, value| !value.is_null());
+        object.insert(
+            "kind".to_string(),
+            serde_json::Value::String(kind.to_string()),
+        );
+        value.serialize(serializer)
+    }
+}
+
+impl ListItem {
+    fn created_at_ms(&self) -> i64 {
+        match self {
+            Self::File(file) => file.created_at,
+            Self::Folder(folder) => folder.created_at,
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::File(file) => &file.id,
+            Self::Folder(folder) => &folder.id,
+        }
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct FileRow {
+    id: String,
+    folder_id: String,
+    owner_id: String,
+    name: String,
+    detected_mime: Option<String>,
+    extension_mime: Option<String>,
+    category: String,
+    mime_mismatch: i64,
+    width: Option<i64>,
+    height: Option<i64>,
+    duration_secs: Option<f64>,
+    artist: Option<String>,
+    album: Option<String>,
+    title: Option<String>,
+    track_no: Option<i64>,
+    date_taken: Option<i64>,
+    has_gps: i64,
+    current_version_id: Option<String>,
+    current_version: Option<i64>,
+    version: i64,
+    size_bytes: Option<i64>,
+    is_deleted: i64,
+    deleted_at: Option<i64>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl From<FileRow> for FileDto {
+    fn from(row: FileRow) -> Self {
+        Self {
+            id: row.id,
+            folder_id: row.folder_id,
+            owner_id: row.owner_id,
+            name: row.name,
+            detected_mime: row.detected_mime,
+            extension_mime: row.extension_mime,
+            category: row.category,
+            mime_mismatch: row.mime_mismatch != 0,
+            width: row.width,
+            height: row.height,
+            duration_secs: row.duration_secs,
+            artist: row.artist,
+            album: row.album,
+            title: row.title,
+            track_no: row.track_no,
+            date_taken: row.date_taken,
+            has_gps: row.has_gps != 0,
+            current_version_id: row.current_version_id,
+            current_version: row.current_version,
+            version: row.version,
+            size_bytes: row.size_bytes,
+            is_deleted: row.is_deleted != 0,
+            deleted_at: row.deleted_at,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct FolderRow {
+    id: String,
+    parent_id: Option<String>,
+    owner_id: String,
+    name: String,
+    version: i64,
+    is_deleted: i64,
+    deleted_at: Option<i64>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl From<FolderRow> for FolderDto {
+    fn from(row: FolderRow) -> Self {
+        Self {
+            id: row.id,
+            parent_id: row.parent_id,
+            owner_id: row.owner_id,
+            name: row.name,
+            version: row.version,
+            is_deleted: row.is_deleted != 0,
+            deleted_at: row.deleted_at,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+/// Columns of `files` joined to the current version, for `SELECT`s that
+/// return a [`FileDto`]. Kept as one fragment so every query returns the
+/// same shape.
+const FILE_COLUMNS: &str = "f.id, f.folder_id, f.owner_id, f.name, \
+    f.detected_mime, f.extension_mime, f.category, f.mime_mismatch, \
+    f.width, f.height, f.duration_secs, f.artist, f.album, f.title, \
+    f.track_no, f.date_taken, f.has_gps, f.current_version_id, \
+    v.version AS current_version, f.metadata_version AS version, v.size_bytes AS size_bytes, \
+    f.is_deleted, f.deleted_at, f.created_at, f.updated_at";
+/// Join fragment for the current version of a file row.
+const FILE_VERSION_JOIN: &str =
+    "FROM files f LEFT JOIN versions v ON v.id = f.current_version_id";
+
+/// Fetch one file (owned by `actor`, not deleted) with its current
+/// version. `NotFound` when it does not exist or belongs to someone else.
+pub async fn get_file(db: &Db, actor: &Actor, file_id: &str) -> AppResult<FileDto> {
+    let row: Option<FileRow> = sqlx::query_as(&format!(
+        "SELECT {FILE_COLUMNS} {FILE_VERSION_JOIN} \
+         WHERE f.id = ? AND f.owner_id = ? AND f.is_deleted = 0"
+    ))
+    .bind(file_id)
+    .bind(&actor.user_id)
+    .fetch_optional(db.pool())
+    .await?;
+    row.map(FileDto::from).ok_or(AppError::NotFound)
+}
+
+/// Fetch one file regardless of trash state (for delete/restore flows
+/// in the routes, which must distinguish "trashed" from "missing").
+/// `NotFound` when it does not exist or belongs to someone else.
+pub async fn get_file_including_deleted(
+    db: &Db,
+    actor: &Actor,
+    file_id: &str,
+) -> AppResult<FileDto> {
+    get_file_any_state(db.pool(), &actor.user_id, file_id)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+/// Fetch one file even when trashed (for trash/restore/version flows).
+/// `pub(crate)`: sibling services need it; routes use [`get_file`] or
+/// [`get_file_including_deleted`].
+pub(crate) async fn get_file_any_state(
+    pool: &SqlitePool,
+    owner_id: &str,
+    file_id: &str,
+) -> AppResult<Option<FileDto>> {
+    let row: Option<FileRow> = sqlx::query_as(&format!(
+        "SELECT {FILE_COLUMNS} {FILE_VERSION_JOIN} \
+         WHERE f.id = ? AND f.owner_id = ?"
+    ))
+    .bind(file_id)
+    .bind(owner_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(FileDto::from))
+}
+
+/// Fetch one folder (owned by `actor`). `NotFound` otherwise.
+pub async fn get_folder(db: &Db, actor: &Actor, folder_id: &str) -> AppResult<FolderDto> {
+    let row: Option<FolderRow> =
+        sqlx::query_as("SELECT * FROM folders WHERE id = ? AND owner_id = ?")
+            .bind(folder_id)
+            .bind(&actor.user_id)
+            .fetch_optional(db.pool())
+            .await?;
+    row.map(FolderDto::from).ok_or(AppError::NotFound)
+}
+
+/// Fetch a file or a folder by id, for `GET /v1/files/{id}`. Files are
+/// tried first; a trashed item is `NotFound`.
+pub async fn get_item(db: &Db, actor: &Actor, id: &str) -> AppResult<ListItem> {
+    if let Ok(file) = get_file(db, actor, id).await {
+        return Ok(ListItem::File(file));
+    }
+    let folder = get_folder(db, actor, id).await?;
+    if folder.is_deleted {
+        return Err(AppError::NotFound);
+    }
+    Ok(ListItem::Folder(folder))
+}
+
+/// The caller's root folder (the single `parent_id IS NULL` folder), or
+/// `None` when it does not exist yet.
+async fn find_root_folder(pool: &SqlitePool, owner_id: &str) -> AppResult<Option<FolderDto>> {
+    let row: Option<FolderRow> = sqlx::query_as(
+        "SELECT * FROM folders WHERE owner_id = ? AND parent_id IS NULL \
+         ORDER BY created_at ASC LIMIT 1",
+    )
+    .bind(owner_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(FolderDto::from))
+}
+
+/// Ensure the caller's root folder exists, creating it on first use.
+/// The root folder is an internal container (the frontend hides it); its
+/// creation is not a user action, so no audit event is recorded.
+pub async fn ensure_root_folder(db: &Db, owner_id: &str) -> AppResult<FolderDto> {
+    if let Some(root) = find_root_folder(db.pool(), owner_id).await? {
+        return Ok(root);
+    }
+    let now_ms = now_epoch_ms();
+    let id = Id::new().to_string();
+    sqlx::query(
+        "INSERT INTO folders (id, parent_id, owner_id, name, version, is_deleted, created_at, updated_at) \
+         VALUES (?, NULL, ?, ?, 1, 0, ?, ?)",
+    )
+    .bind(&id)
+    .bind(owner_id)
+    .bind(ROOT_FOLDER_NAME)
+    .bind(now_ms)
+    .bind(now_ms)
+    .execute(db.pool())
+    .await?;
+    Ok(FolderDto {
+        id,
+        parent_id: None,
+        owner_id: owner_id.to_string(),
+        name: ROOT_FOLDER_NAME.to_string(),
+        version: 1,
+        is_deleted: false,
+        deleted_at: None,
+        created_at: now_ms,
+        updated_at: now_ms,
+    })
+}
+
+/// Create a folder (FR-F1). `parent_id` `None` means "under the root
+/// folder". A duplicate folder name under the same parent is a 409.
+pub async fn create_folder(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    parent_id: Option<&str>,
+    name: &str,
+) -> AppResult<FolderDto> {
+    validate_name(name)?;
+    let parent = match parent_id {
+        Some(id) => {
+            let folder = get_folder(db, actor, id).await?;
+            if folder.is_deleted {
+                return Err(AppError::NotFound);
+            }
+            folder
+        }
+        None => ensure_root_folder(db, &actor.user_id).await?,
+    };
+    let clash: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM folders WHERE parent_id = ? AND owner_id = ? AND name = ? AND is_deleted = 0",
+    )
+    .bind(&parent.id)
+    .bind(&actor.user_id)
+    .bind(name)
+    .fetch_optional(db.pool())
+    .await?;
+    if clash.is_some() {
+        return Err(AppError::Conflict);
+    }
+    let now_ms = now_epoch_ms();
+    let id = Id::new().to_string();
+    let mut tx = db.pool().begin().await?;
+    sqlx::query(
+        "INSERT INTO folders (id, parent_id, owner_id, name, version, is_deleted, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, 1, 0, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&parent.id)
+    .bind(&actor.user_id)
+    .bind(name)
+    .bind(now_ms)
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await?;
+    // The parent row is already committed, so its snapshot is visible;
+    // the new folder's path is the parent path plus its own name.
+    let (_, parent_path) = folder_snapshot(db, &parent.id).await?;
+    let path = match parent_path {
+        Some(prefix) => format!("{prefix}/{name}"),
+        None => name.to_string(),
+    };
+    let mut event = ActivityEvent::file_action(&actor.user_id, "folder.created", &id, name);
+    event.target_type = Some("folder".to_string());
+    event.target_id = Some(id.clone());
+    event.file_id = None;
+    event.file_path_snapshot = Some(path);
+    apply_meta(&mut event, meta);
+    crate::audit::record(&mut tx, &event).await?;
+    tx.commit().await?;
+    Ok(FolderDto {
+        id,
+        parent_id: Some(parent.id),
+        owner_id: actor.user_id.clone(),
+        name: name.to_string(),
+        version: 1,
+        is_deleted: false,
+        deleted_at: None,
+        created_at: now_ms,
+        updated_at: now_ms,
+    })
+}
+
+/// Unified cursor listing of one folder's children (FR-F8): subfolders
+/// plus files, merged by `(created_at, id)` descending, so a concurrent
+/// mutation neither duplicates nor drops entries (AC8). `parent_id`
+/// `None` lists the root folder. `category` filters files only
+/// (D1: no filter means all files). When `trash` is true, only trashed
+/// items (`is_deleted != 0`) are listed, for the trash view; otherwise
+/// only live items. Offset/limit pagination is never used here.
+pub async fn list_children(
+    db: &Db,
+    actor: &Actor,
+    parent_id: Option<&str>,
+    category: Option<&str>,
+    trash: bool,
+    page: &PageParams,
+) -> AppResult<Page<ListItem>> {
+    let category = match category {
+        Some(value) => Some(Category::from_str(value)?),
+        None => None,
+    };
+    let parent = match parent_id {
+        Some(id) => {
+            let folder = get_folder(db, actor, id).await?;
+            if folder.is_deleted {
+                return Err(AppError::NotFound);
+            }
+            folder
+        }
+        None => ensure_root_folder(db, &actor.user_id).await?,
+    };
+    let page_size = page.page_size();
+    let cursor = page.cursor()?;
+    let fetch = i64::from(page_size) + 1;
+    let folder_deleted = if trash { "is_deleted != 0" } else { "is_deleted = 0" };
+    let file_deleted = if trash {
+        "f.is_deleted != 0"
+    } else {
+        "f.is_deleted = 0"
+    };
+
+    let mut folders: Vec<FolderRow> = match &cursor {
+        Some(cursor) => {
+            sqlx::query_as(&format!(
+                "SELECT * FROM folders WHERE owner_id = ? AND parent_id = ? AND {folder_deleted} \
+                 AND (created_at < ? OR (created_at = ? AND id < ?)) \
+                 ORDER BY created_at DESC, id DESC LIMIT ?",
+            ))
+            .bind(&actor.user_id)
+            .bind(&parent.id)
+            .bind(cursor.created_at_ms)
+            .bind(cursor.created_at_ms)
+            .bind(&cursor.id)
+            .bind(fetch)
+            .fetch_all(db.pool())
+            .await?
+        }
+        None => {
+            sqlx::query_as(&format!(
+                "SELECT * FROM folders WHERE owner_id = ? AND parent_id = ? AND {folder_deleted} \
+                 ORDER BY created_at DESC, id DESC LIMIT ?",
+            ))
+            .bind(&actor.user_id)
+            .bind(&parent.id)
+            .bind(fetch)
+            .fetch_all(db.pool())
+            .await?
+        }
+    };
+    let mut files: Vec<FileRow> = match (&cursor, category) {
+        (Some(cursor), Some(category)) => {
+            sqlx::query_as(&format!(
+                "SELECT {FILE_COLUMNS} {FILE_VERSION_JOIN} \
+                 WHERE f.owner_id = ? AND f.folder_id = ? AND {file_deleted} AND f.category = ? \
+                 AND (f.created_at < ? OR (f.created_at = ? AND f.id < ?)) \
+                 ORDER BY f.created_at DESC, f.id DESC LIMIT ?"
+            ))
+            .bind(&actor.user_id)
+            .bind(&parent.id)
+            .bind(category.as_str())
+            .bind(cursor.created_at_ms)
+            .bind(cursor.created_at_ms)
+            .bind(&cursor.id)
+            .bind(fetch)
+            .fetch_all(db.pool())
+            .await?
+        }
+        (Some(cursor), None) => {
+            sqlx::query_as(&format!(
+                "SELECT {FILE_COLUMNS} {FILE_VERSION_JOIN} \
+                 WHERE f.owner_id = ? AND f.folder_id = ? AND {file_deleted} \
+                 AND (f.created_at < ? OR (f.created_at = ? AND f.id < ?)) \
+                 ORDER BY f.created_at DESC, f.id DESC LIMIT ?"
+            ))
+            .bind(&actor.user_id)
+            .bind(&parent.id)
+            .bind(cursor.created_at_ms)
+            .bind(cursor.created_at_ms)
+            .bind(&cursor.id)
+            .bind(fetch)
+            .fetch_all(db.pool())
+            .await?
+        }
+        (None, Some(category)) => {
+            sqlx::query_as(&format!(
+                "SELECT {FILE_COLUMNS} {FILE_VERSION_JOIN} \
+                 WHERE f.owner_id = ? AND f.folder_id = ? AND {file_deleted} AND f.category = ? \
+                 ORDER BY f.created_at DESC, f.id DESC LIMIT ?"
+            ))
+            .bind(&actor.user_id)
+            .bind(&parent.id)
+            .bind(category.as_str())
+            .bind(fetch)
+            .fetch_all(db.pool())
+            .await?
+        }
+        (None, None) => {
+            sqlx::query_as(&format!(
+                "SELECT {FILE_COLUMNS} {FILE_VERSION_JOIN} \
+                 WHERE f.owner_id = ? AND f.folder_id = ? AND {file_deleted} \
+                 ORDER BY f.created_at DESC, f.id DESC LIMIT ?"
+            ))
+            .bind(&actor.user_id)
+            .bind(&parent.id)
+            .bind(fetch)
+            .fetch_all(db.pool())
+            .await?
+        }
+    };
+
+    let mut merged: Vec<ListItem> = Vec::new();
+    merged.extend(folders.drain(..).map(|row| ListItem::Folder(row.into())));
+    merged.extend(files.drain(..).map(|row| ListItem::File(row.into())));
+    merged.sort_by(|a, b| {
+        b.created_at_ms()
+            .cmp(&a.created_at_ms())
+            .then_with(|| b.id().cmp(a.id()))
+    });
+    let has_more = merged.len() > page_size as usize;
+    merged.truncate(page_size as usize);
+    let next_page_token = if has_more {
+        merged.last().map(|item| {
+            Cursor {
+                created_at_ms: item.created_at_ms(),
+                id: item.id().to_string(),
+            }
+            .encode()
+        })
+    } else {
+        None
+    };
+    Ok(Page {
+        items: merged,
+        next_page_token,
+    })
+}
+
+/// Rename and/or move a file (FR-F5). `base_version` must equal the
+/// file's metadata version (`FileDto.version`); a mismatch is a 409 and
+/// the file is left untouched (no silent last-write-wins, AC5). The
+/// check is enforced by a conditional UPDATE on the metadata version,
+/// so two concurrent writers cannot both win. Note the metadata version
+/// is separate from the content version: an overwrite does not change
+/// it, so a rename after an overwrite is not a false conflict.
+pub async fn rename_or_move_file(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    file_id: &str,
+    new_name: Option<&str>,
+    new_parent_id: Option<&str>,
+    base_version: i64,
+) -> AppResult<FileDto> {
+    if new_name.is_none() && new_parent_id.is_none() {
+        return Err(AppError::validation_failed("file.nothing_to_change"));
+    }
+    if let Some(name) = new_name {
+        validate_name(name)?;
+    }
+    let file = get_file(db, actor, file_id).await?;
+    if base_version != file.version {
+        return Err(AppError::Conflict);
+    }
+    let target_name = new_name.unwrap_or(&file.name).to_string();
+    let target_folder = match new_parent_id {
+        Some(id) => {
+            let folder = get_folder(db, actor, id).await?;
+            if folder.is_deleted {
+                return Err(AppError::NotFound);
+            }
+            folder.id
+        }
+        None => file.folder_id.clone(),
+    };
+    if target_name != file.name || target_folder != file.folder_id {
+        let clash: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM files WHERE folder_id = ? AND owner_id = ? AND name = ? \
+             AND is_deleted = 0 AND id <> ?",
+        )
+        .bind(&target_folder)
+        .bind(&actor.user_id)
+        .bind(&target_name)
+        .bind(file_id)
+        .fetch_optional(db.pool())
+        .await?;
+        if clash.is_some() {
+            return Err(AppError::Conflict);
+        }
+    }
+    let now_ms = now_epoch_ms();
+    let current_version_id = file.current_version_id.clone();
+    let mut tx = db.pool().begin().await?;
+    let changed = sqlx::query(
+        "UPDATE files SET name = ?, folder_id = ?, metadata_version = metadata_version + 1, updated_at = ? \
+         WHERE id = ? AND metadata_version = ?",
+    )
+    .bind(&target_name)
+    .bind(&target_folder)
+    .bind(now_ms)
+    .bind(file_id)
+    .bind(file.version)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        // Another writer moved the metadata version meanwhile; roll back.
+        tx.rollback().await?;
+        return Err(AppError::Conflict);
+    }
+    let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
+    if target_name != file.name {
+        let mut event =
+            ActivityEvent::file_action(&actor.user_id, "file.renamed", file_id, &target_name);
+        event.file_name_snapshot = name_snapshot.clone();
+        event.file_path_snapshot = path_snapshot.clone();
+        event.version_id = current_version_id.clone();
+        event.details = json!({"old_name": file.name, "new_name": target_name});
+        apply_meta(&mut event, meta);
+        crate::audit::record(&mut tx, &event).await?;
+    }
+    if target_folder != file.folder_id {
+        let mut event =
+            ActivityEvent::file_action(&actor.user_id, "file.moved", file_id, &target_name);
+        event.file_name_snapshot = name_snapshot;
+        event.file_path_snapshot = path_snapshot;
+        event.version_id = current_version_id;
+        event.details = json!({"old_folder_id": file.folder_id, "new_folder_id": target_folder});
+        apply_meta(&mut event, meta);
+        crate::audit::record(&mut tx, &event).await?;
+    }
+    tx.commit().await?;
+    get_file(db, actor, file_id).await
+}
+
+/// Rename and/or move a folder (FR-F1, FR-F5). `base_version` must equal
+/// the folder's `version` counter. A folder may never be moved into
+/// itself or one of its descendants.
+pub async fn rename_or_move_folder(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    folder_id: &str,
+    new_name: Option<&str>,
+    new_parent_id: Option<&str>,
+    base_version: i64,
+) -> AppResult<FolderDto> {
+    if new_name.is_none() && new_parent_id.is_none() {
+        return Err(AppError::validation_failed("file.nothing_to_change"));
+    }
+    if let Some(name) = new_name {
+        validate_name(name)?;
+    }
+    let folder = get_folder(db, actor, folder_id).await?;
+    if folder.is_deleted {
+        return Err(AppError::NotFound);
+    }
+    if folder.parent_id.is_none() {
+        return Err(AppError::validation_failed("folder.cannot_move_root"));
+    }
+    if base_version != folder.version {
+        return Err(AppError::Conflict);
+    }
+    let target_name = new_name.unwrap_or(&folder.name).to_string();
+    let target_parent = match new_parent_id {
+        Some(id) => {
+            let parent = get_folder(db, actor, id).await?;
+            if parent.is_deleted {
+                return Err(AppError::NotFound);
+            }
+            parent.id
+        }
+        None => folder.parent_id.clone().unwrap_or_default(),
+    };
+    // Moving into itself or a descendant would create a cycle.
+    if target_parent == folder.id || is_descendant_of(db, &target_parent, &folder.id).await? {
+        return Err(AppError::validation_failed("folder.move_into_descendant"));
+    }
+    if target_name != folder.name || Some(target_parent.clone()) != folder.parent_id {
+        let clash: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM folders WHERE parent_id = ? AND owner_id = ? AND name = ? \
+             AND is_deleted = 0 AND id <> ?",
+        )
+        .bind(&target_parent)
+        .bind(&actor.user_id)
+        .bind(&target_name)
+        .bind(folder_id)
+        .fetch_optional(db.pool())
+        .await?;
+        if clash.is_some() {
+            return Err(AppError::Conflict);
+        }
+    }
+    let now_ms = now_epoch_ms();
+    let mut tx = db.pool().begin().await?;
+    let changed = sqlx::query(
+        "UPDATE folders SET name = ?, parent_id = ?, version = version + 1, updated_at = ? \
+         WHERE id = ? AND version = ?",
+    )
+    .bind(&target_name)
+    .bind(&target_parent)
+    .bind(now_ms)
+    .bind(folder_id)
+    .bind(folder.version)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        tx.rollback().await?;
+        return Err(AppError::Conflict);
+    }
+    let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
+    if target_name != folder.name {
+        let mut event =
+            ActivityEvent::file_action(&actor.user_id, "folder.renamed", folder_id, &target_name);
+        event.target_type = Some("folder".to_string());
+        event.target_id = Some(folder_id.to_string());
+        event.file_id = None;
+        event.file_name_snapshot = name_snapshot.clone();
+        event.file_path_snapshot = path_snapshot.clone();
+        event.details = json!({"old_name": folder.name, "new_name": target_name});
+        apply_meta(&mut event, meta);
+        crate::audit::record(&mut tx, &event).await?;
+    }
+    if Some(target_parent.clone()) != folder.parent_id {
+        let mut event =
+            ActivityEvent::file_action(&actor.user_id, "folder.moved", folder_id, &target_name);
+        event.target_type = Some("folder".to_string());
+        event.target_id = Some(folder_id.to_string());
+        event.file_id = None;
+        event.file_name_snapshot = name_snapshot;
+        event.file_path_snapshot = path_snapshot;
+        event.details = json!({"old_parent_id": folder.parent_id, "new_parent_id": target_parent});
+        apply_meta(&mut event, meta);
+        crate::audit::record(&mut tx, &event).await?;
+    }
+    tx.commit().await?;
+    get_folder(db, actor, folder_id).await
+}
+
+/// Whether `candidate_id` is a descendant of `ancestor_id` (walk up
+/// from the candidate; `false` for the ancestor itself).
+async fn is_descendant_of(db: &Db, candidate_id: &str, ancestor_id: &str) -> AppResult<bool> {
+    let mut current: Option<String> = Some(candidate_id.to_string());
+    let mut depth: u32 = 0;
+    while let Some(id) = current {
+        if id == ancestor_id {
+            return Ok(true);
+        }
+        if depth >= crate::config::FILE_PATH_MAX_DEPTH {
+            break;
+        }
+        depth += 1;
+        let parent: Option<Option<String>> =
+            sqlx::query_scalar("SELECT parent_id FROM folders WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(db.pool())
+                .await?;
+        current = parent.flatten();
+    }
+    Ok(false)
+}
+
+/// All folder ids in the subtree rooted at `folder_id`, including the
+/// root itself (recursive CTE).
+async fn subtree_folder_ids(pool: &SqlitePool, folder_id: &str) -> AppResult<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "WITH RECURSIVE subtree(id) AS ( \
+             SELECT id FROM folders WHERE id = ? \
+             UNION ALL \
+             SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id \
+         ) SELECT id FROM subtree",
+    )
+    .bind(folder_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|row| row.0).collect())
+}
+
+/// Trash a file (FR-F6): a delete-marker version becomes the current
+/// version (same blob, one extra refcount) and the file is flagged
+/// deleted. Restoring later creates a new content version pointing back
+/// at the pre-trash blob.
+pub async fn trash_file(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    file_id: &str,
+) -> AppResult<FileDto> {
+    let file = get_file(db, actor, file_id).await?;
+    let current_version_id = file.current_version_id.clone().ok_or(AppError::Conflict)?;
+    let (blob_hash, size_bytes) = current_version_blob(db.pool(), &current_version_id).await?;
+    let next_version = next_version_number(db.pool(), file_id).await?;
+    let now_ms = now_epoch_ms();
+    let marker_id = Id::new().to_string();
+    let mut tx = db.pool().begin().await?;
+    sqlx::query(
+        "INSERT INTO versions (id, file_id, version, blob_hash, size_bytes, created_by, created_at, is_delete_marker) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+    )
+    .bind(&marker_id)
+    .bind(file_id)
+    .bind(next_version)
+    .bind(&blob_hash)
+    .bind(size_bytes)
+    .bind(&actor.user_id)
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE blobs SET ref_count = ref_count + 1 WHERE hash = ?")
+        .bind(&blob_hash)
+        .execute(&mut *tx)
+        .await?;
+    let changed = sqlx::query(
+        "UPDATE files SET is_deleted = 1, deleted_at = ?, current_version_id = ?, \
+         metadata_version = metadata_version + 1, updated_at = ? \
+         WHERE id = ? AND current_version_id IS ?",
+    )
+    .bind(now_ms)
+    .bind(&marker_id)
+    .bind(now_ms)
+    .bind(file_id)
+    .bind(&current_version_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        tx.rollback().await?;
+        return Err(AppError::Conflict);
+    }
+    let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
+    let mut event = ActivityEvent::file_action(&actor.user_id, "file.deleted", file_id, &file.name);
+    event.file_name_snapshot = name_snapshot;
+    event.file_path_snapshot = path_snapshot;
+    event.version_id = Some(marker_id);
+    apply_meta(&mut event, meta);
+    crate::audit::record(&mut tx, &event).await?;
+    tx.commit().await?;
+    get_file_any_state(db.pool(), &actor.user_id, file_id)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+/// Restore a trashed file (FR-F6). When the current version is a delete
+/// marker, a new content version pointing at the pre-trash blob is
+/// created; when the file was trashed as part of a folder trash (no
+/// marker), only the flag is cleared.
+pub async fn restore_file(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    file_id: &str,
+) -> AppResult<FileDto> {
+    let file = get_file_any_state(db.pool(), &actor.user_id, file_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if !file.is_deleted {
+        return Err(AppError::Conflict);
+    }
+    let now_ms = now_epoch_ms();
+    let current_version_id = file.current_version_id.clone().ok_or(AppError::Conflict)?;
+    let is_marker: i64 = sqlx::query_scalar(
+        "SELECT is_delete_marker FROM versions WHERE id = ?",
+    )
+    .bind(&current_version_id)
+    .fetch_optional(db.pool())
+    .await?
+    .ok_or(AppError::Conflict)?;
+    let mut tx = db.pool().begin().await?;
+    let mut restored_version_id: Option<String> = None;
+    if is_marker != 0 {
+        let previous: Option<(String, i64)> = sqlx::query_as(
+            "SELECT blob_hash, size_bytes FROM versions \
+             WHERE file_id = ? AND is_delete_marker = 0 \
+             ORDER BY version DESC LIMIT 1",
+        )
+        .bind(file_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (blob_hash, size_bytes) = previous.ok_or(AppError::Conflict)?;
+        let next_version = next_version_number_in_tx(&mut tx, file_id).await?;
+        let version_id = Id::new().to_string();
+        sqlx::query(
+            "INSERT INTO versions (id, file_id, version, blob_hash, size_bytes, created_by, created_at, is_delete_marker) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+        )
+        .bind(&version_id)
+        .bind(file_id)
+        .bind(next_version)
+        .bind(&blob_hash)
+        .bind(size_bytes)
+        .bind(&actor.user_id)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE blobs SET ref_count = ref_count + 1 WHERE hash = ?")
+            .bind(&blob_hash)
+            .execute(&mut *tx)
+            .await?;
+        restored_version_id = Some(version_id);
+    }
+    let changed = match &restored_version_id {
+        Some(version_id) => {
+            sqlx::query(
+                "UPDATE files SET is_deleted = 0, deleted_at = NULL, current_version_id = ?, \
+                 metadata_version = metadata_version + 1, updated_at = ? \
+                 WHERE id = ? AND current_version_id IS ?",
+            )
+            .bind(version_id)
+            .bind(now_ms)
+            .bind(file_id)
+            .bind(&current_version_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        }
+        None => {
+            sqlx::query(
+                "UPDATE files SET is_deleted = 0, deleted_at = NULL, \
+                 metadata_version = metadata_version + 1, updated_at = ? \
+                 WHERE id = ? AND is_deleted = 1",
+            )
+            .bind(now_ms)
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        }
+    };
+    if changed == 0 {
+        tx.rollback().await?;
+        return Err(AppError::Conflict);
+    }
+    let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
+    let mut event = ActivityEvent::file_action(&actor.user_id, "file.restored", file_id, &file.name);
+    event.file_name_snapshot = name_snapshot;
+    event.file_path_snapshot = path_snapshot;
+    event.version_id = restored_version_id;
+    apply_meta(&mut event, meta);
+    crate::audit::record(&mut tx, &event).await?;
+    tx.commit().await?;
+    get_file(db, actor, file_id).await
+}
+
+/// Permanently delete a trashed file (FR-F6). Only allowed after the
+/// trash-retention window ([`TRASH_RETENTION_DAYS`]); the file row and
+/// its versions are removed, blob refcounts are decremented, and the
+/// activity events survive (their `file_id` has no FK, FR-L2).
+pub async fn permanently_delete_file(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    file_id: &str,
+) -> AppResult<()> {
+    let file = get_file_any_state(db.pool(), &actor.user_id, file_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if !file.is_deleted {
+        return Err(AppError::validation_failed("file.not_trashed"));
+    }
+    let deleted_at = file.deleted_at.unwrap_or(0);
+    if now_epoch_ms() - deleted_at < TRASH_RETENTION_MS {
+        return Err(AppError::Conflict);
+    }
+    let mut tx = db.pool().begin().await?;
+    let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
+    let mut event = ActivityEvent::file_action(&actor.user_id, "file.deleted", file_id, &file.name);
+    event.file_name_snapshot = name_snapshot;
+    event.file_path_snapshot = path_snapshot;
+    event.details = json!({"permanent": true});
+    apply_meta(&mut event, meta);
+    crate::audit::record(&mut tx, &event).await?;
+    decrement_file_refcounts(&mut tx, file_id).await?;
+    sqlx::query("DELETE FROM files WHERE id = ?")
+        .bind(file_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Trash a folder and everything under it (FR-F1/FR-F6). The root folder
+/// cannot be trashed. Descendant files are flagged only (no per-file
+/// delete-marker versions — the folder event covers them); a file
+/// trashed this way restores by clearing its flag.
+pub async fn trash_folder(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    folder_id: &str,
+) -> AppResult<FolderDto> {
+    let folder = get_folder(db, actor, folder_id).await?;
+    if folder.is_deleted {
+        return Err(AppError::Conflict);
+    }
+    if folder.parent_id.is_none() {
+        return Err(AppError::validation_failed("folder.cannot_delete_root"));
+    }
+    let ids = subtree_folder_ids(db.pool(), folder_id).await?;
+    let now_ms = now_epoch_ms();
+    let mut tx = db.pool().begin().await?;
+    for id in &ids {
+        sqlx::query(
+            "UPDATE folders SET is_deleted = 1, deleted_at = ?, version = version + 1, updated_at = ? \
+             WHERE id = ? AND is_deleted = 0",
+        )
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    for id in &ids {
+        sqlx::query(
+            "UPDATE files SET is_deleted = 1, deleted_at = ?, updated_at = ? \
+             WHERE folder_id = ? AND is_deleted = 0",
+        )
+        .bind(now_ms)
+        .bind(now_ms)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
+    let mut event =
+        ActivityEvent::file_action(&actor.user_id, "folder.deleted", folder_id, &folder.name);
+    event.target_type = Some("folder".to_string());
+    event.target_id = Some(folder_id.to_string());
+    event.file_id = None;
+    event.file_name_snapshot = name_snapshot;
+    event.file_path_snapshot = path_snapshot;
+    apply_meta(&mut event, meta);
+    crate::audit::record(&mut tx, &event).await?;
+    tx.commit().await?;
+    get_folder(db, actor, folder_id).await
+}
+
+/// Restore a trashed folder and everything under it (FR-F6). The parent
+/// must not itself be trashed — restore the parent first.
+pub async fn restore_folder(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    folder_id: &str,
+) -> AppResult<FolderDto> {
+    let folder = get_folder(db, actor, folder_id).await?;
+    if !folder.is_deleted {
+        return Err(AppError::Conflict);
+    }
+    if let Some(parent_id) = &folder.parent_id {
+        let parent = get_folder(db, actor, parent_id).await?;
+        if parent.is_deleted {
+            return Err(AppError::Conflict);
+        }
+    }
+    let ids = subtree_folder_ids(db.pool(), folder_id).await?;
+    let now_ms = now_epoch_ms();
+    let mut tx = db.pool().begin().await?;
+    for id in &ids {
+        sqlx::query(
+            "UPDATE folders SET is_deleted = 0, deleted_at = NULL, updated_at = ? \
+             WHERE id = ? AND is_deleted = 1",
+        )
+        .bind(now_ms)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    for id in &ids {
+        sqlx::query(
+            "UPDATE files SET is_deleted = 0, deleted_at = NULL, updated_at = ? \
+             WHERE folder_id = ? AND is_deleted = 1",
+        )
+        .bind(now_ms)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    // Files trashed individually (with a delete marker) stay trashed:
+    // the flag-clear above only touches files whose current version is
+    // not a marker. Re-flag exactly those, using the subtree ids
+    // collected in Rust (SQLite does not allow WITH inside a subquery).
+    if !ids.is_empty() {
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let query = format!(
+            "UPDATE files SET is_deleted = 1, deleted_at = ? WHERE id IN ( \
+                 SELECT f.id FROM files f JOIN versions v ON v.id = f.current_version_id \
+                 WHERE v.is_delete_marker = 1 AND f.folder_id IN ({placeholders}) \
+             )"
+        );
+        let mut query = sqlx::query(&query).bind(now_ms);
+        for id in &ids {
+            query = query.bind(id);
+        }
+        query.execute(&mut *tx).await?;
+    }
+    let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
+    let mut event =
+        ActivityEvent::file_action(&actor.user_id, "folder.restored", folder_id, &folder.name);
+    event.target_type = Some("folder".to_string());
+    event.target_id = Some(folder_id.to_string());
+    event.file_id = None;
+    event.file_name_snapshot = name_snapshot;
+    event.file_path_snapshot = path_snapshot;
+    apply_meta(&mut event, meta);
+    crate::audit::record(&mut tx, &event).await?;
+    tx.commit().await?;
+    get_folder(db, actor, folder_id).await
+}
+
+/// Permanently delete a trashed folder and everything under it (FR-F6).
+/// Only allowed after the trash-retention window; blob refcounts are
+/// decremented for every version of every deleted file.
+pub async fn permanently_delete_folder(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    folder_id: &str,
+) -> AppResult<()> {
+    let folder = get_folder(db, actor, folder_id).await?;
+    if !folder.is_deleted {
+        return Err(AppError::validation_failed("file.not_trashed"));
+    }
+    if folder.parent_id.is_none() {
+        return Err(AppError::validation_failed("folder.cannot_delete_root"));
+    }
+    let deleted_at = folder.deleted_at.unwrap_or(0);
+    if now_epoch_ms() - deleted_at < TRASH_RETENTION_MS {
+        return Err(AppError::Conflict);
+    }
+    let ids = subtree_folder_ids(db.pool(), folder_id).await?;
+    let mut tx = db.pool().begin().await?;
+    let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
+    let mut event =
+        ActivityEvent::file_action(&actor.user_id, "folder.deleted", folder_id, &folder.name);
+    event.target_type = Some("folder".to_string());
+    event.target_id = Some(folder_id.to_string());
+    event.file_id = None;
+    event.file_name_snapshot = name_snapshot;
+    event.file_path_snapshot = path_snapshot;
+    event.details = json!({"permanent": true});
+    apply_meta(&mut event, meta);
+    crate::audit::record(&mut tx, &event).await?;
+    for folder_id in &ids {
+        let file_ids: Vec<(String,)> =
+            sqlx::query_as("SELECT id FROM files WHERE folder_id = ?")
+                .bind(folder_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        for (file_id,) in file_ids {
+            decrement_file_refcounts(&mut tx, &file_id).await?;
+        }
+        sqlx::query("DELETE FROM files WHERE folder_id = ?")
+            .bind(folder_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for folder_id in &ids {
+        sqlx::query("DELETE FROM folders WHERE id = ?")
+            .bind(folder_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// What a download needs: the blob address, its size, the stored
+/// detected MIME type (never the extension, FR-F9) and the ETag.
+#[derive(Debug, Clone)]
+pub struct DownloadTarget {
+    pub file_id: String,
+    pub name: String,
+    pub detected_mime: Option<String>,
+    pub blob_hash: String,
+    pub size_bytes: u64,
+    /// Quoted BLAKE3 hex, e.g. `"<hex>"` — the ETag for `If-Range`.
+    pub etag: String,
+}
+
+/// Resolve a file for download (FR-F4, FR-F7): owned, not trashed, with
+/// a real content version. A `mime_mismatch` file is never served as its
+/// claimed type — the caller uses `detected_mime` (or
+/// `application/octet-stream` when detection has not run yet, which is
+/// Stream 4's classification step).
+pub async fn load_download(db: &Db, actor: &Actor, file_id: &str) -> AppResult<DownloadTarget> {
+    load_download_variant(db, actor, file_id, None).await
+}
+
+/// Like [`load_download`], but `variant = "compressed"` serves the
+/// latest compression report's derived blob for the file's current
+/// version instead of the original (FR-F7): the blob address and size
+/// come from the report and the ETag is the quoted compressed hash.
+/// When no report exists (or it has no compressed blob — e.g. the
+/// original was already smaller), the original is served, so a
+/// `?variant=compressed` request never 404s for lack of a derived copy.
+pub async fn load_download_variant(
+    db: &Db,
+    actor: &Actor,
+    file_id: &str,
+    variant: Option<&str>,
+) -> AppResult<DownloadTarget> {
+    let file = get_file(db, actor, file_id).await?;
+    let version_id = file.current_version_id.clone().ok_or(AppError::NotFound)?;
+    let is_marker: i64 = sqlx::query_scalar("SELECT is_delete_marker FROM versions WHERE id = ?")
+        .bind(&version_id)
+        .fetch_optional(db.pool())
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if is_marker != 0 {
+        return Err(AppError::NotFound);
+    }
+    let (blob_hash, size_bytes) = current_version_blob(db.pool(), &version_id).await?;
+    let mut target = DownloadTarget {
+        file_id: file.id,
+        name: file.name,
+        detected_mime: file.detected_mime,
+        blob_hash: blob_hash.clone(),
+        size_bytes: u64::try_from(size_bytes).unwrap_or(0),
+        etag: format!("\"{blob_hash}\""),
+    };
+    if variant == Some("compressed") {
+        if let Some(report) =
+            find_report_for_version(db.pool(), file_id, &version_id).await?
+        {
+            if let Some(compressed_hash) = report.compressed_blob_hash {
+                target.blob_hash = compressed_hash.clone();
+                target.size_bytes = report.compressed_size_bytes;
+                target.etag = format!("\"{compressed_hash}\"");
+            }
+        }
+    }
+    Ok(target)
+}
+
+/// The outcome of parsing an HTTP `Range` header against a known size
+/// (FR-F4). A malformed or multi-range header is ignored (full response)
+/// per RFC 9110 §13.2.1; only a well-formed single range that cannot be
+/// satisfied is a 416.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeOutcome {
+    /// Serve the whole file (200).
+    Full,
+    /// Serve bytes `start..=end` inclusive (206).
+    Ranged { start: u64, end: u64 },
+    /// No satisfiable range (416 + `Content-Range: bytes */size`).
+    Unsatisfiable,
+}
+
+/// Parse a `Range` header value. Pure function, unit-tested below.
+pub fn parse_range(header: Option<&str>, size: u64) -> RangeOutcome {
+    let Some(header) = header else {
+        return RangeOutcome::Full;
+    };
+    let Some(spec) = header.strip_prefix("bytes=") else {
+        return RangeOutcome::Full;
+    };
+    if spec.contains(',') {
+        // Multi-range: not supported; ignore the header (full response).
+        return RangeOutcome::Full;
+    }
+    let (start_part, end_part) = match spec.split_once('-') {
+        Some(parts) => parts,
+        None => return RangeOutcome::Full,
+    };
+    if start_part.is_empty() {
+        // Suffix range: `bytes=-N` (last N bytes).
+        let Ok(suffix) = end_part.parse::<u64>() else {
+            return RangeOutcome::Full;
+        };
+        if suffix == 0 || size == 0 {
+            return RangeOutcome::Unsatisfiable;
+        }
+        let start = size.saturating_sub(suffix);
+        return RangeOutcome::Ranged {
+            start,
+            end: size - 1,
+        };
+    }
+    let Ok(start) = start_part.parse::<u64>() else {
+        return RangeOutcome::Full;
+    };
+    if end_part.is_empty() {
+        // Open range: `bytes=A-`.
+        if start >= size {
+            return RangeOutcome::Unsatisfiable;
+        }
+        return RangeOutcome::Ranged {
+            start,
+            end: size - 1,
+        };
+    }
+    let Ok(end) = end_part.parse::<u64>() else {
+        return RangeOutcome::Full;
+    };
+    if start >= size || start > end {
+        return RangeOutcome::Unsatisfiable;
+    }
+    RangeOutcome::Ranged {
+        start,
+        end: end.min(size - 1),
+    }
+}
+
+/// Classification of one file, computed once at upload by Stream 4's
+/// media service (FR-D2, FR-D6) and stored here. Stream 3 never computes
+/// it: the upload path stores `category = other` and no detected MIME
+/// until Stream 4 fills this in, and downloads fall back to
+/// `application/octet-stream` in the meantime (never the extension).
+#[derive(Debug, Clone, Default)]
+pub struct Classification {
+    pub detected_mime: Option<String>,
+    pub extension_mime: Option<String>,
+    pub category: Category,
+    pub mime_mismatch: bool,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub duration_secs: Option<f64>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub title: Option<String>,
+    pub track_no: Option<i64>,
+    pub date_taken: Option<i64>,
+    pub has_gps: bool,
+}
+
+impl Default for Category {
+    fn default() -> Self {
+        Self::Other
+    }
+}
+
+/// Store Stream 4's classification for a file (cross-stream contract).
+/// `NotFound` when the file does not exist or belongs to someone else.
+pub async fn apply_classification(
+    db: &Db,
+    actor: &Actor,
+    file_id: &str,
+    classification: &Classification,
+) -> AppResult<()> {
+    let changed = sqlx::query(
+        "UPDATE files SET detected_mime = ?, extension_mime = ?, category = ?, \
+         mime_mismatch = ?, width = ?, height = ?, duration_secs = ?, artist = ?, \
+         album = ?, title = ?, track_no = ?, date_taken = ?, has_gps = ?, updated_at = ? \
+         WHERE id = ? AND owner_id = ?",
+    )
+    .bind(&classification.detected_mime)
+    .bind(&classification.extension_mime)
+    .bind(classification.category.as_str())
+    .bind(i64::from(classification.mime_mismatch))
+    .bind(classification.width)
+    .bind(classification.height)
+    .bind(classification.duration_secs)
+    .bind(&classification.artist)
+    .bind(&classification.album)
+    .bind(&classification.title)
+    .bind(classification.track_no)
+    .bind(classification.date_taken)
+    .bind(i64::from(classification.has_gps))
+    .bind(now_epoch_ms())
+    .bind(file_id)
+    .bind(&actor.user_id)
+    .execute(db.pool())
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(())
+}
+
+/// Result of promoting a completed upload into a durable file
+/// (FR-F2/FR-E2): the file exists only after this returns `Ok`.
+#[derive(Debug, Clone)]
+pub struct CompletedUpload {
+    pub file_id: String,
+    pub version_id: String,
+    pub blob_hash: String,
+    pub size_bytes: u64,
+    /// `false` when the bytes overwrote an existing file (new version).
+    pub is_new_file: bool,
+    /// `true` when the blob already existed (dedup hit, FR-V2).
+    pub deduped: bool,
+}
+
+/// Promote a fully-received staging file into content-addressed storage
+/// and create (or version) the durable file (FR-F2, FR-F3, FR-V1, FR-V2,
+/// NFR-R2/R3).
+///
+/// Steps, in order: stream-hash the staging file (BLAKE3 + SHA-256, one
+/// pass, constant memory); verify the byte count and, when the client
+/// supplied one, the SHA-256; enforce quota; store the blob (idempotent
+/// put); then, in one transaction, insert-or-increment the blob refcount
+/// and create the file version + audit event. Background jobs
+/// (`compress`, `extract_text`, `thumbnails`) are enqueued after the
+/// commit — Streams 4/6 own those handlers; a failed enqueue is logged
+/// and never fails the upload. The staging file is removed on every path
+/// (success or failure). Uploading the same name twice creates a new
+/// version of the same file, never a second file row.
+#[allow(clippy::too_many_arguments)]
+pub async fn finalize_upload(
+    db: &Db,
+    blobs: &impl BlobStore,
+    jobs: &JobQueue,
+    actor: &Actor,
+    meta: &RequestMeta,
+    folder_id: Option<&str>,
+    name: &str,
+    staging_path: &Path,
+    declared_size: u64,
+    expected_sha256_hex: Option<&str>,
+) -> AppResult<CompletedUpload> {
+    validate_name(name)?;
+    let outcome = finalize_upload_inner(
+        db,
+        blobs,
+        jobs,
+        actor,
+        meta,
+        folder_id,
+        name,
+        staging_path,
+        declared_size,
+        expected_sha256_hex,
+    )
+    .await;
+    // The staging file is owned by this function on every path.
+    let _ = tokio::fs::remove_file(staging_path).await;
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_upload_inner(
+    db: &Db,
+    blobs: &impl BlobStore,
+    jobs: &JobQueue,
+    actor: &Actor,
+    meta: &RequestMeta,
+    folder_id: Option<&str>,
+    name: &str,
+    staging_path: &Path,
+    declared_size: u64,
+    expected_sha256_hex: Option<&str>,
+) -> AppResult<CompletedUpload> {
+    let folder = match folder_id {
+        Some(id) => {
+            let folder = get_folder(db, actor, id).await?;
+            if folder.is_deleted {
+                return Err(AppError::NotFound);
+            }
+            folder
+        }
+        None => ensure_root_folder(db, &actor.user_id).await?,
+    };
+    // No size cap is enforced here: the multipart route enforces
+    // SMALL_UPLOAD_MAX_BYTES while streaming, and tus creation enforces
+    // TUS_MAX_UPLOAD_BYTES — this function serves both paths.
+    let (blob_hash, sha256_hex, counted) =
+        hash_staging_file(staging_path).await?;
+    if counted != declared_size {
+        return Err(AppError::validation_failed("upload.size_mismatch"));
+    }
+    if let Some(expected) = expected_sha256_hex {
+        if !constant_time_eq_hex(&sha256_hex, expected) {
+            return Err(AppError::validation_failed("upload.checksum_mismatch"));
+        }
+    }
+    // Quota (FR-V4): a dedup hit consumes no new storage.
+    let deduped = blobs.exists(&blob_hash).await?;
+    let new_bytes = if deduped { 0 } else { counted };
+    let quota: Option<Option<i64>> = sqlx::query_scalar("SELECT quota_bytes FROM users WHERE id = ?")
+        .bind(&actor.user_id)
+        .fetch_optional(db.pool())
+        .await?;
+    if let Some(Some(quota_bytes)) = quota {
+        let quota_bytes = u64::try_from(quota_bytes).unwrap_or(0);
+        let used = current_usage_bytes(db, &actor.user_id).await?;
+        if used.saturating_add(new_bytes) > quota_bytes {
+            return Err(AppError::PayloadTooLarge);
+        }
+    }
+    if !deduped {
+        let file = tokio::fs::File::open(staging_path).await?;
+        blobs.put(&blob_hash, Box::pin(file)).await?;
+    }
+    // One transaction: blob refcount + file version + audit event. On a
+    // lost version-number race (UNIQUE constraint) the whole transaction
+    // rolls back — including the refcount bump — and is retried.
+    let mut attempt: u32 = 0;
+    let completed = loop {
+        attempt += 1;
+        match finalize_transaction(
+            db,
+            actor,
+            meta,
+            &folder,
+            name,
+            &blob_hash,
+            &sha256_hex,
+            counted,
+        )
+        .await
+        {
+            Ok(completed) => break completed,
+            // The transaction signals a lost version-number race with
+            // this detail key (see finalize_transaction); the rollback
+            // already undid its refcount bump, so retrying is safe.
+            Err(err)
+                if err.message_key() == "upload.version_conflict"
+                    && attempt < VERSION_INSERT_MAX_ATTEMPTS =>
+            {
+                continue;
+            }
+            Err(err) if err.message_key() == "upload.version_conflict" => {
+                return Err(AppError::Conflict);
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    // Synchronous classification (best-effort): sniff the first bytes
+    // of the staged file now, so the listing shows a detected MIME /
+    // category immediately instead of waiting for the background jobs.
+    // The jobs re-classify from the full bytes anyway, and a failure
+    // here is logged, never fatal to the upload.
+    classify_staged_file(db, actor, &completed.file_id, name, staging_path).await;
+    // Background jobs, after the commit (cross-stream contract: enqueue
+    // by kind string; Streams 4/6 own the handlers).
+    let payload = json!({
+        "file_id": completed.file_id,
+        "version_id": completed.version_id,
+        "blob_hash": completed.blob_hash,
+    });
+    for kind in [JobKind::Compress, JobKind::ExtractText, JobKind::Thumbnails] {
+        if let Err(err) = jobs.enqueue(kind, payload.clone()).await {
+            tracing::error!(error = %err, kind = kind.as_str(), "failed to enqueue post-upload job");
+        }
+    }
+    Ok(completed)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_transaction(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    folder: &FolderDto,
+    name: &str,
+    blob_hash: &str,
+    sha256_hex: &str,
+    size_bytes: u64,
+) -> AppResult<CompletedUpload> {
+    let now_ms = now_epoch_ms();
+    let mut tx = db.pool().begin().await?;
+    let ref_count: i64 = sqlx::query_scalar(
+        "INSERT INTO blobs (hash, size_bytes, ref_count, sha256, created_at) \
+         VALUES (?, ?, 1, ?, ?) \
+         ON CONFLICT(hash) DO UPDATE SET ref_count = ref_count + 1 \
+         RETURNING ref_count",
+    )
+    .bind(blob_hash)
+    .bind(i64::try_from(size_bytes).unwrap_or(i64::MAX))
+    .bind(sha256_hex)
+    .bind(now_ms)
+    .fetch_one(&mut *tx)
+    .await?;
+    let deduped = ref_count > 1;
+    let existing: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT id, current_version_id FROM files \
+         WHERE owner_id = ? AND folder_id = ? AND name = ? AND is_deleted = 0 LIMIT 1",
+    )
+    .bind(&actor.user_id)
+    .bind(&folder.id)
+    .bind(name)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (file_id, is_new_file) = match &existing {
+        Some((id, _)) => (id.clone(), false),
+        None => (Id::new().to_string(), true),
+    };
+    if is_new_file {
+        sqlx::query(
+            "INSERT INTO files (id, folder_id, owner_id, name, category, mime_mismatch, has_gps, \
+             is_deleted, search_content, search_indexed, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'other', 0, 0, 0, '', 0, ?, ?)",
+        )
+        .bind(&file_id)
+        .bind(&folder.id)
+        .bind(&actor.user_id)
+        .bind(name)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let next_version = next_version_number_in_tx(&mut tx, &file_id).await?;
+    let version_id = Id::new().to_string();
+    let inserted = sqlx::query(
+        "INSERT INTO versions (id, file_id, version, blob_hash, size_bytes, created_by, created_at, is_delete_marker) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+    )
+    .bind(&version_id)
+    .bind(&file_id)
+    .bind(next_version)
+    .bind(blob_hash)
+    .bind(i64::try_from(size_bytes).unwrap_or(i64::MAX))
+    .bind(&actor.user_id)
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await;
+    if let Err(sqlx::Error::Database(db_err)) = &inserted {
+        if db_err.code().as_deref() == Some(SQLITE_UNIQUE_CONSTRAINT_CODE) {
+            // Lost a version-number race to a concurrent upload of the
+            // same file: roll back (undoing the refcount bump) and let
+            // the caller retry with a fresh MAX(version).
+            tx.rollback().await?;
+            return Err(AppError::validation_failed("upload.version_conflict"));
+        }
+    }
+    inserted?;
+    sqlx::query("UPDATE files SET current_version_id = ?, updated_at = ? WHERE id = ?")
+        .bind(&version_id)
+        .bind(now_ms)
+        .bind(&file_id)
+        .execute(&mut *tx)
+        .await?;
+    let (_, parent_path) = folder_snapshot(db, &folder.id).await?;
+    let path = match parent_path {
+        Some(prefix) => format!("{prefix}/{name}"),
+        None => name.to_string(),
+    };
+    let mut event = ActivityEvent::file_action(&actor.user_id, "file.uploaded", &file_id, name);
+    event.file_path_snapshot = Some(path);
+    event.version_id = Some(version_id.clone());
+    event.details = json!({"size_bytes": size_bytes, "blob_hash": blob_hash, "deduped": deduped});
+    apply_meta(&mut event, meta);
+    crate::audit::record(&mut tx, &event).await?;
+    tx.commit().await?;
+    Ok(CompletedUpload {
+        file_id,
+        version_id,
+        blob_hash: blob_hash.to_string(),
+        size_bytes,
+        is_new_file,
+        deduped,
+    })
+}
+
+/// Sniff the first [`MEDIA_SNIFF_BYTES`] of a staged file and store
+/// the classification (FR-D2, FR-D6). Best-effort by design: every
+/// failure path logs a warning and returns, so classification can never
+/// fail an upload — the `compress` / `thumbnails` jobs re-classify from
+/// the full bytes (see `job_handlers::classify_and_store`).
+async fn classify_staged_file(
+    db: &Db,
+    actor: &Actor,
+    file_id: &str,
+    name: &str,
+    staging_path: &Path,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut file = match tokio::fs::File::open(staging_path).await {
+        Ok(file) => file,
+        Err(err) => {
+            tracing::warn!(error = %err, file_id = %file_id, "classification skipped: staged file unreadable");
+            return;
+        }
+    };
+    let mut buffer = vec![0u8; MEDIA_SNIFF_BYTES];
+    let read = match file.read(&mut buffer).await {
+        Ok(read) => read,
+        Err(err) => {
+            tracing::warn!(error = %err, file_id = %file_id, "classification skipped: staged file read failed");
+            return;
+        }
+    };
+    buffer.truncate(read);
+    let detection = super::media::detect(&buffer, name);
+    let metadata = super::media::extract_metadata(&buffer, &detection);
+    let classification = super::media::to_classification(&detection, &metadata);
+    if let Err(err) = apply_classification(db, actor, file_id, &classification).await {
+        tracing::warn!(error = %err, file_id = %file_id, "classification failed; background jobs re-classify");
+    }
+}
+
+/// Stream-hash a staging file with BLAKE3 and SHA-256 in one pass
+/// (constant memory, NFR-P2). Returns `(blake3_hex, sha256_hex, bytes)`.
+async fn hash_staging_file(path: &Path) -> AppResult<(String, String, u64)> {
+    use sha2::Digest;
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut blake = blake3::Hasher::new();
+    let mut sha = sha2::Sha256::new();
+    let mut buffer = vec![0u8; crate::config::IO_CHUNK_SIZE_BYTES];
+    let mut counted: u64 = 0;
+    loop {
+        let read = file.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        blake.update(&buffer[..read]);
+        sha.update(&buffer[..read]);
+        counted += read as u64;
+    }
+    let sha_hex: String = sha
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok((blake.finalize().to_hex().to_string(), sha_hex, counted))
+}
+
+/// Constant-time hex comparison (avoids leaking the expected checksum
+/// through timing; the values compared are hashes, never secrets).
+fn constant_time_eq_hex(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (a, b) in left.bytes().zip(right.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Next version number for a file (`MAX(version) + 1`, or 1).
+/// `MAX` over no rows yields one NULL row, so the scalar is decoded as
+/// `Option<i64>` (decoding NULL as `i64` would fail at runtime).
+async fn next_version_number(pool: &SqlitePool, file_id: &str) -> AppResult<i64> {
+    let max: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(version) FROM versions WHERE file_id = ?")
+            .bind(file_id)
+            .fetch_one(pool)
+            .await?;
+    Ok(max.unwrap_or(0) + 1)
+}
+
+/// Same, inside a transaction. The caller retries the whole transaction
+/// when the insert loses a version-number race.
+async fn next_version_number_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    file_id: &str,
+) -> AppResult<i64> {
+    let max: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(version) FROM versions WHERE file_id = ?")
+            .bind(file_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    Ok(max.unwrap_or(0) + 1)
+}
+
+/// Blob address + size of one version row.
+async fn current_version_blob(pool: &SqlitePool, version_id: &str) -> AppResult<(String, i64)> {
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT blob_hash, size_bytes FROM versions WHERE id = ?")
+            .bind(version_id)
+            .fetch_optional(pool)
+            .await?;
+    row.ok_or(AppError::NotFound)
+}
+
+/// Decrement refcounts for every version of a file, inside the caller's
+/// transaction (called before the file row is deleted; the GC job later
+/// removes `ref_count = 0` blobs, FR-V2).
+async fn decrement_file_refcounts(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    file_id: &str,
+) -> AppResult<()> {
+    let blobs: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT blob_hash, COUNT(*) FROM versions WHERE file_id = ? GROUP BY blob_hash",
+    )
+    .bind(file_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (hash, count) in blobs {
+        sqlx::query("UPDATE blobs SET ref_count = ref_count - ? WHERE hash = ?")
+            .bind(count)
+            .bind(&hash)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Copy request metadata (IP, user agent, correlation id) into an audit
+/// event (FR-L3). The correlation id is generated server-side when the
+/// caller did not supply one.
+fn apply_meta(event: &mut ActivityEvent, meta: &RequestMeta) {
+    event.actor_ip = meta.actor_ip.clone();
+    event.user_agent = meta.user_agent.clone();
+    event.correlation_id = Some(
+        meta.correlation_id
+            .clone()
+            .unwrap_or_else(|| Id::new().to_string()),
+    );
+    event.outcome = Outcome::Success;
+}
+
+/// Whether a string is a plausible BLAKE3 hex digest (64 hex chars).
+pub fn is_blake3_hex(value: &str) -> bool {
+    value.len() == BLAKE3_HEX_LEN && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::SqlitePool;
+
+    const TEST_USER_ID: &str = "user-test-1";
+    const TEST_USER_EMAIL: &str = "test@example.invalid";
+
+    async fn test_db() -> Db {
+        let pool = SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("in-memory pool");
+        sqlx::migrate!("../../migrations")
+            .run(&pool)
+            .await
+            .expect("migrations must apply");
+        Db::from_pool(pool)
+    }
+
+    async fn seed_user(db: &Db) {
+        let now_ms = now_epoch_ms();
+        sqlx::query(
+            "INSERT INTO users (id, email, password_hash, display_name, created_at, updated_at) \
+             VALUES (?, ?, 'x', 'Test', ?, ?)",
+        )
+        .bind(TEST_USER_ID)
+        .bind(TEST_USER_EMAIL)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(db.pool())
+        .await
+        .expect("seed user");
+    }
+
+    fn actor() -> Actor {
+        Actor::new(TEST_USER_ID, false)
+    }
+
+    fn meta() -> RequestMeta {
+        RequestMeta::default()
+    }
+
+    async fn write_staging(dir: &std::path::Path, data: &[u8]) -> std::path::PathBuf {
+        let path = dir.join(format!("staging-{}.part", Id::new()));
+        tokio::fs::write(&path, data).await.expect("write staging");
+        path
+    }
+
+    #[test]
+    fn name_validation_rejects_separators_empty_and_dot_names() {
+        assert!(validate_name("report.pdf").is_ok());
+        assert!(validate_name("").is_err());
+        assert!(validate_name(".").is_err());
+        assert!(validate_name("..").is_err());
+        assert!(validate_name("a/b").is_err());
+        assert!(validate_name("a\\b").is_err());
+        assert!(validate_name("a\0b").is_err());
+        assert!(validate_name(&"x".repeat(MAX_NAME_CHARS + 1)).is_err());
+        assert!(validate_name(&"x".repeat(MAX_NAME_CHARS)).is_ok());
+    }
+
+    #[test]
+    fn range_parsing_covers_full_open_suffix_and_bad_ranges() {
+        assert_eq!(parse_range(None, 100), RangeOutcome::Full);
+        assert_eq!(
+            parse_range(Some("bytes=0-99"), 100),
+            RangeOutcome::Ranged { start: 0, end: 99 }
+        );
+        assert_eq!(
+            parse_range(Some("bytes=10-"), 100),
+            RangeOutcome::Ranged { start: 10, end: 99 }
+        );
+        assert_eq!(
+            parse_range(Some("bytes=-10"), 100),
+            RangeOutcome::Ranged { start: 90, end: 99 }
+        );
+        assert_eq!(
+            parse_range(Some("bytes=0-1000"), 100),
+            RangeOutcome::Ranged { start: 0, end: 99 }
+        );
+        assert_eq!(parse_range(Some("bytes=100-200"), 100), RangeOutcome::Unsatisfiable);
+        assert_eq!(parse_range(Some("bytes=50-10"), 100), RangeOutcome::Unsatisfiable);
+        assert_eq!(parse_range(Some("bytes=-0"), 100), RangeOutcome::Unsatisfiable);
+        assert_eq!(parse_range(Some("bytes=0-0"), 0), RangeOutcome::Unsatisfiable);
+        // Multi-range and garbage are ignored (full response), not 416.
+        assert_eq!(parse_range(Some("bytes=0-9,20-29"), 100), RangeOutcome::Full);
+        assert_eq!(parse_range(Some("items=0-9"), 100), RangeOutcome::Full);
+        assert_eq!(parse_range(Some("bytes=abc"), 100), RangeOutcome::Full);
+    }
+
+    #[tokio::test]
+    async fn nested_folders_and_duplicate_name_conflict() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        let actor = actor();
+        let top = create_folder(&db, &actor, &meta(), None, "Docs")
+            .await
+            .expect("create folder");
+        let child = create_folder(&db, &actor, &meta(), Some(&top.id), "2026")
+            .await
+            .expect("create nested folder");
+        assert_eq!(child.parent_id.as_deref(), Some(top.id.as_str()));
+        let clash = create_folder(&db, &actor, &meta(), Some(&top.id), "2026").await;
+        assert!(clash.is_err(), "duplicate folder name must conflict");
+        assert!(validate_name("bad/name").is_err());
+    }
+
+    #[tokio::test]
+    async fn finalize_twice_dedups_to_one_blob_with_refcount_two() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        let dir = std::env::temp_dir().join(format!("od-files-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let blobs = crate::storage::LocalBlobStore::new(dir.join("blobs"));
+        let jobs = JobQueue::new(db.clone());
+        let data = b"same bytes, uploaded twice";
+        let first_path = write_staging(&dir, data).await;
+        let first = finalize_upload(
+            &db, &blobs, &jobs, &actor(), &meta(), None, "a.txt", &first_path, data.len() as u64, None,
+        )
+        .await
+        .expect("first upload");
+        assert!(first.is_new_file);
+        assert!(!first.deduped);
+        let second_path = write_staging(&dir, data).await;
+        let second = finalize_upload(
+            &db, &blobs, &jobs, &actor(), &meta(), None, "b.txt", &second_path, data.len() as u64, None,
+        )
+        .await
+        .expect("second upload");
+        assert_eq!(first.blob_hash, second.blob_hash);
+        assert!(second.deduped);
+        let ref_count: i64 = sqlx::query_scalar("SELECT ref_count FROM blobs WHERE hash = ?")
+            .bind(&first.blob_hash)
+            .fetch_one(db.pool())
+            .await
+            .expect("refcount");
+        assert_eq!(ref_count, 2);
+        let blob_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blobs")
+            .fetch_one(db.pool())
+            .await
+            .expect("blob count");
+        assert_eq!(blob_rows, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn overwrite_creates_a_new_version_and_trash_uses_a_marker() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        let dir = std::env::temp_dir().join(format!("od-files-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let blobs = crate::storage::LocalBlobStore::new(dir.join("blobs"));
+        let jobs = JobQueue::new(db.clone());
+        let first_path = write_staging(&dir, b"version one").await;
+        let first = finalize_upload(
+            &db, &blobs, &jobs, &actor(), &meta(), None, "doc.txt", &first_path,
+            b"version one".len() as u64, None,
+        )
+        .await
+        .expect("v1");
+        let second_path = write_staging(&dir, b"version two!").await;
+        let second = finalize_upload(
+            &db, &blobs, &jobs, &actor(), &meta(), None, "doc.txt", &second_path,
+            b"version two!".len() as u64, None,
+        )
+        .await
+        .expect("v2");
+        assert_eq!(first.file_id, second.file_id);
+        assert!(!second.is_new_file);
+        let file = get_file(&db, &actor(), &first.file_id).await.expect("get file");
+        assert_eq!(file.current_version, Some(2));
+        // The metadata version is independent of the content version:
+        // two content versions exist, but the metadata version is still
+        // 1 (no rename/move yet). A stale base_version is a 409.
+        assert_eq!(file.version, 1);
+        let stale = rename_or_move_file(&db, &actor(), &meta(), &first.file_id, Some("renamed.txt"), None, 0).await;
+        assert!(stale.is_err(), "stale base_version must conflict");
+        let unchanged = get_file(&db, &actor(), &first.file_id).await.expect("get file");
+        assert_eq!(unchanged.name, "doc.txt");
+        assert_eq!(unchanged.current_version, Some(2));
+        // Rename with the right base_version works and bumps the
+        // metadata version; the old base_version is now stale.
+        let renamed = rename_or_move_file(&db, &actor(), &meta(), &first.file_id, Some("renamed.txt"), None, 1)
+            .await
+            .expect("rename with current base_version");
+        assert_eq!(renamed.name, "renamed.txt");
+        assert_eq!(renamed.version, 2);
+        let stale_again = rename_or_move_file(&db, &actor(), &meta(), &first.file_id, Some("again.txt"), None, 1).await;
+        assert!(stale_again.is_err(), "used base_version must conflict");
+        // Trash creates a delete-marker version (v3) and flags the file.
+        let trashed = trash_file(&db, &actor(), &meta(), &first.file_id)
+            .await
+            .expect("trash");
+        assert!(trashed.is_deleted);
+        assert_eq!(trashed.current_version, Some(3));
+        let marker: i64 = sqlx::query_scalar(
+            "SELECT is_delete_marker FROM versions WHERE id = ?",
+        )
+        .bind(trashed.current_version_id.as_deref().unwrap_or(""))
+        .fetch_one(db.pool())
+        .await
+        .expect("marker flag");
+        assert_eq!(marker, 1);
+        // Restore creates a new content version (v4) pointing at v2's blob.
+        let restored = restore_file(&db, &actor(), &meta(), &first.file_id)
+            .await
+            .expect("restore");
+        assert!(!restored.is_deleted);
+        assert_eq!(restored.current_version, Some(4));
+        assert_eq!(restored.size_bytes, Some(b"version two!".len() as i64));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

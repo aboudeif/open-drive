@@ -1,0 +1,244 @@
+//! Activity timeline (doc 02 FR-L1, FR-L6).
+//!
+//! Reverse-chronological, grouped by day, filter chips by event
+//! category and actor, cursor pagination on `(created_at, seq)`.
+//! Rows render from server-side template keys + parameters (FR-L1 /
+//! NFR-I3) via [`crate::api::render_activity_event`], never from raw
+//! stored payloads.
+
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::api::{ActivityEvent, ApiError, list_activity, list_file_activity, render_activity_event};
+use crate::constants::ACTIVITY_CATEGORIES;
+use crate::format::format_timestamp_ms;
+use crate::i18n::{Locale, tr, use_locale};
+
+/// Activity timeline. `file_id = None` renders the comprehensive log
+/// (FR-L6); `Some(id)` renders that file's per-file history (FR-L1).
+#[component]
+pub fn ActivityTimeline(file_id: Option<String>) -> impl IntoView {
+    let locale = use_locale();
+    let events: RwSignal<Vec<ActivityEvent>> = RwSignal::new(Vec::new());
+    let next_token: RwSignal<Option<String>> = RwSignal::new(None);
+    let loading: RwSignal<bool> = RwSignal::new(false);
+    let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
+    let category: RwSignal<Option<String>> = RwSignal::new(None);
+    let actor: RwSignal<String> = RwSignal::new(String::new());
+    let from: RwSignal<String> = RwSignal::new(String::new());
+    let to: RwSignal<String> = RwSignal::new(String::new());
+    let file_id_for_load = file_id.clone();
+
+    let load_page = std::rc::Rc::new(move |token: Option<String>, reset: bool| {
+        let file_id = file_id_for_load.clone();
+        let category_value = category.get();
+        let actor_value = actor.get();
+        let from_value = from.get();
+        let to_value = to.get();
+        loading.set(true);
+        spawn_local(async move {
+            let result = match &file_id {
+                Some(id) => list_file_activity(id, token.as_deref()).await,
+                None => {
+                    list_activity(
+                        category_value.as_deref(),
+                        if actor_value.is_empty() {
+                            None
+                        } else {
+                            Some(&actor_value)
+                        },
+                        if from_value.is_empty() {
+                            None
+                        } else {
+                            Some(&from_value)
+                        },
+                        if to_value.is_empty() {
+                            None
+                        } else {
+                            Some(&to_value)
+                        },
+                        token.as_deref(),
+                    )
+                    .await
+                }
+            };
+            loading.set(false);
+            match result {
+                Ok(list) => {
+                    error.set(None);
+                    next_token.set(list.next_page_token);
+                    if reset {
+                        events.set(list.items);
+                    } else {
+                        events.update(|current| current.extend(list.items));
+                    }
+                }
+                Err(err) => error.set(Some(err)),
+            }
+        });
+    });
+    load_page(None, true);
+
+    let apply_filters = {
+        let load_page = load_page.clone();
+        move |_| load_page(None, true)
+    };
+    let load_more = {
+        let load_page = load_page.clone();
+        move |_| {
+            if let Some(token) = next_token.get() {
+                load_page(Some(token), false);
+            }
+        }
+    };
+
+    view! {
+        <section class="activity" aria-label=move || tr("activity.title") data-testid="activity-timeline">
+            <Show when=move || file_id.is_none() fallback=|| view! { <></> }>
+                <div class="activity-filters">
+                    <div class="filter-chips" role="group" aria-label=move || tr("activity.filter_category")>
+                        <button
+                            type="button"
+                            class="chip"
+                            class:chip-active=move || category.get().is_none()
+                            aria-pressed=move || category.get().is_none().to_string()
+                            on:click=move |_| category.set(None)
+                        >{move || tr("activity.filter_all")}</button>
+                        <For each=move || ACTIVITY_CATEGORIES key=|name| *name let:category_name>
+                            <ActivityChip category_name=category_name category=category />
+                        </For>
+                    </div>
+                    <label class="form-field">
+                        <span>{move || tr("activity.filter_actor")}</span>
+                        <input
+                            type="text"
+                            data-testid="activity-actor-filter"
+                            prop:value=move || actor.get()
+                            on:input=move |ev| actor.set(event_target_value(&ev))
+                        />
+                    </label>
+                    <label class="form-field">
+                        <span>{move || tr("activity.filter_from")}</span>
+                        <input
+                            type="date"
+                            data-testid="activity-from-filter"
+                            prop:value=move || from.get()
+                            on:input=move |ev| from.set(event_target_value(&ev))
+                        />
+                    </label>
+                    <label class="form-field">
+                        <span>{move || tr("activity.filter_to")}</span>
+                        <input
+                            type="date"
+                            data-testid="activity-to-filter"
+                            prop:value=move || to.get()
+                            on:input=move |ev| to.set(event_target_value(&ev))
+                        />
+                    </label>
+                    <button type="button" class="btn" data-testid="activity-apply-filters" on:click=apply_filters>
+                        {move || tr("activity.apply_filters")}
+                    </button>
+                </div>
+            </Show>
+            <Show
+                when=move || !events.get().is_empty()
+                fallback=|| view! {
+                    <p>{move || tr("activity.empty")}</p>
+                }
+            >
+                <ActivityGroups events=events locale=locale />
+            </Show>
+            <Show when=move || loading.get() fallback=|| view! { <></> }>
+                <p>{move || tr("common.loading")}</p>
+            </Show>
+            <Show when=move || next_token.get().is_some() fallback=|| view! { <></> }>
+                <button type="button" class="btn" data-testid="activity-load-more" on:click=load_more>
+                    {move || tr("files.load_more")}
+                </button>
+            </Show>
+            <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
+                <p class="error" role="alert">
+                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                </p>
+            </Show>
+        </section>
+    }
+}
+
+/// One category filter chip.
+#[component]
+fn ActivityChip(category_name: &'static str, category: RwSignal<Option<String>>) -> impl IntoView {
+    let locale = use_locale();
+    let is_active = move || category.get().as_deref() == Some(category_name);
+    let set = move |_| {
+        category.set(if is_active() {
+            None
+        } else {
+            Some(category_name.to_string())
+        });
+    };
+    view! {
+        <button
+            type="button"
+            class="chip"
+            class:chip-active=move || category.get().as_deref() == Some(category_name)
+            aria-pressed=move || (category.get().as_deref() == Some(category_name)).to_string()
+            on:click=set
+        >{move || tr(&format!("activity.category_{category_name}"), locale.get())}</button>
+    }
+}
+
+/// Group consecutive events by their UTC date (doc 02 FR-L1).
+/// Pure function so the grouping re-runs whenever the events signal
+/// changes (computed inside the `For` closure, not once at setup).
+fn group_events(events: &[ActivityEvent]) -> Vec<(String, Vec<ActivityEvent>)> {
+    let mut groups: Vec<(String, Vec<ActivityEvent>)> = Vec::new();
+    for event in events {
+        let day = event.day.clone();
+        match groups.last_mut() {
+            Some((last_day, items)) if *last_day == day => items.push(event.clone()),
+            _ => groups.push((day, vec![event.clone()])),
+        }
+    }
+    groups
+}
+
+/// Day-grouped event rows. Grouping is by the date part of the
+/// server-set UTC timestamp (doc 02 FR-L3: server time, never client).
+#[component]
+fn ActivityGroups(events: RwSignal<Vec<ActivityEvent>>, locale: RwSignal<Locale>) -> impl IntoView {
+    view! {
+        <div class="timeline">
+            <For each=move || group_events(&events.get()) key=|group| group.0.clone() let:group>
+                <section class="timeline-day">
+                    <h3>{group.0.clone()}</h3>
+                    <ul>
+                        <For
+                            each={
+                                let rows = group.1.clone();
+                                move || rows.clone()
+                            }
+                            key=|event| event.seq
+                            let:event
+                        >
+                            <li class="timeline-row" data-testid="activity-row">
+                                <span class="timeline-actor">
+                                    {event.actor_label.clone().unwrap_or_default()}
+                                </span>
+                                <span class="timeline-text">
+                                    {render_activity_event(&event, locale.get())}
+                                </span>
+                                <span class="timeline-file">
+                                    {event.file_name_snapshot.clone().unwrap_or_default()}
+                                </span>
+                                <time datetime=format_timestamp_ms(event.occurred_at)>
+                                    {format_timestamp_ms(event.occurred_at)}
+                                </time>
+                            </li>
+                        </For>
+                    </ul>
+                </section>
+            </For>
+        </div>
+    }
+}

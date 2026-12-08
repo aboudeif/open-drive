@@ -1,0 +1,548 @@
+//! File browser (doc 02 FR-F1, FR-F5–F8, FR-D1).
+//!
+//! Cursor pagination (FR-F8), breadcrumbs, rename/move/delete dialogs,
+//! trash view with restore + permanent delete, versions, sharing and
+//! comments. `category` filters the view (D1: Files = everything);
+//! `gallery` renders the image grid + lightbox instead of the table.
+//! Breadcrumbs are kept locally: the server has no ancestor endpoint
+//! yet (NEED N2), so a fresh page load starts at the root.
+//!
+//! Ownership note: row handlers each own an `Rc` clone of the row's
+//! item, so no `move` closure takes a value another handler still
+//! needs; the reload action is a `Copy` `Callback<()>`.
+
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::api::{ApiError, FileItem, create_folder, list_files};
+use crate::components::comments::CommentsPanel;
+use crate::components::dialogs::{
+    DeleteDialog, MoveDialog, RenameDialog, TrashRestoreButton, VersionsDialog,
+};
+use crate::components::lightbox::Lightbox;
+use crate::components::share_dialog::ShareDialog;
+use crate::components::upload_zone::UploadZone;
+use crate::format::format_size;
+use crate::i18n::{Locale, tr, tr_params, use_locale};
+
+/// File browser. `category`: `""` (all files, D1), `"image"` or
+/// `"audio"`. `trash`: render the trash view. `gallery`: grid + lightbox.
+#[component]
+pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl IntoView {
+    let locale = use_locale();
+    let parent_id: RwSignal<Option<String>> = RwSignal::new(None);
+    let breadcrumbs: RwSignal<Vec<(String, String)>> = RwSignal::new(Vec::new());
+    let items: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
+    let next_token: RwSignal<Option<String>> = RwSignal::new(None);
+    let loading: RwSignal<bool> = RwSignal::new(false);
+    let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
+    let new_folder_name: RwSignal<String> = RwSignal::new(String::new());
+    let show_new_folder: RwSignal<bool> = RwSignal::new(false);
+    let rename_target: RwSignal<Option<FileItem>> = RwSignal::new(None);
+    let move_target: RwSignal<Option<FileItem>> = RwSignal::new(None);
+    let delete_target: RwSignal<Option<FileItem>> = RwSignal::new(None);
+    let versions_target: RwSignal<Option<FileItem>> = RwSignal::new(None);
+    let share_target: RwSignal<Option<FileItem>> = RwSignal::new(None);
+    let comments_target: RwSignal<Option<FileItem>> = RwSignal::new(None);
+    let lightbox_index: RwSignal<Option<usize>> = RwSignal::new(None);
+
+    let category_filter = if category.is_empty() {
+        None
+    } else {
+        Some(category)
+    };
+
+    let load_page = std::rc::Rc::new(move |token: Option<String>, reset: bool| {
+        let parent = parent_id.get();
+        loading.set(true);
+        spawn_local(async move {
+            match list_files(parent.as_deref(), category_filter, trash, token.as_deref()).await {
+                Ok(list) => {
+                    error.set(None);
+                    next_token.set(list.next_page_token);
+                    if reset {
+                        items.set(list.items);
+                    } else {
+                        items.update(|current| current.extend(list.items));
+                    }
+                }
+                Err(err) => error.set(Some(err)),
+            }
+            loading.set(false);
+        });
+    });
+    load_page(None, true);
+    // `Copy` reload handle for every dialog / upload callback.
+    let reload: Callback<()> = Callback::new({
+        let load_page = load_page.clone();
+        move |_| load_page(None, true)
+    });
+
+    let open_folder = move |folder: FileItem| {
+        breadcrumbs.update(|crumbs| crumbs.push((folder.id.clone(), folder.name.clone())));
+        parent_id.set(Some(folder.id));
+        load_page(None, true);
+    };
+    let go_crumb = std::rc::Rc::new(move |position: usize| {
+        let parent = {
+            let mut crumbs = breadcrumbs.get();
+            crumbs.truncate(position);
+            let parent = crumbs.last().map(|(id, _)| id.clone());
+            breadcrumbs.set(crumbs);
+            parent
+        };
+        parent_id.set(parent);
+        load_page(None, true);
+    });
+    let go_root = move |_| {
+        breadcrumbs.set(Vec::new());
+        parent_id.set(None);
+        load_page(None, true);
+    };
+
+    let create_folder_submit = move |_| {
+        let name = new_folder_name.get();
+        if name.trim().is_empty() {
+            return;
+        }
+        let parent = parent_id.get();
+        spawn_local(async move {
+            match create_folder(&name, parent.as_deref()).await {
+                Ok(_) => {
+                    new_folder_name.set(String::new());
+                    show_new_folder.set(false);
+                    reload.run(());
+                }
+                Err(err) => error.set(Some(err)),
+            }
+        });
+    };
+
+    let load_more = {
+        let load_page = load_page.clone();
+        move |_| {
+            if let Some(token) = next_token.get() {
+                load_page(Some(token), false);
+            }
+        }
+    };
+
+    let title_key = if trash {
+        "files.trash_title"
+    } else if gallery || category == "image" {
+        "images.title"
+    } else {
+        "files.title"
+    };
+
+    view! {
+        <section class="file-browser" aria-label=move || tr(title_key) data-testid="file-browser">
+            <h1>{move || tr(title_key)}</h1>
+
+            <Show when=move || !trash fallback=|| view! { <></> }>
+                <UploadZone
+                    parent_id=parent_id
+                    on_uploaded=move || reload.run(())
+                />
+            </Show>
+
+            <nav class="breadcrumbs" aria-label=move || tr("files.breadcrumb_root")>
+                <button type="button" class="btn btn-link" on:click=go_root>
+                    {move || tr("files.breadcrumb_root")}
+                </button>
+                <For
+                    each=move || breadcrumbs.get().into_iter().enumerate().collect::<Vec<(usize, (String, String))>>()
+                    key=|(position, _)| *position
+                    let:(position, crumb)
+                >
+                    <span class="breadcrumb-sep">"/"</span>
+                    <button
+                        type="button"
+                        class="btn btn-link"
+                        on:click={
+                            let go_crumb = go_crumb.clone();
+                            move |_| go_crumb(position + 1)
+                        }
+                    >{crumb.1.clone()}</button>
+                </For>
+            </nav>
+
+            <Show when=move || !trash && !gallery fallback=|| view! { <></> }>
+                <div class="browser-actions">
+                    <button
+                        type="button"
+                        class="btn"
+                        data-testid="new-folder-toggle"
+                        on:click=move |_| show_new_folder.update(|show| *show = !*show)
+                    >{move || tr("files.new_folder")}</button>
+                    <Show when=move || show_new_folder.get() fallback=|| view! { <></> }>
+                        <label class="form-field">
+                            <span>{move || tr("files.folder_name")}</span>
+                            <input
+                                type="text"
+                                data-testid="new-folder-input"
+                                prop:value=move || new_folder_name.get()
+                                on:input=move |ev| new_folder_name.set(event_target_value(&ev))
+                            />
+                        </label>
+                        <button type="button" class="btn btn-primary" data-testid="new-folder-submit" on:click=create_folder_submit>
+                            {move || tr("files.create")}
+                        </button>
+                    </Show>
+                </div>
+            </Show>
+
+            <Show
+                when=move || loading.get() && items.get().is_empty()
+                fallback=|| view! { <></> }
+            >
+                <p>{move || tr("common.loading")}</p>
+            </Show>
+            <Show
+                when=move || !loading.get() && items.get().is_empty()
+                fallback=|| view! { <></> }
+            >
+                <p>{move || tr(if trash { "files.trash_empty" } else { "files.empty" })}</p>
+            </Show>
+            <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
+                <p class="error" role="alert">
+                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                </p>
+            </Show>
+
+            <Show when=move || gallery fallback=|| view! {
+                <FileTable
+                    items=items
+                    trash=trash
+                    locale=locale
+                    on_open=open_folder
+                    on_rename=move |file: FileItem| rename_target.set(Some(file))
+                    on_move=move |file: FileItem| move_target.set(Some(file))
+                    on_delete=move |file: FileItem| delete_target.set(Some(file))
+                    on_versions=move |file: FileItem| versions_target.set(Some(file))
+                    on_share=move |file: FileItem| share_target.set(Some(file))
+                    on_comments=move |file: FileItem| comments_target.set(Some(file))
+                    on_reload=move || reload.run(())
+                />
+            }>
+                <GalleryGrid items=items on_open_lightbox=move |index: usize| lightbox_index.set(Some(index)) />
+            </Show>
+
+            <Show when=move || next_token.get().is_some() fallback=|| view! { <></> }>
+                <button type="button" class="btn" data-testid="load-more" on:click=load_more>
+                    {move || tr("files.load_more")}
+                </button>
+            </Show>
+
+            <Show when=move || rename_target.get().is_some() fallback=|| view! { <></> }>
+                {move || rename_target.get().map(|file| view! {
+                    <RenameDialog
+                        file=file
+                        on_close=move || rename_target.set(None)
+                        on_renamed=move || reload.run(())
+                    />
+                })}
+            </Show>
+            <Show when=move || move_target.get().is_some() fallback=|| view! { <></> }>
+                {move || move_target.get().map(|file| view! {
+                    <MoveDialog
+                        file=file
+                        on_close=move || move_target.set(None)
+                        on_moved=move || reload.run(())
+                    />
+                })}
+            </Show>
+            <Show when=move || delete_target.get().is_some() fallback=|| view! { <></> }>
+                {move || delete_target.get().map(|file| view! {
+                    <DeleteDialog
+                        file=file
+                        permanent=trash
+                        on_close=move || delete_target.set(None)
+                        on_deleted=move || reload.run(())
+                    />
+                })}
+            </Show>
+            <Show when=move || versions_target.get().is_some() fallback=|| view! { <></> }>
+                {move || versions_target.get().map(|file| view! {
+                    <VersionsDialog
+                        file=file
+                        on_close=move || versions_target.set(None)
+                        on_restored=move || reload.run(())
+                    />
+                })}
+            </Show>
+            <Show when=move || share_target.get().is_some() fallback=|| view! { <></> }>
+                {move || share_target.get().map(|file| view! {
+                    <ShareDialog file=file on_close=move || share_target.set(None) />
+                })}
+            </Show>
+            <Show when=move || comments_target.get().is_some() fallback=|| view! { <></> }>
+                {move || comments_target.get().map(|file| view! {
+                    <div class="comments-drawer">
+                        <button type="button" class="btn" on:click=move |_| comments_target.set(None)>
+                            {move || tr("common.close")}
+                        </button>
+                        <CommentsPanel file_id=file.id.clone() />
+                    </div>
+                })}
+            </Show>
+            <Show when=move || lightbox_index.get().is_some() fallback=|| view! { <></> }>
+                {move || {
+                    let index = lightbox_index.get().unwrap_or(0);
+                    let images: Vec<FileItem> = items
+                        .get()
+                        .into_iter()
+                        .filter(|item| item.is_image())
+                        .collect();
+                    let origin_id = images
+                        .get(index)
+                        .map(|image| format!("thumb-{}", image.id))
+                        .unwrap_or_default();
+                    view! {
+                        <Lightbox
+                            images=images
+                            start_index=index
+                            origin_id=origin_id
+                            on_close=move || lightbox_index.set(None)
+                        />
+                    }
+                }}
+            </Show>
+        </section>
+    }
+}
+
+/// File table (list mode) with per-row actions.
+#[component]
+#[allow(clippy::too_many_arguments)]
+fn FileTable(
+    items: RwSignal<Vec<FileItem>>,
+    trash: bool,
+    locale: RwSignal<Locale>,
+    #[prop(into)] on_open: Callback<FileItem>,
+    #[prop(into)] on_rename: Callback<FileItem>,
+    #[prop(into)] on_move: Callback<FileItem>,
+    #[prop(into)] on_delete: Callback<FileItem>,
+    #[prop(into)] on_versions: Callback<FileItem>,
+    #[prop(into)] on_share: Callback<FileItem>,
+    #[prop(into)] on_comments: Callback<FileItem>,
+    #[prop(into)] on_reload: Callback<()>,
+) -> impl IntoView {
+    view! {
+        <table class="file-list" data-testid="file-list">
+            <thead>
+                <tr>
+                    <th>{move || tr("files.name")}</th>
+                    <th>{move || tr("files.size")}</th>
+                    <th>{move || tr("files.modified")}</th>
+                    <th><span class="visually-hidden">{move || tr("files.actions")}</span></th>
+                </tr>
+            </thead>
+            <tbody>
+                <For each=move || items.get() key=|item| item.id.clone() let:item>
+                    <FileRow
+                        item=item
+                        trash=trash
+                        locale=locale
+                        on_open=on_open
+                        on_rename=on_rename
+                        on_move=on_move
+                        on_delete=on_delete
+                        on_versions=on_versions
+                        on_share=on_share
+                        on_comments=on_comments
+                        on_reload=on_reload
+                    />
+                </For>
+            </tbody>
+        </table>
+    }
+}
+
+/// One file/folder row. The item is shared by `Rc` so each action
+/// handler owns its own handle to it.
+#[component]
+#[allow(clippy::too_many_arguments)]
+fn FileRow(
+    item: FileItem,
+    trash: bool,
+    locale: RwSignal<Locale>,
+    #[prop(into)] on_open: Callback<FileItem>,
+    #[prop(into)] on_rename: Callback<FileItem>,
+    #[prop(into)] on_move: Callback<FileItem>,
+    #[prop(into)] on_delete: Callback<FileItem>,
+    #[prop(into)] on_versions: Callback<FileItem>,
+    #[prop(into)] on_share: Callback<FileItem>,
+    #[prop(into)] on_comments: Callback<FileItem>,
+    #[prop(into)] on_reload: Callback<()>,
+) -> impl IntoView {
+    let is_folder = item.is_folder();
+    let download_href = item.content_url("original");
+    let compressed_href = item.content_url("compressed");
+    let has_compressed = item
+        .compression
+        .as_ref()
+        .and_then(|info| info.compressed_size_bytes)
+        .is_some();
+    // Compression report parts (data only); the locale text is composed
+    // inside a reactive closure below, so a language switch re-renders it.
+    let compression_parts: Option<(String, String, String, String, String)> =
+        item.compression.as_ref().map(|info| {
+            let mode_key = match info.mode.as_deref() {
+                Some("lossless") => "files.compression_lossless",
+                Some("already_optimized") => "files.compression_already_optimized",
+                _ => "files.compression_visually_lossless",
+            };
+            (
+                format_size(info.original_size_bytes),
+                format_size(info.compressed_size_bytes.unwrap_or(info.original_size_bytes)),
+                info.saving_percent
+                    .map(|percent| format!("{percent:.0}%"))
+                    .unwrap_or_default(),
+                info.quality_label.clone().unwrap_or_default(),
+                mode_key.to_string(),
+            )
+        });
+    let compression_parts_for_when = compression_parts.clone();
+    let compression_parts_for_text = compression_parts.clone();
+    let unread = item.unread_comment_count;
+    let mime_mismatch = item.mime_mismatch;
+    let name_for_file = item.name.clone();
+    let name_for_folder = item.name.clone();
+    let updated_at = crate::format::format_timestamp_ms(item.updated_at);
+    let size_text = format_size(item.size_bytes);
+    let item = std::rc::Rc::new(item);
+    let open_item = item.clone();
+    let share_item = item.clone();
+    let comments_item = item.clone();
+    let rename_item = item.clone();
+    let move_item = item.clone();
+    let versions_item = item.clone();
+    let delete_item = item.clone();
+    let delete_item_permanent = delete_item.clone();
+    let restore_item = item.clone();
+
+    view! {
+        <tr data-testid="file-row">
+            <td>
+                <Show
+                    when=move || is_folder
+                    fallback=move || view! { <span class="file-name">{name_for_file}</span> }
+                >
+                    <button
+                        type="button"
+                        class="btn btn-link file-name"
+                        data-testid="folder-open"
+                        on:click=move |_| on_open.run((*open_item).clone())
+                    >{name_for_folder}</button>
+                </Show>
+                <Show when=move || mime_mismatch fallback=|| view! { <></> }>
+                    <span class="warning" role="alert">{move || tr("files.mime_mismatch_warning")}</span>
+                </Show>
+                <Show when=move || compression_parts_for_when.is_some() fallback=|| view! { <></> }>
+                    <span class="compression-info">
+                        {move || {
+                            let parts = compression_parts_for_text.clone().unwrap_or_default();
+                            tr_params(
+                                "files.compression",
+                                locale.get(),
+                                &[
+                                    ("original", &parts.0),
+                                    ("compressed", &parts.1),
+                                    ("saving", &parts.2),
+                                    ("quality", &parts.3),
+                                    ("mode", &tr(&parts.4, locale.get())),
+                                ],
+                            )
+                        }}
+                    </span>
+                </Show>
+            </td>
+            <td>{size_text}</td>
+            <td>{updated_at}</td>
+            <td class="row-actions">
+                <Show when=move || !is_folder fallback=|| view! { <></> }>
+                    <a class="btn" href=download_href data-testid="file-download" download>
+                        {move || tr("files.download")}
+                    </a>
+                </Show>
+                <Show when=move || !is_folder && has_compressed fallback=|| view! { <></> }>
+                    <a class="btn" href=compressed_href download>
+                        {move || tr("files.download_compressed")}
+                    </a>
+                </Show>
+                <Show when=move || trash fallback=|| view! {
+                    <button type="button" class="btn" data-testid="file-share" on:click=move |_| on_share.run((*share_item).clone())>
+                        {move || tr("files.share")}
+                    </button>
+                    <button type="button" class="btn" data-testid="file-comments" on:click=move |_| on_comments.run((*comments_item).clone())>
+                        {move || tr("files.comments")}
+                        <Show when=move || unread > 0 fallback=|| view! { <></> }>
+                            <span class="badge">{unread}</span>
+                        </Show>
+                    </button>
+                    <button type="button" class="btn" data-testid="file-rename" on:click=move |_| on_rename.run((*rename_item).clone())>
+                        {move || tr("files.rename")}
+                    </button>
+                    <button type="button" class="btn" data-testid="file-move" on:click=move |_| on_move.run((*move_item).clone())>
+                        {move || tr("files.move")}
+                    </button>
+                    <button type="button" class="btn" data-testid="file-versions" on:click=move |_| on_versions.run((*versions_item).clone())>
+                        {move || tr("files.versions")}
+                    </button>
+                    <button type="button" class="btn btn-danger" data-testid="file-delete" on:click=move |_| on_delete.run((*delete_item).clone())>
+                        {move || tr("files.delete")}
+                    </button>
+                }>
+                    <TrashRestoreButton file=(*restore_item).clone() on_restored=move || on_reload.run(()) />
+                    <button type="button" class="btn btn-danger" data-testid="file-delete-permanent" on:click=move |_| on_delete.run((*delete_item_permanent).clone())>
+                        {move || tr("files.delete")}
+                    </button>
+                </Show>
+            </td>
+        </tr>
+    }
+}
+
+/// Image grid (gallery mode): lazy thumbnails, Enter/Space opens the
+/// lightbox via the native button.
+#[component]
+fn GalleryGrid(
+    items: RwSignal<Vec<FileItem>>,
+    #[prop(into)] on_open_lightbox: Callback<usize>,
+) -> impl IntoView {
+    view! {
+        <div class="gallery-grid" data-testid="gallery-grid">
+            <For
+                each=move || items.get().into_iter().filter(|item| item.is_image()).collect::<Vec<FileItem>>()
+                key=|image| image.id.clone()
+                let:image
+            >
+                {move || {
+                    let index = items
+                        .get()
+                        .into_iter()
+                        .filter(|item| item.is_image())
+                        .position(|candidate| candidate.id == image.id)
+                        .unwrap_or(0);
+                    let thumb_id = format!("thumb-{}", image.id);
+                    let thumb_src = image.grid_thumbnail_url();
+                    let alt = image.name.clone();
+                    view! {
+                        <button
+                            type="button"
+                            class="thumb"
+                            id=thumb_id
+                            data-testid="gallery-thumb"
+                            aria-label=move || tr("images.open_lightbox")
+                            on:click=move |_| on_open_lightbox.run(index)
+                        >
+                            <img src=thumb_src alt=alt loading="lazy" width="256" height="256" />
+                            <span>{image.name.clone()}</span>
+                        </button>
+                    }
+                }}
+            </For>
+        </div>
+    }
+}

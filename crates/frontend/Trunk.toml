@@ -1,0 +1,8 @@
+# Trunk build configuration for the Leptos CSR frontend.
+# Build with: trunk build  (output: crates/frontend/dist/)
+[build]
+target = "index.html"
+dist = "dist"
+# The wasm binary is the only asset Trunk needs to bundle for the skeleton.
+[watch]
+ignore = ["dist"]

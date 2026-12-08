@@ -1,0 +1,29 @@
+# Litestream continuous backup (FR-O3).
+# Replicates the SQLite WAL to S3-compatible storage, with point-in-time
+# restore. Run alongside the server, e.g. as a second process in the same
+# container or as a sidecar:
+#   litestream replicate -config litestream.yml
+# Restore into a fresh instance:
+#   litestream restore -config litestream.yml /data/open-drive.db
+# The blob directory (/data/blobs) must be snapshotted separately
+# (e.g. rclone sync); a database backup alone leaves references to files
+# that no longer exist.
+#
+# Fill in the S3-compatible endpoint, bucket and credentials from your
+# own storage (Garage, RustFS, or any S3 provider). Never commit real
+# credentials here — pass them as environment variables.
+dbs:
+  - path: /data/open-drive.db
+    replicas:
+      - type: s3
+        bucket: ${LITESTREAM_BUCKET}
+        path: open-drive
+        endpoint: ${LITESTREAM_ENDPOINT}
+        region: ${LITESTREAM_REGION:-us-east-1}
+        access-key-id: ${LITESTREAM_ACCESS_KEY_ID}
+        secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}
+        # Sync the WAL every 10 seconds; snapshot (full backup) daily.
+        sync-interval: 10s
+        snapshot-interval: 24h
+        retention: 720h
+        retention-check-interval: 24h

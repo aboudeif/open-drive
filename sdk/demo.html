@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Open Drive SDK demo — third-party page</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+    label { display: block; margin: 1rem 0 0.25rem; }
+    input, button { font: inherit; }
+    input[type="password"], input[type="text"] { width: 100%; box-sizing: border-box; }
+    #log { white-space: pre-wrap; background: #f4f4f4; padding: 1rem; margin-top: 1rem; min-height: 4rem; }
+  </style>
+</head>
+<body>
+  <h1>Open Drive SDK demo</h1>
+  <p>
+    A minimal third-party page using the SDK. Paste a short-lived upload
+    token (minted server-side with an API key — never paste an API key
+    here), pick a file, and upload. This page is the fixture for the
+    Playwright SDK test (<code>tests/e2e/sdk.spec.ts</code>).
+  </p>
+
+  <label for="token">Upload token (JWT, 5–15 min)</label>
+  <input id="token" type="password" autocomplete="off" placeholder="eyJ...">
+  <label for="baseUrl">Server base URL</label>
+  <input id="baseUrl" type="text" autocomplete="off" placeholder="https://drive.example.com">
+  <label for="file">File</label>
+  <input id="file" type="file">
+  <p><button id="upload" type="button">Upload</button></p>
+  <pre id="log" aria-live="polite"></pre>
+
+  <!-- A same-origin frame used only by the E2E test to exercise the
+       SDK's postMessage origin+source validation (see the test hook
+       below). It is intentionally blank. -->
+  <iframe id="od-frame" src="about:blank" title="SDK frame fixture" hidden></iframe>
+
+  <script type="module">
+    import { createUploader } from './open-drive-sdk.js';
+
+    const logEl = document.querySelector('#log');
+    const tokenEl = document.querySelector('#token');
+    const baseUrlEl = document.querySelector('#baseUrl');
+    const fileEl = document.querySelector('#file');
+    let uploader = null;
+    let lastComplete = null;
+
+    function log(message) {
+      logEl.textContent += message + '\n';
+    }
+
+    function buildUploader() {
+      // The iframe target establishes the expected postMessage source,
+      // so the E2E test can prove forged messages are ignored.
+      uploader = createUploader({
+        token: tokenEl.value.trim(),
+        baseUrl: baseUrlEl.value.trim() || undefined,
+        target: document.querySelector('#od-frame'),
+      });
+      uploader.on('progress', ({ detail }) => {
+        log(`progress: ${detail.loaded} / ${detail.total}`);
+      });
+      uploader.on('complete', ({ detail }) => {
+        lastComplete = detail;
+        log(`complete: fileId=${detail.fileId} uploadId=${detail.uploadId}`);
+      });
+      uploader.on('error', ({ detail }) => {
+        log(`error: ${detail.code}`);
+      });
+      return uploader;
+    }
+
+    document.querySelector('#upload').addEventListener('click', async () => {
+      const file = fileEl.files[0];
+      if (!file) {
+        log('choose a file first');
+        return;
+      }
+      try {
+        buildUploader();
+        await uploader.upload(file);
+      } catch (error) {
+        // The error event already logged the stable code; the promise
+        // rejection carries the same object.
+        log(`rejected: ${error.code || 'upload_failed'}`);
+      }
+    });
+
+    // Test-only hook for tests/e2e/sdk.spec.ts. NOT part of the SDK's
+    // public API. It lets the E2E test dispatch synthetic postMessage
+    // events and observe whether the SDK accepted them.
+    window.__openDriveTest = {
+      /** The most recent accepted `complete` detail, or null. */
+      get lastComplete() { return lastComplete; },
+      /** Build the uploader (as the Upload button does) without a file. */
+      buildUploader,
+      /**
+       * Dispatch a synthetic message event as if from the trusted frame
+       * (correct origin AND correct source). Must be accepted.
+       */
+      dispatchLegitMessage() {
+        const frame = document.querySelector('#od-frame');
+        window.dispatchEvent(new MessageEvent('message', {
+          origin: window.location.origin,
+          source: frame.contentWindow,
+          data: { type: 'open-drive:complete', fileId: 'file-legit', uploadId: 'upload-legit' },
+        }));
+      },
+      /**
+       * Dispatch a synthetic message event as if from an attacker's
+       * page (wrong origin, wrong source). Must be ignored.
+       */
+      dispatchForgedMessage() {
+        window.dispatchEvent(new MessageEvent('message', {
+          origin: 'https://evil.example',
+          source: window,
+          data: { type: 'open-drive:complete', fileId: 'file-forged', uploadId: 'upload-forged' },
+        }));
+      },
+    };
+  </script>
+</body>
+</html>

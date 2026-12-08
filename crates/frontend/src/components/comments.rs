@@ -1,0 +1,397 @@
+//! Comments panel: one-level threads, replies, @mentions input,
+//! resolve/reopen, edit, delete tombstone, unread markers
+//! (doc 02 FR-M1–M6).
+//!
+//! Resolve/reopen is an action on a reply, never a direct PATCH of the
+//! `resolved` field (FR-M3). Edit is author-only and sets `edited_at`
+//! (FR-M4). Delete is a soft delete rendering as a tombstone; replies
+//! stay visible under it (FR-M4). @mentions are plain text in the MVP
+//! input; the server parses them at write time (FR-M2).
+
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::api::{
+    ApiError, Comment, delete_comment, edit_comment, list_comments, mark_comments_read,
+    post_comment, post_reply, use_session,
+};
+use crate::constants::COMMENT_MAX_CHARS;
+use crate::i18n::{tr, use_locale};
+
+/// Comments panel for one file.
+#[component]
+pub fn CommentsPanel(file_id: String) -> impl IntoView {
+    let locale = use_locale();
+    let session = use_session();
+    let comments: RwSignal<Vec<Comment>> = RwSignal::new(Vec::new());
+    /// Ids newer than the read marker, in list order (FR-M5). Computed
+    /// at load: everything after `last_read_comment_id`, or everything
+    /// when no marker exists yet.
+    let unread_ids: RwSignal<Vec<String>> = RwSignal::new(Vec::new());
+    let new_body: RwSignal<String> = RwSignal::new(String::new());
+    let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
+    let file_id_for_load = file_id.clone();
+
+    // `Rc` so the initial call, the submit handler and every thread's
+    // `on_changed` can each own a handle to the same loader.
+    let load = std::rc::Rc::new(move || {
+        let file_id = file_id_for_load.clone();
+        spawn_local(async move {
+            match list_comments(&file_id).await {
+                Ok(response) => {
+                    // Advance the read marker to the newest comment
+                    // (best effort; FR-M5).
+                    if let Some(newest) = response.comments.last() {
+                        let newest_id = newest.id.clone();
+                        let file_id = file_id.clone();
+                        spawn_local(async move {
+                            let _ = mark_comments_read(&file_id, &newest_id).await;
+                        });
+                    }
+                    let ids: Vec<String> =
+                        response.comments.iter().map(|comment| comment.id.clone()).collect();
+                    let unread: Vec<String> = match &response.last_read_comment_id {
+                        None => ids,
+                        Some(last) => match ids.iter().position(|id| id == last) {
+                            Some(position) => ids.into_iter().skip(position + 1).collect(),
+                            None => ids,
+                        },
+                    };
+                    unread_ids.set(unread);
+                    comments.set(response.comments);
+                }
+                Err(err) => error.set(Some(err)),
+            }
+        });
+    });
+    load();
+
+    let load_for_submit = load.clone();
+    let submit = move |_| {
+        let body = new_body.get();
+        if body.trim().is_empty() || body.chars().count() > COMMENT_MAX_CHARS {
+            error.set(Some(ApiError {
+                status: 0,
+                code: "validation_failed".to_string(),
+            }));
+            return;
+        }
+        let file_id = file_id.clone();
+        spawn_local(async move {
+            match post_comment(&file_id, &body).await {
+                Ok(_) => {
+                    new_body.set(String::new());
+                    error.set(None);
+                    load_for_submit();
+                }
+                Err(err) => error.set(Some(err)),
+            }
+        });
+    };
+
+    let remaining = move || COMMENT_MAX_CHARS.saturating_sub(new_body.get().chars().count());
+    let my_id = move || session.get().map(|user| user.id);
+
+    view! {
+        <section class="comments" aria-label=move || tr("comments.title") data-testid="comments-panel">
+            <h2>{move || tr("comments.title")}</h2>
+            <Show
+                when=move || !comments.get().is_empty()
+                fallback=|| view! { <p>{move || tr("comments.empty")}</p> }
+            >
+                <ul class="comment-threads">
+                    <For
+                        each=move || comments.get().into_iter().filter(|comment| comment.parent_comment_id.is_none()).collect::<Vec<Comment>>()
+                        key=|comment| comment.id.clone()
+                        let:thread
+                    >
+                        <CommentThread
+                            thread=thread
+                            comments=comments
+                            unread_ids=unread_ids
+                            my_id=my_id()
+                            file_id=file_id.clone()
+                            on_changed={
+                                let reload = load.clone();
+                                move || reload()
+                            }
+                        />
+                    </For>
+                </ul>
+            </Show>
+            <div class="comment-form">
+                <label class="form-field">
+                    <span>{move || tr("comments.add")}</span>
+                    <textarea
+                        data-testid="comment-input"
+                        maxlength=COMMENT_MAX_CHARS.to_string()
+                        prop:value=move || new_body.get()
+                        on:input=move |ev| new_body.set(event_target_value(&ev))
+                    />
+                </label>
+                <p class="hint">
+                    {move || tr("comments.mention_hint")} " · " {remaining()} " / " {COMMENT_MAX_CHARS}
+                </p>
+                <button type="button" class="btn btn-primary" data-testid="comment-submit" on:click=submit>
+                    {move || tr("comments.send")}
+                </button>
+            </div>
+            <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
+                <p class="error" role="alert">
+                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                </p>
+            </Show>
+        </section>
+    }
+}
+
+/// One top-level thread with its replies.
+#[component]
+fn CommentThread(
+    thread: Comment,
+    comments: RwSignal<Vec<Comment>>,
+    unread_ids: RwSignal<Vec<String>>,
+    my_id: Option<String>,
+    file_id: String,
+    #[prop(into)] on_changed: Callback<()>,
+) -> impl IntoView {
+    let reply_body: RwSignal<String> = RwSignal::new(String::new());
+    let replying: RwSignal<bool> = RwSignal::new(false);
+    // Each handler gets its own clone of the ids, so no handler moves
+    // the value another handler (or the view) still needs.
+    let thread_id_for_reply = thread.id.clone();
+    let file_id_for_reply = file_id.clone();
+    let thread_id_for_resolve = thread.id.clone();
+    let file_id_for_resolve = file_id.clone();
+    let thread_for_replies = thread.clone();
+    let is_resolved = thread.resolved;
+    let thread_for_view = thread.clone();
+
+    let submit_reply = move |_| {
+        let body = reply_body.get();
+        if body.trim().is_empty() || body.chars().count() > COMMENT_MAX_CHARS {
+            return;
+        }
+        let file_id = file_id_for_reply.clone();
+        let thread_id = thread_id_for_reply.clone();
+        let on_changed = on_changed;
+        spawn_local(async move {
+            if post_reply(&file_id, &thread_id, Some(&body), None)
+                .await
+                .is_ok()
+            {
+                reply_body.set(String::new());
+                replying.set(false);
+                on_changed.run(());
+            }
+        });
+    };
+
+    let resolve = std::rc::Rc::new(move |action: &'static str| {
+        let file_id = file_id_for_resolve.clone();
+        let thread_id = thread_id_for_resolve.clone();
+        let on_changed = on_changed;
+        spawn_local(async move {
+            if post_reply(&file_id, &thread_id, None, Some(action))
+                .await
+                .is_ok()
+            {
+                on_changed.run(());
+            }
+        });
+    });
+    let resolve_action = resolve.clone();
+    let reopen_action = resolve.clone();
+
+    let replies = move || {
+        comments
+            .get()
+            .into_iter()
+            .filter(|comment| comment.parent_comment_id.as_deref() == Some(thread_for_replies.id.as_str()))
+            .collect::<Vec<Comment>>()
+    };
+    view! {
+        <li class="comment-thread" class:resolved=is_resolved data-testid="comment-thread">
+            <CommentRow
+                comment=thread_for_view
+                my_id=my_id.clone()
+                file_id=file_id.clone()
+                unread_ids=unread_ids
+                on_changed=on_changed
+            />
+            <ul class="comment-replies">
+                <For each=replies key=|reply| reply.id.clone() let:reply>
+                    <li>
+                        <CommentRow
+                            comment=reply
+                            my_id=my_id.clone()
+                            file_id=file_id.clone()
+                            unread_ids=unread_ids
+                            on_changed=on_changed
+                        />
+                    </li>
+                </For>
+            </ul>
+            <Show when=move || !is_resolved fallback=|| view! { <p class="hint">{move || tr("comments.resolved")}</p> }>
+                <button
+                    type="button"
+                    class="btn"
+                    data-testid="comment-reply-toggle"
+                    on:click=move |_| replying.set(true)
+                >{move || tr("comments.reply")}</button>
+                <button
+                    type="button"
+                    class="btn"
+                    data-testid="comment-resolve"
+                    on:click=move |_| resolve_action("resolve")
+                >{move || tr("comments.resolve")}</button>
+            </Show>
+            <Show when=move || is_resolved fallback=|| view! { <></> }>
+                <button
+                    type="button"
+                    class="btn"
+                    data-testid="comment-reopen"
+                    on:click=move |_| reopen_action("reopen")
+                >{move || tr("comments.reopen")}</button>
+            </Show>
+            <Show when=move || replying.get() fallback=|| view! { <></> }>
+                <div class="comment-form">
+                    <label class="form-field">
+                        <span>{move || tr("comments.reply")}</span>
+                        <textarea
+                            data-testid="comment-reply-input"
+                            maxlength=COMMENT_MAX_CHARS.to_string()
+                            prop:value=move || reply_body.get()
+                            on:input=move |ev| reply_body.set(event_target_value(&ev))
+                        />
+                    </label>
+                    <button type="button" class="btn btn-primary" data-testid="comment-reply-submit" on:click=submit_reply>
+                        {move || tr("comments.send")}
+                    </button>
+                    <button type="button" class="btn" on:click=move |_| replying.set(false)>
+                        {move || tr("common.cancel")}
+                    </button>
+                </div>
+            </Show>
+        </li>
+    }
+}
+
+/// One comment row: body or tombstone, edit/delete for the author,
+/// unread marker when newer than the read marker (FR-M5).
+#[component]
+fn CommentRow(
+    comment: Comment,
+    my_id: Option<String>,
+    file_id: String,
+    unread_ids: RwSignal<Vec<String>>,
+    #[prop(into)] on_changed: Callback<()>,
+) -> impl IntoView {
+    let locale = use_locale();
+    let editing: RwSignal<bool> = RwSignal::new(false);
+    let edit_body: RwSignal<String> =
+        RwSignal::new(comment.body.clone().unwrap_or_default());
+    let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
+    let is_author = my_id.as_deref() == Some(comment.author_id.as_str());
+    let is_deleted = comment.deleted;
+    // Read once at render: `unread_ids` is set just before the comments
+    // that render this row, and a reload re-creates the row.
+    let is_unread = unread_ids.get().contains(&comment.id);
+    let author = comment
+        .author_label
+        .clone()
+        .unwrap_or_else(|| comment.author_id.clone());
+    // Precomputed display values: the view's `move` closures each take
+    // their own copy, so none of them moves the `comment` itself.
+    let created_at = crate::format::format_timestamp_ms(comment.created_at);
+    let was_edited = comment.edited_at.is_some();
+    let body = comment.body.clone().unwrap_or_default();
+    let comment_id_for_edit = comment.id.clone();
+    let comment_id_for_delete = comment.id.clone();
+    let file_id_for_edit = file_id.clone();
+    let file_id_for_delete = file_id.clone();
+
+    let save_edit = move |_| {
+        let body = edit_body.get();
+        if body.trim().is_empty() || body.chars().count() > COMMENT_MAX_CHARS {
+            return;
+        }
+        let file_id = file_id_for_edit.clone();
+        let comment_id = comment_id_for_edit.clone();
+        let on_changed = on_changed;
+        spawn_local(async move {
+            match edit_comment(&file_id, &comment_id, &body).await {
+                Ok(_) => {
+                    editing.set(false);
+                    on_changed.run(());
+                }
+                Err(err) => error.set(Some(err)),
+            }
+        });
+    };
+    let delete = move |_| {
+        let file_id = file_id_for_delete.clone();
+        let comment_id = comment_id_for_delete.clone();
+        let on_changed = on_changed;
+        spawn_local(async move {
+            if delete_comment(&file_id, &comment_id).await.is_ok() {
+                on_changed.run(());
+            }
+        });
+    };
+
+    view! {
+        <div class="comment" class:unread=is_unread data-testid="comment">
+            <p class="comment-meta">
+                <span>{author}</span>
+                <span>{created_at}</span>
+                <Show when=move || was_edited fallback=|| view! { <></> }>
+                    <span>{move || tr("comments.edited")}</span>
+                </Show>
+                <Show when=move || is_unread fallback=|| view! { <></> }>
+                    <span class="badge">{move || tr("comments.unread")}</span>
+                </Show>
+            </p>
+            <Show
+                when=move || is_deleted
+                fallback=move || view! {
+                    <Show
+                        when=move || editing.get()
+                        fallback=move || view! { <p class="comment-body">{body.clone()}</p> }
+                    >
+                        <label class="form-field">
+                            <span>{move || tr("comments.edit")}</span>
+                            <textarea
+                                data-testid="comment-edit-input"
+                                maxlength=COMMENT_MAX_CHARS.to_string()
+                                prop:value=move || edit_body.get()
+                                on:input=move |ev| edit_body.set(event_target_value(&ev))
+                            />
+                        </label>
+                        <button type="button" class="btn btn-primary" data-testid="comment-edit-save" on:click=save_edit>
+                            {move || tr("common.save")}
+                        </button>
+                        <button type="button" class="btn" on:click=move |_| editing.set(false)>
+                            {move || tr("common.cancel")}
+                        </button>
+                    </Show>
+                }
+            >
+                <p class="comment-deleted" data-testid="comment-deleted">{move || tr("comments.deleted")}</p>
+            </Show>
+            <Show when=move || is_author && !is_deleted fallback=|| view! { <></> }>
+                <button type="button" class="btn" data-testid="comment-edit" on:click=move |_| editing.set(true)>
+                    {move || tr("comments.edit")}
+                </button>
+                <button type="button" class="btn btn-danger" data-testid="comment-delete" on:click=delete>
+                    {move || tr("comments.delete")}
+                </button>
+            </Show>
+            <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
+                <p class="error" role="alert">
+                    {move || error.get().map(|err| tr(&err.locale_key(), locale.get())).unwrap_or_default()}
+                </p>
+            </Show>
+        </div>
+    }
+}

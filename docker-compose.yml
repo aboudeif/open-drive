@@ -1,0 +1,35 @@
+# Open Drive — docker compose (FR-O1: app + volume, no mandatory DB).
+# Usage: docker compose up --build
+# The database and blobs live in the `open-drive-data` volume.
+# Put the server behind Caddy for automatic HTTPS (see Caddyfile.example).
+services:
+  app:
+    build: .
+    image: open-drive:0.1.0
+    restart: unless-stopped
+    environment:
+      # Listen on all interfaces inside the container; Caddy terminates TLS.
+      OPEN_DRIVE_HOST: "0.0.0.0"
+      OPEN_DRIVE_PORT: "3000"
+      OPEN_DRIVE_PUBLIC_URL: "${OPEN_DRIVE_PUBLIC_URL:-http://localhost:3000}"
+      OPEN_DRIVE_DATABASE_URL: "sqlite:///data/open-drive.db"
+      OPEN_DRIVE_BLOB_ROOT: "/data/blobs"
+      OPEN_DRIVE_STAGING_DIR: "/data/staging"
+      # REQUIRED in production: set a long random value in a .env file.
+      # Without it the server generates an ephemeral secret on every start
+      # (sessions and tokens do not survive a restart).
+      OPEN_DRIVE_SECRET_KEY: "${OPEN_DRIVE_SECRET_KEY:-}"
+      OPEN_DRIVE_LOG_LEVEL: "${OPEN_DRIVE_LOG_LEVEL:-info}"
+    ports:
+      - "3000:3000"
+    volumes:
+      - open-drive-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/healthz"]
+      interval: 30s
+      timeout: 5s
+      start-period: 10s
+      retries: 3
+
+volumes:
+  open-drive-data:

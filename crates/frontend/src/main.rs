@@ -1,0 +1,100 @@
+//! Open Drive web UI — Leptos 0.8 CSR single-page app (Stream 7).
+//!
+//! Routes (doc 03 §5, D4 = Leptos):
+//! `/` and `/files` file browser, `/trash`, `/images`, `/music`,
+//! `/activity`, `/settings`, `/search`, `/login`, `/register`,
+//! `/s/{token}` share preview. The authenticated shell fetches the
+//! session once (`GET /v1/users/me`) and redirects anonymous users to
+//! `/login`; share preview and auth pages render without the shell.
+
+mod api;
+mod components;
+mod constants;
+mod format;
+mod i18n;
+mod pages;
+mod tus;
+
+use leptos::prelude::*;
+use leptos_router::components::{Outlet, ParentRoute, Route, Router, Routes};
+use leptos_router::hooks::use_navigate;
+use leptos_router::path;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::api::{get_me, provide_session};
+use crate::components::nav::Nav;
+use crate::i18n::{provide_locale, tr};
+use pages::activity_page::ActivityPage;
+use pages::auth::{LoginPage, RegisterPage};
+use pages::files::{FilesPage, TrashPage};
+use pages::images::ImagesPage;
+use pages::music::MusicPage;
+use pages::search_page::SearchPage;
+use pages::settings::SettingsPage;
+use pages::share_preview::SharePreviewPage;
+
+/// Authenticated shell: nav + outlet. Anonymous users are sent to
+/// `/login` (the session check is `GET /v1/users/me`; a 401 means
+/// anonymous — the UI never invents auth state).
+#[component]
+fn Shell() -> impl IntoView {
+    let session = crate::api::use_session();
+    let navigate = use_navigate();
+    spawn_local(async move {
+        match get_me().await {
+            Ok(user) => session.set(Some(user)),
+            Err(err) if err.code == "unauthorized" => {
+                navigate("/login", Default::default());
+            }
+            Err(_) => {}
+        }
+    });
+    view! {
+        <Nav />
+        <main class="page">
+            <Outlet />
+        </main>
+    }
+}
+
+/// Not-found page.
+#[component]
+fn NotFoundPage() -> impl IntoView {
+    view! {
+        <main class="page" data-testid="not-found-page">
+            <h1>{move || tr("not_found.title")}</h1>
+            <p>{move || tr("not_found.body")}</p>
+            <a class="btn" href="/files">{move || tr("not_found.home")}</a>
+        </main>
+    }
+}
+
+#[component]
+fn App() -> impl IntoView {
+    provide_locale();
+    provide_session();
+    view! {
+        <Router>
+            <Routes fallback=|| view! { <NotFoundPage /> }>
+                <ParentRoute path=path!("/") view=Shell>
+                    <Route path=path!("") view=FilesPage />
+                    <Route path=path!("files") view=FilesPage />
+                    <Route path=path!("trash") view=TrashPage />
+                    <Route path=path!("images") view=ImagesPage />
+                    <Route path=path!("music") view=MusicPage />
+                    <Route path=path!("activity") view=ActivityPage />
+                    <Route path=path!("settings") view=SettingsPage />
+                    <Route path=path!("search") view=SearchPage />
+                </ParentRoute>
+                <Route path=path!("login") view=LoginPage />
+                <Route path=path!("register") view=RegisterPage />
+                <Route path=path!("s/:token") view=SharePreviewPage />
+            </Routes>
+        </Router>
+    }
+}
+
+fn main() {
+    console_error_panic_hook::set_once();
+    leptos::mount::mount_to_body(|| view! { <App /> });
+}

@@ -1,0 +1,16 @@
+//! Stream 5 HTTP routes: shares, comments (+ notifications) and activity.
+//!
+//! Every handler here is a thin translation layer: it extracts the
+//! authenticated caller, builds [`RequestMeta`] from headers, and calls
+//! a service in `open-drive-core`. No business rule lives in a handler.
+
+pub mod activity;
+pub mod auth;
+pub mod auth_api;
+pub mod comments;
+pub mod compression;
+pub mod files;
+pub mod media;
+pub mod search;
+pub mod shares;
+pub mod tus;

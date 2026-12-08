@@ -1,0 +1,548 @@
+//! File/folder HTTP routes (doc 03 §5; doc 02 FR-F1–F10, FR-E1–E2).
+//!
+//! - `GET /v1/files` — cursor listing (`parent_id`, `category` filters)
+//! - `GET /v1/files/{id}` — file or folder metadata
+//! - `GET /v1/files/{id}/content` — streaming download with Range
+//! - `POST /v1/files` — small-file multipart upload, or folder creation
+//!   (JSON `{"kind": "folder", ...}`)
+//! - `PATCH /v1/files/{id}` — rename / move (optimistic concurrency)
+//! - `DELETE /v1/files/{id}` — trash; `?permanent=true` permanently
+//!   deletes after the retention window
+//! - `POST /v1/files/{id}/restore` — restore from trash
+//! - `GET /v1/files/{id}/versions` — version list
+//! - `POST /v1/files/{id}/versions/{version_id}/restore` — restore a
+//!   version
+//!
+//! Handlers are thin adapters over `open_drive_core::services::files`
+//! and `versions`. No business rule lives here.
+
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, RANGE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+
+use crate::state::AppState;
+use open_drive_core::config::{MULTIPART_FORM_OVERHEAD_BYTES, SMALL_UPLOAD_MAX_BYTES};
+use open_drive_core::error::{AppError, AppResult};
+use open_drive_core::services::files::{
+    create_folder, finalize_upload, get_file, get_file_including_deleted, get_folder, get_item,
+    list_children, load_download_variant, parse_range, permanently_delete_file,
+    permanently_delete_folder, rename_or_move_file, rename_or_move_folder, restore_file,
+    restore_folder, trash_file, trash_folder, DownloadTarget, FileDto, RangeOutcome,
+};
+use open_drive_core::services::Actor;
+use open_drive_core::services::versions::{list_versions, restore_version};
+use open_drive_core::types::{Id, PageParams};
+
+use super::auth::{request_meta, CurrentUser};
+
+/// Content-Type used when no detected MIME is stored yet (Stream 4's
+/// classification has not run). Never the extension (FR-F9).
+const FALLBACK_CONTENT_TYPE: &str = "application/octet-stream";
+
+/// Build the files router. Takes the shared state for the
+/// `Router<AppState>` type; handlers read state from the extractor.
+pub fn routes(state: AppState) -> Router<AppState> {
+    let multipart_limit = usize::try_from(state.config.small_upload_max_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_add(MULTIPART_FORM_OVERHEAD_BYTES);
+    Router::new()
+        .route(
+            "/v1/files",
+            get(list_files_handler)
+                .post(create_handler)
+                .layer(DefaultBodyLimit::max(multipart_limit)),
+        )
+        .route("/v1/files/{id}", get(get_item_handler).patch(patch_handler).delete(delete_handler))
+        .route("/v1/files/{id}/content", get(download_handler))
+        .route("/v1/files/{id}/restore", post(restore_handler))
+        .route("/v1/files/{id}/versions", get(list_versions_handler))
+        .route(
+            "/v1/files/{id}/versions/{version_id}/restore",
+            post(restore_version_handler),
+        )
+}
+
+/// List query: folder + category filters plus cursor pagination.
+/// `trash=true` lists trashed items instead of live ones.
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    pub parent_id: Option<String>,
+    pub category: Option<String>,
+    pub trash: Option<bool>,
+    #[serde(flatten)]
+    pub page: PageParams,
+}
+
+async fn list_files_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Query(query): Query<ListQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let page = list_children(
+        &state.db,
+        &user.as_actor(),
+        query.parent_id.as_deref(),
+        query.category.as_deref(),
+        query.trash.unwrap_or(false),
+        &query.page,
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(page)?))
+}
+
+async fn get_item_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let item = get_item(&state.db, &user.as_actor(), &id).await?;
+    Ok(Json(serde_json::to_value(item)?))
+}
+
+/// Download query: `?variant=original|compressed` (FR-F7). `original`
+/// is the default; `compressed` serves the latest compression report's
+/// derived blob when one exists, else the original.
+#[derive(Debug, Deserialize)]
+pub struct DownloadQuery {
+    pub variant: Option<String>,
+}
+
+async fn download_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<DownloadQuery>,
+) -> AppResult<Response> {
+    let target =
+        load_download_variant(&state.db, &user.as_actor(), &id, query.variant.as_deref()).await?;
+    let content_type = target
+        .detected_mime
+        .clone()
+        .unwrap_or_else(|| FALLBACK_CONTENT_TYPE.to_string());
+    let meta = request_meta(&headers);
+    // The download itself is the `file.downloaded` event (FR-L2); it is
+    // recorded best-effort AFTER the response is built, in its own
+    // transaction — a logging failure must never fail a download.
+    // (The activity service owns the read side; the write here uses the
+    // same audit::record API.)
+    let db = state.db.clone();
+    let actor = user.as_actor();
+    let file_id = target.file_id.clone();
+    let file_name = target.name.clone();
+    tokio::spawn(async move {
+        let mut tx = match db.pool().begin().await {
+            Ok(tx) => tx,
+            Err(_) => return,
+        };
+        let mut event = open_drive_core::audit::ActivityEvent::file_action(
+            &actor.user_id,
+            "file.downloaded",
+            &file_id,
+            &file_name,
+        );
+        event.actor_ip = meta.actor_ip.clone();
+        event.user_agent = meta.user_agent.clone();
+        event.correlation_id = meta.correlation_id.clone();
+        if open_drive_core::audit::record(&mut tx, &event).await.is_ok() {
+            let _ = tx.commit().await;
+        }
+    });
+    serve_download(&state, &target, &headers, &content_type).await
+}
+
+/// Shared range-response builder (FR-F4): full (200), ranged (206) or
+/// unsatisfiable (416) from one resolved [`DownloadTarget`]. Reused by
+/// the share-content endpoint (`routes::shares`), which serves the same
+/// bytes without recording a `file.downloaded` event — that audit spawn
+/// lives in [`download_handler`], NOT here.
+pub(crate) async fn serve_download(
+    state: &AppState,
+    target: &DownloadTarget,
+    headers: &HeaderMap,
+    content_type: &str,
+) -> AppResult<Response> {
+    // `If-Range` honoured: only a matching ETag (or `*`) keeps the
+    // range; anything else falls back to the full response (FR-F4).
+    let range = match headers.get(IF_RANGE) {
+        Some(value) => match value.to_str() {
+            Ok(if_range) if if_range == target.etag || if_range == "*" => {
+                parse_range(header_value(headers, RANGE), target.size_bytes)
+            }
+            _ => RangeOutcome::Full,
+        },
+        None => parse_range(header_value(headers, RANGE), target.size_bytes),
+    };
+    match range {
+        RangeOutcome::Full => {
+            let stream = state
+                .blobs
+                .get(&target.blob_hash)
+                .await?
+                .ok_or(AppError::Internal)?;
+            let mut response_headers = HeaderMap::new();
+            set_header(&mut response_headers, CONTENT_TYPE, content_type);
+            set_header(
+                &mut response_headers,
+                CONTENT_LENGTH,
+                &target.size_bytes.to_string(),
+            );
+            set_header(&mut response_headers, ACCEPT_RANGES, "bytes");
+            set_header(&mut response_headers, ETAG, &target.etag);
+            Ok((StatusCode::OK, response_headers, Body::from_stream(stream)).into_response())
+        }
+        RangeOutcome::Ranged { start, end } => {
+            let stream = state
+                .blobs
+                .get_range(&target.blob_hash, start, end)
+                .await?
+                .ok_or(AppError::Internal)?;
+            let length = end - start + 1;
+            let mut response_headers = HeaderMap::new();
+            set_header(&mut response_headers, CONTENT_TYPE, content_type);
+            set_header(
+                &mut response_headers,
+                CONTENT_LENGTH,
+                &length.to_string(),
+            );
+            set_header(
+                &mut response_headers,
+                CONTENT_RANGE,
+                &format!("bytes {start}-{end}/{}", target.size_bytes),
+            );
+            set_header(&mut response_headers, ACCEPT_RANGES, "bytes");
+            set_header(&mut response_headers, ETAG, &target.etag);
+            Ok((
+                StatusCode::PARTIAL_CONTENT,
+                response_headers,
+                Body::from_stream(stream),
+            )
+                .into_response())
+        }
+        RangeOutcome::Unsatisfiable => {
+            let mut response_headers = HeaderMap::new();
+            set_header(
+                &mut response_headers,
+                CONTENT_RANGE,
+                &format!("bytes */{}", target.size_bytes),
+            );
+            set_header(&mut response_headers, ACCEPT_RANGES, "bytes");
+            set_header(&mut response_headers, ETAG, &target.etag);
+            Ok((
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                response_headers,
+                Body::empty(),
+            )
+                .into_response())
+        }
+    }
+}
+
+/// Read one header value as `&str`, if present and valid.
+fn header_value<'a>(headers: &'a HeaderMap, name: axum::http::header::HeaderName) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
+}
+
+/// Set a header, ignoring values that cannot parse (all values here are
+/// server-generated and ASCII, so this never fires in practice).
+fn set_header(headers: &mut HeaderMap, name: axum::http::header::HeaderName, value: &str) {
+    if let Ok(value) = HeaderValue::from_str(value) {
+        headers.insert(name, value);
+    }
+}
+
+/// Folder-creation body: `{"kind": "folder", "name": ..., "parent_id": ...}`
+/// (or the Drive-style `{"mimeType": "...folder", ...}` alias).
+#[derive(Debug, Deserialize)]
+pub struct CreateFolderRequest {
+    pub kind: Option<String>,
+    #[serde(rename = "mimeType")]
+    pub mime_type: Option<String>,
+    pub name: String,
+    pub parent_id: Option<String>,
+}
+
+/// `POST /v1/files` dispatches on Content-Type: `multipart/form-data`
+/// is a small-file upload; JSON is a folder creation. Multipart is the
+/// only path that accepts file bytes, and it streams them to a staging
+/// file (never into RAM, NFR-P2); files larger than the configured small
+/// cap must use tus (413 from the streaming cap below).
+async fn create_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    headers: HeaderMap,
+    request: Request,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if content_type.starts_with("multipart/form-data") {
+        let file = upload_multipart(&state, &user, headers, request).await?;
+        return Ok((StatusCode::CREATED, Json(serde_json::to_value(file)?)));
+    }
+    let Json(req) = axum::Json::<CreateFolderRequest>::from_request(request, &state)
+        .await
+        .map_err(|_| AppError::validation_failed("file.invalid_create"))?;
+    let is_folder = req.kind.as_deref() == Some("folder")
+        || req
+            .mime_type
+            .as_deref()
+            .map(|mime| mime.to_ascii_lowercase().contains("folder"))
+            .unwrap_or(false);
+    if !is_folder {
+        return Err(AppError::validation_failed("file.invalid_create"));
+    }
+    let meta = request_meta(&headers);
+    let folder = create_folder(
+        &state.db,
+        &user.as_actor(),
+        &meta,
+        req.parent_id.as_deref(),
+        &req.name,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(serde_json::to_value(folder)?)))
+}
+
+/// Stream one multipart upload to a staging file and promote it, as
+/// `actor`. Returns the created (or newly versioned) file. Shared with
+/// the share file-drop endpoint (`routes::shares`), which uploads as
+/// the share owner without an authenticated session — the caller is
+/// responsible for authorising `actor`. `parent_override`, when set,
+/// forces the destination folder (the share target) regardless of any
+/// `parent_id`/`folder_id` form field; `None` lets the form decide.
+pub(crate) async fn upload_multipart_as(
+    state: &AppState,
+    actor: &Actor,
+    headers: HeaderMap,
+    request: Request,
+    parent_override: Option<&str>,
+) -> AppResult<FileDto> {
+    let mut multipart = Multipart::from_request(request, state)
+        .await
+        .map_err(|_| AppError::validation_failed("upload.invalid_multipart"))?;
+    let staging_path = state
+        .config
+        .staging_dir
+        .join(format!("{}.part", Id::new()));
+    if let Some(parent) = staging_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut parent_id: Option<String> = None;
+    let mut file_name: Option<String> = None;
+    let mut staged: Option<std::path::PathBuf> = None;
+    let mut size: u64 = 0;
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| AppError::validation_failed("upload.invalid_multipart"))?
+    {
+        match field.name() {
+            Some("parent_id") | Some("folder_id") => {
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|_| AppError::validation_failed("upload.invalid_multipart"))?;
+                if !text.trim().is_empty() {
+                    parent_id = Some(text.trim().to_string());
+                }
+            }
+            Some("file") => {
+                file_name = field.file_name().map(|name| name.to_string());
+                let mut out = tokio::fs::File::create(&staging_path).await?;
+                use tokio::io::AsyncWriteExt;
+                while let Some(chunk) = field.chunk().await.map_err(|_| {
+                    AppError::validation_failed("upload.invalid_multipart")
+                })? {
+                    size += chunk.len() as u64;
+                    if size > SMALL_UPLOAD_MAX_BYTES {
+                        drop(out);
+                        let _ = tokio::fs::remove_file(&staging_path).await;
+                        return Err(AppError::PayloadTooLarge);
+                    }
+                    out.write_all(&chunk).await?;
+                }
+                out.flush().await?;
+                drop(out);
+                staged = Some(staging_path.clone());
+            }
+            _ => {
+                // Unknown fields are drained, not buffered: a stray
+                // large field must not land in RAM.
+                while let Some(_chunk) = field.chunk().await.map_err(|_| {
+                    AppError::validation_failed("upload.invalid_multipart")
+                })? {}
+            }
+        }
+    }
+    let Some(staging) = staged else {
+        return Err(AppError::validation_failed("upload.missing_file"));
+    };
+    let name = file_name
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| AppError::validation_failed("upload.missing_filename"))?;
+    // A caller-supplied destination (the share target) wins over the
+    // form field: a file-drop client must not be able to redirect the
+    // upload elsewhere by sending its own `parent_id`.
+    let parent_id = parent_override
+        .map(str::to_string)
+        .or(parent_id);
+    let meta = request_meta(&headers);
+    let completed = finalize_upload(
+        &state.db,
+        &state.blobs,
+        &state.jobs,
+        actor,
+        &meta,
+        parent_id.as_deref(),
+        &name,
+        &staging,
+        size,
+        None,
+    )
+    .await?;
+    get_file(&state.db, actor, &completed.file_id).await
+}
+
+/// Authenticated `POST /v1/files` multipart path: same upload, as the
+/// session user.
+async fn upload_multipart(
+    state: &AppState,
+    user: &CurrentUser,
+    headers: HeaderMap,
+    request: Request,
+) -> AppResult<FileDto> {
+    upload_multipart_as(state, &user.as_actor(), headers, request, None).await
+}
+
+/// Rename/move body: `{"name"?, "parent_id"?, "base_version": N}`.
+/// `base_version` is required (FR-F5) and is the file's metadata
+/// `version` (or the folder's `version`); a mismatch is a 409.
+#[derive(Debug, Deserialize)]
+pub struct PatchRequest {
+    pub name: Option<String>,
+    pub parent_id: Option<String>,
+    pub base_version: i64,
+}
+
+async fn patch_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<PatchRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let meta = request_meta(&headers);
+    let actor = user.as_actor();
+    if get_file(&state.db, &actor, &id).await.is_ok() {
+        let file = rename_or_move_file(
+            &state.db,
+            &actor,
+            &meta,
+            &id,
+            req.name.as_deref(),
+            req.parent_id.as_deref(),
+            req.base_version,
+        )
+        .await?;
+        return Ok(Json(serde_json::to_value(file)?));
+    }
+    let folder = get_folder(&state.db, &actor, &id).await?;
+    if folder.is_deleted {
+        return Err(AppError::NotFound);
+    }
+    let folder = rename_or_move_folder(
+        &state.db,
+        &actor,
+        &meta,
+        &id,
+        req.name.as_deref(),
+        req.parent_id.as_deref(),
+        req.base_version,
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(folder)?))
+}
+
+/// Delete query: `?permanent=true` permanently deletes (after the
+/// retention window); otherwise the item is trashed.
+#[derive(Debug, Deserialize)]
+pub struct DeleteQuery {
+    pub permanent: Option<bool>,
+}
+
+async fn delete_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<DeleteQuery>,
+) -> AppResult<StatusCode> {
+    let meta = request_meta(&headers);
+    let actor = user.as_actor();
+    let permanent = query.permanent.unwrap_or(false);
+    if let Ok(file) = get_file_including_deleted(&state.db, &actor, &id).await {
+        if file.is_deleted && !permanent {
+            return Err(AppError::Conflict);
+        }
+        if permanent {
+            permanently_delete_file(&state.db, &actor, &meta, &id).await?;
+        } else {
+            trash_file(&state.db, &actor, &meta, &id).await?;
+        }
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    let folder = get_folder(&state.db, &actor, &id).await?;
+    if folder.is_deleted && !permanent {
+        return Err(AppError::Conflict);
+    }
+    if permanent {
+        permanently_delete_folder(&state.db, &actor, &meta, &id).await?;
+    } else {
+        trash_folder(&state.db, &actor, &meta, &id).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn restore_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let meta = request_meta(&headers);
+    let actor = user.as_actor();
+    if get_file_including_deleted(&state.db, &actor, &id).await.is_ok() {
+        let file = restore_file(&state.db, &actor, &meta, &id).await?;
+        return Ok(Json(serde_json::to_value(file)?));
+    }
+    let folder = restore_folder(&state.db, &actor, &meta, &id).await?;
+    Ok(Json(serde_json::to_value(folder)?))
+}
+
+async fn list_versions_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    Query(page): Query<PageParams>,
+) -> AppResult<Json<serde_json::Value>> {
+    let page = list_versions(&state.db, &user.as_actor(), &id, &page).await?;
+    Ok(Json(serde_json::to_value(page)?))
+}
+
+async fn restore_version_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    headers: HeaderMap,
+    Path((id, version_id)): Path<(String, String)>,
+) -> AppResult<Json<serde_json::Value>> {
+    let meta = request_meta(&headers);
+    let version = restore_version(&state.db, &user.as_actor(), &meta, &id, &version_id).await?;
+    Ok(Json(serde_json::to_value(version)?))
+}

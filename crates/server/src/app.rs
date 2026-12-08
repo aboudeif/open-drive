@@ -1,0 +1,152 @@
+//! Router construction (doc 03 §5).
+//!
+//! Every route module registers FULL paths (`/v1/...`, plus the share
+//! preview embed `/s/{token}/preview`), so all routers merge at the
+//! top level — there is no `/v1` nest. The auth middleware (permissive:
+//! it only inserts `CurrentUser` when a valid credential is present)
+//! layers over the whole router; dynamic per-key CORS and the
+//! app-wide security headers wrap everything, including the static
+//! frontend fallback. No fake/stub handlers are registered — an
+//! unimplemented route must 404, never pretend to work.
+
+use axum::Router;
+use axum::http::StatusCode;
+use axum::middleware::{from_fn, from_fn_with_state};
+use axum::response::{Html, IntoResponse};
+use axum::routing::get;
+use serde_json::json;
+use tower_http::services::{ServeDir, ServeFile};
+
+use crate::state::AppState;
+
+/// Build the application router from shared state.
+///
+/// Every route module registers FULL paths (`/v1/...`, plus the share
+/// preview embed `/s/{token}/preview`), so all routers merge at the
+/// TOP LEVEL — there is no `/v1` nest (nesting would produce
+/// `/v1/v1/...` paths).
+pub fn build_router(state: AppState) -> Router {
+    let mut router = Router::new()
+        .route("/healthz", get(healthz))
+        .merge(crate::routes::auth_api::routes(state.clone()))
+        .merge(crate::routes::files::routes(state.clone()))
+        .merge(crate::routes::tus::routes(state.clone()))
+        .merge(crate::routes::comments::routes(state.clone()))
+        .merge(crate::routes::activity::routes(state.clone()))
+        .merge(crate::routes::shares::routes(state.clone()))
+        .merge(crate::routes::compression::routes(state.clone()))
+        .merge(crate::routes::media::routes(state.clone()))
+        .merge(crate::routes::search::routes(state.clone()))
+        // The auth middleware only inserts `CurrentUser` when a valid
+        // credential is present and never rejects, so it can sit on the
+        // whole router: `/healthz`, public share routes and the static
+        // fallback are unaffected.
+        .layer(from_fn_with_state(
+            state.clone(),
+            crate::routes::auth_api::auth_middleware,
+        ))
+        .with_state(state.clone());
+
+    // Static frontend (Stream 7 builds it). ServeDir serves the built
+    // files with Range + ETag support; unknown SPA paths fall back to
+    // index.html. When the frontend has not been built yet the server
+    // still starts and the fallback serves a placeholder message instead
+    // of failing startup.
+    let dist = state.config.frontend_dist_dir.clone();
+    if dist.is_dir() {
+        let index = dist.join("index.html");
+        let files = ServeDir::new(dist).fallback(ServeFile::new(index));
+        router = router.fallback_service(files);
+    } else {
+        router = router.fallback(placeholder);
+    }
+
+    // Outer middleware (search-app-rs.md §2): dynamic per-key CORS,
+    // then the app-wide security headers. The share-preview embed sets
+    // its own CSP (`frame-ancestors *`) and is exempt from the default
+    // (see `middleware.rs`).
+    router
+        .layer(from_fn_with_state(
+            state.clone(),
+            crate::middleware::dynamic_cors,
+        ))
+        .layer(from_fn(crate::middleware::security_headers))
+}
+
+/// Liveness endpoint: `{"status":"ok"}`. Used by the e2e smoke test and
+/// by orchestrators (Docker healthcheck, Caddy).
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, axum::Json(json!({ "status": "ok" })))
+}
+
+/// Placeholder served at every path when the frontend has not been built
+/// yet. This is a startup notice, not UI copy — the real strings live in
+/// the frontend locale files (NFR-C2, Stream 7).
+async fn placeholder() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Html(
+            "<!doctype html><html><head><meta charset=\"utf-8\">\
+             <title>Open Drive</title></head><body>\
+             <h1>Open Drive</h1>\
+             <p>The web UI has not been built yet. Run the frontend build \
+             (see README.md), then reload.</p>\
+             </body></html>",
+        ),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use open_drive_core::config::Config;
+    use open_drive_core::db::Db;
+    use open_drive_core::storage::LocalBlobStore;
+    use sqlx::SqlitePool;
+
+    fn test_state() -> AppState {
+        let mut vars = HashMap::new();
+        vars.insert(
+            "OPEN_DRIVE_SECRET_KEY".to_string(),
+            "test-only-secret-key".to_string(),
+        );
+        let config = Config::from_map(&vars).expect("test config");
+        // No real database is needed to build the router; the pool is
+        // lazy and never used by the skeleton routes.
+        let pool = SqlitePool::connect_lazy("sqlite::memory:");
+        AppState::new(
+            Arc::new(config),
+            Db::from_pool(pool),
+            LocalBlobStore::new(PathBuf::from("/tmp/open-drive-test-blobs")),
+        )
+    }
+
+    #[tokio::test]
+    async fn healthz_returns_ok_json() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let app = build_router(test_state());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("healthz must respond");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let value: serde_json::Value =
+            serde_json::from_slice(&body).expect("healthz body must be JSON");
+        assert_eq!(value["status"], "ok");
+    }
+}

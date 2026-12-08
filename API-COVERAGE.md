@@ -1,0 +1,227 @@
+# API coverage — doc 03 §5 endpoint list vs. streams (Stream 6)
+
+Project: Open Drive (OSP-2026-005), MVP 0.1.0. Written by Stream 6
+(search + SDK + embeddable integration) on 2026-12-08, from doc 03 §5
+and doc 04 §§3.2–3.11, checked against what was actually present in
+staging (`hidden_files/build/`) at the time of writing. Staging was
+mid-flight when this was written — several streams were landing files
+concurrently — so the "Observed in staging" column is a timestamped
+observation, not a final verdict. **Re-verify at assembly.**
+
+Ownership key: §3.2 = Stream 2 (auth, API keys, tokens); §3.3 =
+Stream 3 (files, folders, tus, versions); §3.4 = Stream 4
+(compression, media); §3.5/§3.6/§3.7 = Stream 5 (sharing, comments,
+activity); §3.9 = Stream 6 (search, this stream); §3.10 = Stream 6
+(embeddable integration: SDK, CORS, postMessage, CSP); §3.11 =
+Stream 7 (web UI).
+
+Conventions every endpoint must honour (FR-E1/E2, checked where the
+endpoint is mine; otherwise the owning stream's responsibility):
+- Cursor pagination everywhere (`page_size` default 100, max 1000,
+  opaque `next_page_token`); offset/limit pagination is forbidden.
+- Invalid `page_token` → `422 validation_failed`
+  (`pagination.invalid_token`); the client restarts pagination from the
+  first page (the `reset` semantics of FR-E2).
+- `202` for async completion/processing; `409` on offset mismatch or
+  version conflict; `413` on declared oversize.
+- Errors are machine-readable codes only (`code` + `message` key),
+  never internal detail, never a secret (NFR-S6).
+- Authorisation is enforced server-side on every endpoint (NFR-S3).
+
+## Endpoint table
+
+| Endpoint | Owner | Observed in staging | Notes |
+|---|---|---|---|
+| `POST /v1/auth/register` | §3.2 (Stream 2) | Service present (`services/auth_service.rs`); route file not yet landed | |
+| `POST /v1/auth/login` | §3.2 (Stream 2) | Service present; route file not yet landed | Failed logins rate-limited + logged (FR-A4) |
+| `POST /v1/auth/logout` | §3.2 (Stream 2) | Service present; route file not yet landed | Server-side session revocation (FR-A3) |
+| `PATCH /v1/users/me` | §3.2 (Stream 2) | Service present (`UpdateProfilePatch`); route file not yet landed | Incl. compression preset + settings |
+| `GET /v1/users/me/quota` | §3.2 (Stream 2) | Service present (`QuotaInfo`); route file not yet landed | Current versions only (FR-V4) |
+| `POST /v1/tokens/upload` | §3.2 (Stream 2) | Service present (minting + `UploadClaims` with `api_key_id`); route file not yet landed | 5–15 min JWT, one folder + operations (FR-E4). See G-5. |
+| `GET /v1/files` | §3.3 (Stream 3) | Service present (`services/files.rs`); route file not yet landed | `?parent_id&category&page_size&page_token&q&order_by`; category filter is the filtered-views query (§3.8, no separate endpoint) |
+| `GET /v1/files/{id}` | §3.3 (Stream 3) | Service present; route file not yet landed | `?fields=` sparse fieldset where cheap |
+| `GET /v1/files/{id}/content` | §3.3 (Stream 3) | Service present; route file not yet landed | Range: `206` / `416`, ETag, `If-Range` (FR-F4) |
+| `POST /v1/files` | §3.3 (Stream 3) | Service present (`finalize_upload`); route file not yet landed | Small-file multipart; `Idempotency-Key` — see G-2 |
+| `PATCH /v1/files/{id}` | §3.3 (Stream 3) | Service present; route file not yet landed | Rename/move with `base_version`; stale → `409` (FR-F5) |
+| `DELETE /v1/files/{id}` | §3.3 (Stream 3) | Service present; route file not yet landed | Trash; `?permanent=true` (FR-F6) |
+| `GET /v1/files/{id}/versions` | §3.3 (Stream 3) | Service present (`services/versions.rs`); route file not yet landed | |
+| `POST /v1/files/{id}/versions/{version_id}/restore` | §3.3 (Stream 3) | Service present; route file not yet landed | |
+| `POST /v1/uploads` | §3.3 (Stream 3) | Service present (`services/files.rs` tus paths); route file not yet landed (`services/tus` declared in `services/mod.rs` but `tus.rs` absent from disk) | tus creation; `Upload-Length` / `Upload-Metadata`; `413` on declared oversize (G-2 for idempotency) |
+| `PATCH /v1/uploads/{id}` | §3.3 (Stream 3) | As above | Chunk; `409` on offset mismatch (FR-E2) |
+| `HEAD /v1/uploads/{id}` | §3.3 (Stream 3) | As above | Resume offset (FR-F2) |
+| `DELETE /v1/uploads/{id}` | §3.3 (Stream 3) | As above | Termination / cancel (FR-F2) |
+| `POST /v1/shares` | §3.5 (Stream 5) | Route + service present (`routes/shares.rs`, `services/shares.rs`) | |
+| `GET /v1/shares/{token}` | §3.5 (Stream 5) | Route + service present | Public metadata |
+| `POST /v1/shares/{token}/unlock` | §3.5 (Stream 5) | Route + service present | Password check → share session |
+| `PATCH /v1/shares/{id}` | §3.5 (Stream 5) | Route + service present | Not in the doc 03 §5 sketch; Stream 5 added it (label/visibility/expiry/limit changes) — no gap, superset |
+| `DELETE /v1/shares/{id}` | §3.5 (Stream 5) | Route + service present | Instant revoke (FR-S2) |
+| `GET /s/{token}/preview` | §3.5 (Stream 5) | Route + service present (JSON for the frontend route) | Preview embed (FR-S4/E6); CSP override — see G-7 |
+| `GET /v1/files/{id}/comments` | §3.6 (Stream 5) | Service present (`services/comments.rs`); route file not yet landed (`routes/mod.rs` declares `comments`, file absent) | |
+| `POST /v1/files/{id}/comments` | §3.6 (Stream 5) | Service present; route file not yet landed | Top-level comment |
+| `POST /v1/files/{id}/comments/{comment_id}/replies` | §3.6 (Stream 5) | Service present; route file not yet landed | Reply; `{"action": "resolve" \| "reopen"}` (FR-M3) |
+| `PATCH /v1/files/{id}/comments/{comment_id}` | §3.6 (Stream 5) | Service present; route file not yet landed | Author-only edit, sets `edited_at` |
+| `DELETE /v1/files/{id}/comments/{comment_id}` | §3.6 (Stream 5) | Service present; route file not yet landed | Soft delete / tombstone (FR-M4) |
+| `GET /v1/files/{id}/activity` | §3.7 (Stream 5) | Service present (`services/activity.rs`); route file not yet landed (`routes/mod.rs` declares `activity`, file absent) | Per-file timeline (FR-L1/L5) |
+| `GET /v1/activity` | §3.7 (Stream 5) | Service present; route file not yet landed | Filters: actor/action/file/date (FR-L6) |
+| `GET /v1/activity/export?format=csv\|json` | §3.7 (Stream 5) | Route file not yet landed; service surface not verified | Admin-only; exporting writes an audit event (FR-L7) |
+| `GET /v1/search?q=…&page_size=…&page_token=…` | §3.9 (Stream 6) | **Done in staging**: `services/search.rs`, `services/extraction.rs`, `routes/search.rs`, `tests/search_api.rs`, migration `0013_search_fts_stored_content.sql` | FTS5, BM25 name-weighted 10×, sanitised MATCH, SQL-scoped (FR-Q1–Q4). See the Stream 6 report for the contentless→stored-content migration. |
+| `GET /healthz` | §3.1 (foundation) | Present (`app.rs`) | `{"status":"ok"}` |
+
+## Gaps and cross-stream contracts (Stream 6 findings)
+
+- **G-1 — `GET /v1/uploads/{id}` (upload status) is missing from
+  doc 03 §5, and the SDK needs it.** After the final tus chunk the
+  server processes the upload asynchronously (FR-E2), so the durable
+  file id does not exist yet. The SDK polls `GET /v1/uploads/{id}`
+  expecting `{ status, file_id }` (`completed` → `file_id`,
+  `failed`/`expired` → error). Owner: Stream 3 (tus). Alternative the
+  SDK already supports: Stream 3 sends an `X-OpenDrive-File-Id`
+  header on the final `PATCH` when the file id is already known, and
+  the SDK completes without polling. Either one closes the gap; the
+  status endpoint is the preferred one (it also serves the web UI's
+  upload progress). The E2E test for the live flow is skipped until
+  this lands.
+- **G-2 — Idempotency keys on upload creation: PENDING, not verified.**
+  The schema supports it (`uploads.idempotency_key` + unique index on
+  `(owner_id, idempotency_key)`, migration 0011) and the Leptos
+  frontend already sends an `Idempotency-Key` header on tus creation.
+  But no server-side handling was found in staging: `routes/tus.rs`
+  has not landed and `services/files.rs` contains no idempotency
+  handling. Stream 6 did **not** fill this gap (upload creation is
+  Stream 3's). At assembly, verify Stream 3's creation handler
+  returns the existing session (same upload id, same offset) when the
+  key repeats, instead of creating a second session; a repeated key
+  with a different payload is a `409`. AC24 depends on it.
+- **G-3 — API-key management endpoints are not in doc 03 §5.**
+  `auth_service.rs` implements key creation internally
+  (`key_hash = sha256_hex(raw_key)`, shown once, revocable), but no
+  route for creating / listing / revoking keys was observed in
+  staging, and doc 03 §5 lists no such endpoint. An embedder cannot
+  obtain a key without one. Owner: Stream 2 (route) — confirm the
+  route exists or add it (`POST /v1/api-keys` + `DELETE
+  /v1/api-keys/{id}` at minimum). The CORS middleware and the SDK
+  assume keys exist; they do not create them.
+- **G-4 — Auth principal contract (implemented, needs Stream 2's
+  middleware).** `routes/auth.rs` (Stream 5) defines the
+  `CurrentUser { id, is_admin }` request extension and the
+  `FromRequestParts` extractor returning `401` when absent; the
+  search route uses it (`user.as_actor()` → service-layer `Actor`).
+  Stream 2's auth middleware must insert exactly this type after
+  verifying a session cookie, Bearer JWT, or API key. If Stream 2
+  inserts a different principal type, the coordinator renames one
+  import — the search handler is the only Stream 6 consumer.
+- **G-5 — Upload JWT carries `api_key_id` (confirmed).**
+  `auth_service.rs` `UploadClaims` includes `api_key_id: String`
+  (alongside `sub`, `folder_id`, `operations`, `kind = "upload"`).
+  The dynamic CORS middleware reads that claim (unverified — CORS
+  reflection only, never authentication) to resolve the key's origins
+  for Bearer requests. No action needed; recorded so a future claims
+  change does not silently break CORS.
+- **G-6 — API-key hash is SHA-256 hex (confirmed).**
+  `auth_service.rs` stores `key_hash = sha256_hex(raw_key)` and looks
+  keys up by `WHERE key_hash = ? AND revoked_at IS NULL`. The CORS
+  middleware uses the same function and predicate. If Stream 2 ever
+  changes the hash scheme, the middleware's lookup must change with
+  it.
+- **G-7 — Preview CSP override (snippet provided, Stream 5 to apply).**
+  The app-wide default is `Content-Security-Policy: frame-ancestors
+  'self'` (`security_headers` middleware, Stream 6). The preview
+  embed must override it with `frame-ancestors *` — a read-only
+  bearer-token embed meant to be framed by whoever holds the link;
+  the rationale and the `sandbox="allow-scripts"` embedder guidance
+  are in `sdk/README.md`. See the `search-app-rs.md` snippet for the
+  exact header lines for Stream 5's `preview_handler`. A per-share
+  frame-origin list is a v0.2 hardening item (the `shares` table has
+  no origins column).
+- **G-8 — `fields` sparse responses are per-endpoint, not central.**
+  Doc 03 §5 promises `fields` "where cheap". No shared implementation
+  was observed; each stream implements it on its own endpoints. The
+  search endpoint returns a fixed field set (documented in
+  `routes/search.rs`) and does not support `?fields=` in the MVP.
+- **G-9 — Staging is mid-flight: re-verify before assembly.**
+  At the time of writing: `services/mod.rs` declares `pub mod tus`
+  but `tus.rs` is absent from disk; `routes/mod.rs` declares
+  `activity` and `comments` but those route files are absent;
+  `crates/core/src/lib.rs` has no `pub mod services` yet (Stream 3's
+  snippet adds it); `crates/server/tests/` is empty (Stream 5's
+  `routes/auth.rs` references a `tests/common.rs` that does not exist
+  yet). None of these is Stream 6's to fix; the coordinator should
+  re-list the tree at assembly.
+- **Migration version collision (blocks everything until fixed).**
+  Six files share version `0013`: `0013_auth_sessions.sql`,
+  `0013_compression_reports.sql`, `0013_files_folders_trash.sql`,
+  `0013_search_fts_stored_content.sql` (Stream 6),
+  `0013_stream5_notifications.sql`, `0013_stream5_share_sessions.sql`.
+  sqlx rejects duplicate migration versions, so `Db::connect` (and
+  every test that calls it, including Stream 6's) fails until the
+  coordinator renumbers them to distinct versions in dependency
+  order. Stream 6's migration must run after 0008 (it replaces the
+  table 0008 created) and is otherwise order-independent.
+
+## Error / consistency conventions (FR-E2) — where each is honoured
+
+| Convention | Honoured by |
+|---|---|
+| Idempotency keys on upload creation | Stream 3 — **pending verification (G-2)** |
+| `202` async completion/processing | Stream 3 (upload finalisation); Stream 4 (compression jobs); Stream 6 (extraction is a background job — the upload response never waits for it) |
+| `409` offset mismatch | Stream 3 (tus PATCH) |
+| `409` version conflict | Stream 3 (rename/move `base_version`; version-number race in `finalize_upload`) |
+| `413` declared oversize | Stream 3 (tus `Upload-Length` > `TUS_MAX_UPLOAD_BYTES`; multipart > `SMALL_UPLOAD_MAX_BYTES`); SDK surfaces it as `upload_too_large` |
+| Cursor `reset` semantics | All list endpoints: invalid token → `422` (`pagination.invalid_token`); client restarts without a token. Search implements it; Stream 5's activity routes use the same foundation key |
+| Upload lifecycle `created → uploading → processing → completed \| failed \| expired` | Stream 3 (uploads table + tus routes); durable `File` only after processing succeeds (FR-E2, verified in Stream 3's `finalize_upload`) |
+| No half-transferred `File` visible | Stream 3 (`GET /files/{id}` only returns post-finalisation rows) |
+
+## Assembly addendum (2026-12-08, coordinator)
+
+All streams landed and the tree was assembled and pushed as MVP 0.1.0.
+The gaps above resolve as follows (verified against the assembled tree):
+
+- **G-1 — RESOLVED.** `GET /v1/uploads/{id}` added (`routes/tus.rs`,
+  `get_upload_handler`): returns `{id, status, file_id, upload_length,
+  upload_offset}`. Migration `0019_uploads_file_id.sql` adds
+  `uploads.file_id`; the tus completion path sets it from
+  `finalize_upload`'s `CompletedUpload.file_id`. The SDK live E2E test
+  (`tests/e2e/sdk.spec.ts`) was un-skipped at assembly (see below).
+- **G-2 — RESOLVED.** Idempotency is enforced server-side in
+  `services/tus.rs`: `create_upload` replays an existing session for a
+  repeated key (same upload id/offset) and rejects a different payload
+  with `409`; the route reads the `Idempotency-Key` header.
+- **G-3 — RESOLVED.** `POST /v1/api-keys`, `GET /v1/api-keys`,
+  `DELETE /v1/api-keys/{id}` exist in `routes/auth_api.rs`.
+- **G-4 — RESOLVED.** Stream 2's `auth_middleware` inserts exactly
+  `CurrentUser { id, is_admin }` (from `routes/auth.rs`) and is layered
+  on the whole router; it never rejects, so public routes are
+  unaffected.
+- **G-5/G-6 — confirmed, unchanged.**
+- **G-7 — RESOLVED.** `preview_handler` (`GET /s/{token}/preview`)
+  returns its own `Content-Security-Policy: frame-ancestors *`.
+- **G-8 — unchanged (documented limitation).** No central `?fields=`
+  support in 0.1.0; search returns a fixed field set.
+- **G-9 — RESOLVED.** The tree is complete: all route/service files
+  landed, `lib.rs` declares `pub mod services`, all 10 route modules
+  are declared, `crates/server/tests/` holds the integration suites.
+- **Migration collision — RESOLVED.** Renumbered to 0013–0018 in
+  dependency order (auth_sessions, stream5_notifications,
+  stream5_share_sessions, files_folders_trash, compression_reports,
+  search_fts_stored_content), plus 0019 (uploads.file_id).
+
+Endpoints added at assembly beyond doc 03 §5 (all in the assembled
+tree, all covered by the frontend/E2E): `GET /v1/uploads/{id}`,
+`GET /v1/files/{id}/shares`, `POST /v1/shares/{token}/upload`,
+`GET /s/{token}/content`, `POST /v1/files/{id}/comments/read`,
+`GET /v1/files?trash=true`, `GET /v1/files/{id}/content?variant=`.
+All route modules register full `/v1/...` paths and are merged at the
+top level of the router (no `/v1` nest).
+
+**Upload-JWT tus auth (coordinator fix, found while un-skipping the
+SDK test).** No tus handler accepted a minted upload JWT: all five
+took `CurrentUser`, which `verify_api_jwt` deliberately never
+inserts for `kind = "upload"` tokens, so the whole SDK flow 401d on
+its first call. `routes/tus.rs` now resolves the caller via
+`resolve_tus_caller` (upload JWT first, `CurrentUser` second); the
+token binds the upload to one folder (`?folder_id=` must agree with
+it); the destination folder resolves as `?folder_id=` →
+`parent_id` metadata key → token binding → root. The service layer's
+owner checks apply to upload-JWT callers unchanged. Covered by six
+new tests in `crates/server/tests/tus_api.rs` and by the un-skipped
+live SDK E2E test.

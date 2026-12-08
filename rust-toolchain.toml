@@ -1,0 +1,8 @@
+# Pin the toolchain every developer and CI uses.
+# Latest stable verified 2026-12-08: Rust 1.100.1 (released 2026-11-27).
+# MSRV floor is 1.94.0 (required by sqlx 0.9.1); see workspace rust-version.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "default"

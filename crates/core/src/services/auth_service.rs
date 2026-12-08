@@ -1,0 +1,2218 @@
+//! Auth service (doc 02 FR-A1–A5, FR-E3–E4, FR-L2; doc 03 §2.10, §5).
+//!
+//! Registration / login (argon2 via [`crate::auth`]), change password,
+//! logout with server-side session revocation, user settings + quota,
+//! scoped API keys, and short-lived upload-JWT minting.
+//!
+//! # Two token kinds, strictly separated (FR-A2, FR-E4, AC25)
+//!
+//! * **Web sessions** live in the `sessions` table (migration 0013):
+//!   the cookie holds a random token, only its SHA-256 hash is stored,
+//!   and logout / password change revoke the row server-side.
+//! * **API JWTs** (`kind = "api"`) are Bearer tokens issued at login,
+//!   short-lived (see `API_JWT_LIFETIME_SECS_DEFAULT` in `config.rs`),
+//!   and represent the user with every scope in the catalogue.
+//! * **Upload JWTs** (`kind = "upload"`) are minted from an API key
+//!   only (`POST /v1/tokens/upload`), live 5–15 minutes, and are scoped
+//!   to one folder + one operation set for browser use.
+//!
+//! The two JWT kinds are different claims structs with different verify
+//! functions: [`AuthService::verify_api_jwt`] rejects an upload token
+//! and [`AuthService::verify_upload_token`] rejects an API token. A full
+//! API key never leaves the server except in the single creation
+//! response (FR-E3, NFR-S6) and is never accepted as a Bearer token.
+//!
+//! Every auth event is recorded through [`crate::audit::record`] in the
+//! same transaction as the change it records (FR-L2, NFR-R1). Failed
+//! logins are recorded with outcome `failure`, rate-limited rejections
+//! with outcome `denied`. No password, token or key ever appears in an
+//! event, a log line or an error (FR-L8, NFR-S6).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::{Sqlite, Transaction};
+
+use crate::audit::{ActivityEvent, ActorKind, Outcome};
+use crate::auth::{generate_token_hex, hash_password, verify_password};
+use crate::config::{
+    API_KEY_BYTES, AUTH_RATE_LIMIT_MAX_ATTEMPTS, AUTH_RATE_LIMIT_WINDOW_SECS,
+    DISPLAY_NAME_MAX_CHARS, EMAIL_MAX_CHARS, FOLDER_MAX_DEPTH, JPEG_QUALITY_MAX,
+    JPEG_QUALITY_MIN, PASSWORD_MAX_CHARS, PASSWORD_MIN_CHARS, PNG_OPTIMIZATION_MAX,
+    PNG_OPTIMIZATION_MIN, SESSION_TOKEN_BYTES,
+    UPLOAD_JWT_LIFETIME_SECS_MAX, UPLOAD_JWT_LIFETIME_SECS_MIN, Config,
+};
+use crate::db::{now_epoch_ms, Db};
+use crate::error::{AppError, AppResult};
+use crate::hash::sha256_hex;
+use crate::types::{Cursor, Id, Page, PageParams};
+
+/// Milliseconds in one second (unit conversion, not a business limit).
+const MILLIS_PER_SECOND: i64 = 1000;
+
+/// Extra rows fetched beyond the requested page size to detect whether
+/// a next page exists (cursor-pagination lookahead, FR-F8).
+const CURSOR_FETCH_EXTRA_ROWS: u32 = 1;
+
+/// The `kind` claim of an API (login) JWT.
+pub const TOKEN_KIND_API: &str = "api";
+
+/// The `kind` claim of a minted upload JWT.
+pub const TOKEN_KIND_UPLOAD: &str = "upload";
+
+/// Prefix of every API key on the wire. The prefix lets clients, logs
+/// and support tell a key apart from a JWT or a session token without
+/// ever seeing the secret part.
+pub const API_KEY_PREFIX: &str = "odk_";
+
+/// Compression preset names, read from Stream 4's canonical data file
+/// (`data/compression-presets.json`, NFR-C5) — never an inline list.
+#[derive(Debug, Deserialize)]
+struct CompressionPresetsFile {
+    presets: Vec<CompressionPresetEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CompressionPresetEntry {
+    name: String,
+}
+
+fn valid_compression_presets() -> AppResult<Vec<String>> {
+    static PRESETS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let presets = PRESETS.get_or_init(|| {
+        let raw = include_str!("../data/compression-presets.json");
+        let parsed: CompressionPresetsFile =
+            serde_json::from_str(raw).expect("compression presets file must be valid JSON");
+        parsed
+            .presets
+            .into_iter()
+            .map(|preset| preset.name)
+            .collect()
+    });
+    Ok(presets.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Scopes data (NFR-C5: data file, not an inline table)
+// ---------------------------------------------------------------------------
+
+/// The parsed `data/api-scopes.json` file.
+#[derive(Debug, Deserialize)]
+struct ApiScopesFile {
+    scopes: Vec<String>,
+    upload_operations: Vec<String>,
+}
+
+fn scopes_file() -> AppResult<&'static ApiScopesFile> {
+    static SCOPES: std::sync::OnceLock<ApiScopesFile> = std::sync::OnceLock::new();
+    let file = SCOPES.get_or_init(|| {
+        let raw = include_str!("../data/api-scopes.json");
+        serde_json::from_str(raw).expect("api scopes file must be valid JSON")
+    });
+    Ok(file)
+}
+
+/// All scopes an API key may carry (FR-E3).
+pub fn valid_scopes() -> AppResult<&'static Vec<String>> {
+    Ok(&scopes_file()?.scopes)
+}
+
+/// Whether `scope` is a known API-key scope.
+pub fn is_valid_scope(scope: &str) -> AppResult<bool> {
+    Ok(valid_scopes()?.iter().any(|known| known == scope))
+}
+
+/// All operations a minted upload JWT may carry (FR-E4).
+pub fn valid_upload_operations() -> AppResult<&'static Vec<String>> {
+    Ok(&scopes_file()?.upload_operations)
+}
+
+// ---------------------------------------------------------------------------
+// Rate limiter (FR-A4, NFR-S5)
+// ---------------------------------------------------------------------------
+
+/// In-memory, per-key rate limiter. One shared instance lives in
+/// `AppState`; the limits are passed per call site so login and
+/// registration can use different maxima/windows from `config.rs`
+/// while sharing one attempt map. Only failures consume budget on the
+/// login path (a successful login never counts against the caller).
+#[derive(Debug, Clone, Default)]
+pub struct RateLimiter {
+    attempts: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+}
+
+impl RateLimiter {
+    /// An empty limiter (limits are supplied per call).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drop attempts older than `window_secs` for `key`.
+    fn prune(locked: &mut HashMap<String, VecDeque<Instant>>, key: &str, window: Duration) {
+        if let Some(queue) = locked.get_mut(key) {
+            let horizon = Instant::now().checked_sub(window).unwrap_or_else(Instant::now);
+            while queue.front().is_some_and(|seen| *seen < horizon) {
+                queue.pop_front();
+            }
+        }
+    }
+
+    /// Whether `key` has already used its whole budget in the window.
+    pub fn is_limited(&self, key: &str, max_attempts: u32, window_secs: u64) -> bool {
+        let window = Duration::from_secs(window_secs);
+        let mut locked = self.attempts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::prune(&mut locked, key, window);
+        locked
+            .get(key)
+            .is_some_and(|queue| u32::try_from(queue.len()).unwrap_or(u32::MAX) >= max_attempts)
+    }
+
+    /// Record one attempt for `key` (a failed login, a registration
+    /// attempt). Old attempts outside the window are dropped first.
+    pub fn record(&self, key: &str, window_secs: u64) {
+        let window = Duration::from_secs(window_secs);
+        let mut locked = self.attempts.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::prune(&mut locked, key, window);
+        locked
+            .entry(key.to_string())
+            .or_default()
+            .push_back(Instant::now());
+    }
+}
+
+/// Rate-limit key for login attempts from one client address.
+pub fn login_rate_limit_key(client_ip: &str) -> String {
+    format!("login:{client_ip}")
+}
+
+/// Rate-limit key for registration attempts from one client address.
+pub fn register_rate_limit_key(client_ip: &str) -> String {
+    format!("register:{client_ip}")
+}
+
+// ---------------------------------------------------------------------------
+// Public DTOs
+// ---------------------------------------------------------------------------
+
+/// How the caller proved who they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    /// DB-backed web session (cookie).
+    Session,
+    /// Login Bearer JWT (`kind = "api"`).
+    ApiJwt,
+    /// Scoped API key (`X-API-Key` header).
+    ApiKey,
+}
+
+impl AuthMethod {
+    /// The stored/logged string form.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::ApiJwt => "api_jwt",
+            Self::ApiKey => "api_key",
+        }
+    }
+}
+
+/// The authenticated caller, as resolved by [`AuthService::authenticate`].
+/// Other streams use this (never raw headers) to authorise a request.
+#[derive(Debug, Clone)]
+pub struct AuthContext {
+    /// The authenticated user's id.
+    pub user_id: String,
+    /// How they authenticated.
+    pub method: AuthMethod,
+    /// Whether the user is an admin (from `users.role`).
+    pub is_admin: bool,
+    /// Scopes granted to this credential. A session / API JWT carries
+    /// every scope in the catalogue (it represents the user); an API key
+    /// carries only its own scopes.
+    pub scopes: Vec<String>,
+    /// The API key id, when the credential is an API key.
+    pub api_key_id: Option<String>,
+    /// The key's optional root-folder restriction (`None` = whole drive).
+    pub root_folder_id: Option<String>,
+}
+
+impl AuthContext {
+    /// Whether this credential grants `scope`.
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|granted| granted == scope)
+    }
+}
+
+/// A user profile as returned by the API. Never contains a password
+/// hash (NFR-S6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserProfile {
+    pub id: String,
+    pub email: String,
+    pub display_name: String,
+    pub role: String,
+    pub quota_bytes: Option<u64>,
+    pub compression_preset: String,
+    pub settings: Value,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// A freshly issued web session: the raw cookie token and its expiry
+/// (epoch milliseconds, UTC). Only the hash is stored.
+#[derive(Debug, Clone)]
+pub struct CreatedSession {
+    pub token: String,
+    pub expires_at_ms: i64,
+}
+
+/// Quota usage for `GET /v1/users/me/quota` (FR-V4: only the current
+/// version counts towards the quota; older versions are reported
+/// separately so versioning cannot become a quota loophole).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaInfo {
+    pub user_id: String,
+    pub quota_bytes: Option<u64>,
+    pub used_bytes: u64,
+    pub versions_bytes: u64,
+    pub unlimited: bool,
+}
+
+/// An API key as listed. Never contains the key itself (FR-E3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeyInfo {
+    pub id: String,
+    pub name: Option<String>,
+    pub scopes: Vec<String>,
+    pub root_folder_id: Option<String>,
+    pub origins: Vec<String>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+/// An API key at creation — the ONLY response that ever carries the raw
+/// key (FR-E3: shown once). Callers must display it once and forget it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeyCreated {
+    pub id: String,
+    pub name: Option<String>,
+    #[serde(rename = "key")]
+    pub raw_key: String,
+    pub scopes: Vec<String>,
+    pub root_folder_id: Option<String>,
+    pub origins: Vec<String>,
+    pub created_at: i64,
+}
+
+/// A verified API key, as used by the upload-token minting endpoint.
+#[derive(Debug, Clone)]
+pub struct ApiKeyAuth {
+    pub key_id: String,
+    pub owner_id: String,
+    pub scopes: Vec<String>,
+    pub root_folder_id: Option<String>,
+    pub origins: Vec<String>,
+}
+
+impl ApiKeyAuth {
+    /// Whether this key grants `scope`.
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|granted| granted == scope)
+    }
+}
+
+/// A minted upload JWT (FR-E4) and its scope, for the response body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadToken {
+    pub token: String,
+    pub expires_at: i64,
+    pub expires_in_secs: u64,
+    pub folder_id: String,
+    pub operations: Vec<String>,
+}
+
+/// Claims of a login API JWT (`kind = "api"`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiClaims {
+    pub sub: String,
+    pub exp: u64,
+    pub iat: u64,
+    pub jti: String,
+    pub kind: String,
+    pub scopes: Vec<String>,
+}
+
+/// Claims of a minted upload JWT (`kind = "upload"`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadClaims {
+    pub sub: String,
+    pub exp: u64,
+    pub iat: u64,
+    pub jti: String,
+    pub kind: String,
+    pub folder_id: String,
+    pub operations: Vec<String>,
+    pub api_key_id: String,
+}
+
+/// Patch fields for `PATCH /v1/users/me`. Every field is optional; only
+/// supplied fields change.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateProfilePatch {
+    pub display_name: Option<String>,
+    pub compression_preset: Option<String>,
+    /// Top-level settings keys to merge into `users.settings`.
+    pub settings: Option<Value>,
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, sqlx::FromRow)]
+struct UserRow {
+    id: String,
+    email: String,
+    password_hash: String,
+    display_name: String,
+    role: String,
+    quota_bytes: Option<i64>,
+    compression_preset: String,
+    settings: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl UserRow {
+    fn into_profile(self) -> AppResult<UserProfile> {
+        let settings: Value = serde_json::from_str(&self.settings)?;
+        Ok(UserProfile {
+            id: self.id,
+            email: self.email,
+            display_name: self.display_name,
+            role: self.role,
+            quota_bytes: self
+                .quota_bytes
+                .map(|quota| u64::try_from(quota).unwrap_or(0)),
+            compression_preset: self.compression_preset,
+            settings,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct ApiKeyRow {
+    id: String,
+    name: Option<String>,
+    scopes: String,
+    root_folder_id: Option<String>,
+    origins: String,
+    created_at: i64,
+    last_used_at: Option<i64>,
+    revoked_at: Option<i64>,
+}
+
+impl ApiKeyRow {
+    fn into_info(self) -> ApiKeyInfo {
+        ApiKeyInfo {
+            id: self.id,
+            name: self.name,
+            scopes: split_csv(&self.scopes),
+            root_folder_id: self.root_folder_id,
+            origins: split_csv(&self.origins),
+            created_at: self.created_at,
+            last_used_at: self.last_used_at,
+            revoked_at: self.revoked_at,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+/// Current UTC time as Unix epoch seconds (JWT `exp`/`iat` are seconds).
+fn now_epoch_secs() -> u64 {
+    u64::try_from(now_epoch_ms() / MILLIS_PER_SECOND).unwrap_or(0)
+}
+
+/// Split a comma-separated stored list, dropping empties.
+fn split_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Join a list for storage as comma-separated text.
+fn join_csv(values: &[String]) -> String {
+    values.join(",")
+}
+
+/// The HMAC secret, rejected when empty: jsonwebtoken 12 refuses
+/// zero-length HMAC keys (CVE GHSA-698m-q5wh-jf73, fixed in 12.0.0),
+/// and an empty secret must never silently become a valid key.
+fn jwt_secret(config: &Config) -> AppResult<&str> {
+    if config.secret_key.trim().is_empty() {
+        return Err(AppError::Internal);
+    }
+    Ok(config.secret_key.as_str())
+}
+
+/// Validate an email address (shape only: one `@`, non-empty local and
+/// domain parts, a dot in the domain, no spaces, length cap). No regex
+/// crate is pulled in for a check this small.
+fn validate_email(email: &str) -> AppResult<String> {
+    let normalised = email.trim().to_lowercase();
+    let too_long = normalised.chars().count() > EMAIL_MAX_CHARS;
+    let parts: Vec<&str> = normalised.split('@').collect();
+    let shape_ok = parts.len() == 2
+        && !parts[0].is_empty()
+        && !parts[1].is_empty()
+        && parts[1].contains('.')
+        && !normalised.contains(' ');
+    if normalised.is_empty() || too_long || !shape_ok {
+        return Err(AppError::validation_failed("auth.invalid_email"));
+    }
+    Ok(normalised)
+}
+
+/// Validate a password against the configured length bounds (FR-A1).
+/// Length is counted in characters, not bytes.
+fn validate_password(password: &str) -> AppResult<()> {
+    let len = password.chars().count();
+    if len < PASSWORD_MIN_CHARS || len > PASSWORD_MAX_CHARS {
+        return Err(AppError::validation_failed("auth.invalid_password"));
+    }
+    Ok(())
+}
+
+/// Validate a display name (non-empty after trimming, length cap).
+fn validate_display_name(name: &str) -> AppResult<String> {
+    let trimmed = name.trim().to_string();
+    if trimmed.is_empty() || trimmed.chars().count() > DISPLAY_NAME_MAX_CHARS {
+        return Err(AppError::validation_failed("auth.invalid_display_name"));
+    }
+    Ok(trimmed)
+}
+
+/// Validate the scopes requested for a new API key: non-empty, every
+/// scope known (see `data/api-scopes.json`), no duplicates.
+fn validate_scopes(requested: &[String]) -> AppResult<Vec<String>> {
+    if requested.is_empty() {
+        return Err(AppError::validation_failed("auth.scopes_empty"));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for scope in requested {
+        if !is_valid_scope(scope)? {
+            return Err(AppError::validation_failed("auth.unknown_scope"));
+        }
+        if !seen.contains(scope) {
+            seen.push(scope.clone());
+        }
+    }
+    Ok(seen)
+}
+
+/// Validate CORS origins for an API key (FR-E7): each must be an
+/// `http(s)` origin with no spaces. The check is deliberately shallow;
+/// the CORS middleware (Stream 7 / coordinator) enforces the list.
+fn validate_origins(origins: &[String]) -> AppResult<Vec<String>> {
+    for origin in origins {
+        let ok = (origin.starts_with("http://") || origin.starts_with("https://"))
+            && !origin.contains(' ')
+            && !origin.ends_with('/');
+        if !ok {
+            return Err(AppError::validation_failed("auth.invalid_origin"));
+        }
+    }
+    Ok(origins.to_vec())
+}
+
+/// Record one auth event in its own transaction (for failed logins and
+/// other events that accompany no state change of their own).
+async fn record_standalone_event(db: &Db, event: &ActivityEvent) -> AppResult<()> {
+    let mut tx = db.pool().begin().await?;
+    crate::audit::record(&mut tx, event).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Build the shared auth-event skeleton for `action` on a user target.
+/// `details` carries only stable keys / counts, never secrets (FR-L8).
+fn auth_event(
+    action: &str,
+    actor_id: Option<&str>,
+    outcome: Outcome,
+    actor_ip: Option<&str>,
+    user_agent: Option<&str>,
+    details: Value,
+) -> ActivityEvent {
+    ActivityEvent {
+        actor_id: actor_id.map(ToString::to_string),
+        actor_kind: ActorKind::User,
+        actor_label: None,
+        actor_ip: actor_ip.map(ToString::to_string),
+        user_agent: user_agent.map(ToString::to_string),
+        action: action.to_string(),
+        target_type: Some("user".to_string()),
+        target_id: actor_id.map(ToString::to_string()),
+        file_id: None,
+        outcome,
+        file_name_snapshot: None,
+        file_path_snapshot: None,
+        version_id: None,
+        details,
+        correlation_id: Some(Id::new().to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AuthService
+// ---------------------------------------------------------------------------
+
+/// The auth service. Cheap to clone (the pool, config and rate limiter
+/// are all shared handles); handlers build one per request from
+/// `AppState` via the server-side `from_state` helper in
+/// `crates/server/src/routes/auth.rs`.
+#[derive(Debug, Clone)]
+pub struct AuthService {
+    db: Db,
+    config: Arc<Config>,
+    rate_limiter: RateLimiter,
+}
+
+impl AuthService {
+    /// Build a service from its pieces.
+    pub fn new(db: Db, config: Arc<Config>, rate_limiter: RateLimiter) -> Self {
+        Self {
+            db,
+            config,
+            rate_limiter,
+        }
+    }
+
+    /// The database handle (for handlers that need one extra query).
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    /// The resolved config.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    // -- users ---------------------------------------------------------------
+
+    /// Fetch a profile by user id. `Err(NotFound)` when there is none.
+    pub async fn get_profile(&self, user_id: &str) -> AppResult<UserProfile> {
+        let row: Option<UserRow> = sqlx::query_as(
+            "SELECT id, email, password_hash, display_name, role, quota_bytes, \
+             compression_preset, settings, created_at, updated_at \
+             FROM users WHERE id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        row.ok_or(AppError::NotFound)?.into_profile()
+    }
+
+    /// Register a user (FR-A1). Creates the user, a web session and a
+    /// login API JWT, and records `admin.user_created` in the same
+    /// transaction as the insert. The first user is still a plain
+    /// `user`; admin promotion is an admin action (Stream 6), never
+    /// self-granted at registration.
+    pub async fn register(
+        &self,
+        email: &str,
+        password: &str,
+        display_name: Option<&str>,
+        actor_ip: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> AppResult<(UserProfile, CreatedSession, String)> {
+        let key = register_rate_limit_key(actor_ip.unwrap_or("unknown"));
+        if self.rate_limiter.is_limited(
+            &key,
+            crate::config::REGISTER_RATE_LIMIT_MAX_ATTEMPTS,
+            crate::config::REGISTER_RATE_LIMIT_WINDOW_SECS,
+        ) {
+            return Err(AppError::RateLimited);
+        }
+        self.rate_limiter.record(
+            &key,
+            crate::config::REGISTER_RATE_LIMIT_WINDOW_SECS,
+        );
+        let email = validate_email(email)?;
+        validate_password(password)?;
+        let display_name = match display_name {
+            Some(name) => validate_display_name(name)?,
+            None => email
+                .split('@')
+                .next()
+                .unwrap_or("user")
+                .to_string(),
+        };
+        let password_hash = hash_password(password)?;
+        let user_id = Id::new().to_string();
+        let now_ms = now_epoch_ms();
+        let mut tx = self.db.pool().begin().await?;
+        let created = sqlx::query(
+            "INSERT INTO users (id, email, password_hash, display_name, role, \
+             quota_bytes, compression_preset, settings, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'user', NULL, 'balanced', '{}', ?, ?)",
+        )
+        .bind(&user_id)
+        .bind(&email)
+        .bind(&password_hash)
+        .bind(&display_name)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await;
+        if let Err(err) = created {
+            if is_unique_violation(&err) {
+                return Err(AppError::Conflict);
+            }
+            return Err(err.into());
+        }
+        let session = create_session_in_tx(&mut tx, &user_id, self.config.session_expiry_secs).await?;
+        crate::audit::record(
+            &mut tx,
+            &auth_event(
+                "admin.user_created",
+                Some(&user_id),
+                Outcome::Success,
+                actor_ip,
+                user_agent,
+                Value::Null,
+            ),
+        )
+        .await?;
+        tx.commit().await?;
+        let profile = self.get_profile(&user_id).await?;
+        let api_jwt = self.issue_api_jwt(&user_id).await?;
+        Ok((profile, session, api_jwt))
+    }
+
+    /// Log a user in (FR-A1, FR-A4). On success creates a web session
+    /// and a login API JWT and records `auth.login_success` in the same
+    /// transaction as the session insert. On failure records
+    /// `auth.login_failure` (outcome `failure`) and consumes one unit
+    /// of rate-limit budget; a rate-limited attempt records the failure
+    /// with outcome `denied` instead. The response is identical whether
+    /// the email exists or the password is wrong, and a missing user
+    /// still pays for one password hash so the timing does not leak
+    /// which half was wrong.
+    pub async fn login(
+        &self,
+        email: &str,
+        password: &str,
+        actor_ip: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> AppResult<(UserProfile, CreatedSession, String)> {
+        let ip = actor_ip.unwrap_or("unknown");
+        let key = login_rate_limit_key(ip);
+        if self.rate_limiter.is_limited(
+            &key,
+            AUTH_RATE_LIMIT_MAX_ATTEMPTS,
+            AUTH_RATE_LIMIT_WINDOW_SECS,
+        ) {
+            let _ = record_standalone_event(
+                &self.db,
+                &auth_event(
+                    "auth.login_failure",
+                    None,
+                    Outcome::Denied,
+                    actor_ip,
+                    user_agent,
+                    serde_json::json!({ "reason": "rate_limited" }),
+                ),
+            )
+            .await;
+            return Err(AppError::RateLimited);
+        }
+        let email = validate_email(email)?;
+        let row: Option<UserRow> = sqlx::query_as(
+            "SELECT id, email, password_hash, display_name, role, quota_bytes, \
+             compression_preset, settings, created_at, updated_at \
+             FROM users WHERE email = ?",
+        )
+        .bind(&email)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some(user) = row else {
+            // Pay for a hash so a missing user costs the same as a
+            // wrong password; the result is discarded.
+            let _ = hash_password(password);
+            self.rate_limiter
+                .record(&key, AUTH_RATE_LIMIT_WINDOW_SECS);
+            let _ = record_standalone_event(
+                &self.db,
+                &auth_event(
+                    "auth.login_failure",
+                    None,
+                    Outcome::Failure,
+                    actor_ip,
+                    user_agent,
+                    serde_json::json!({ "reason": "invalid_credentials" }),
+                ),
+            )
+            .await;
+            return Err(AppError::Unauthorized);
+        };
+        let password_ok = verify_password(&user.password_hash, password)?;
+        if !password_ok {
+            self.rate_limiter
+                .record(&key, AUTH_RATE_LIMIT_WINDOW_SECS);
+            let _ = record_standalone_event(
+                &self.db,
+                &auth_event(
+                    "auth.login_failure",
+                    Some(&user.id),
+                    Outcome::Failure,
+                    actor_ip,
+                    user_agent,
+                    serde_json::json!({ "reason": "invalid_credentials" }),
+                ),
+            )
+            .await;
+            return Err(AppError::Unauthorized);
+        }
+        let user_id = user.id.clone();
+        let mut tx = self.db.pool().begin().await?;
+        let session = create_session_in_tx(&mut tx, &user_id, self.config.session_expiry_secs).await?;
+        crate::audit::record(
+            &mut tx,
+            &auth_event(
+                "auth.login_success",
+                Some(&user_id),
+                Outcome::Success,
+                actor_ip,
+                user_agent,
+                Value::Null,
+            ),
+        )
+        .await?;
+        tx.commit().await?;
+        let profile = user.into_profile()?;
+        let api_jwt = self.issue_api_jwt(&user_id).await?;
+        Ok((profile, session, api_jwt))
+    }
+
+    /// Log out: revoke the web session server-side (FR-A3) and record
+    /// `auth.logout` in the same transaction. The session id comes from
+    /// [`AuthService::authenticate_session`]; an unknown session is
+    /// already unauthenticated, so it is an error, not a silent success.
+    pub async fn logout(
+        &self,
+        session_id: &str,
+        actor_ip: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> AppResult<()> {
+        let mut tx = self.db.pool().begin().await?;
+        let revoked = sqlx::query(
+            "UPDATE sessions SET revoked_at = ? \
+             WHERE id = ? AND revoked_at IS NULL",
+        )
+        .bind(now_epoch_ms())
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if revoked == 0 {
+            return Err(AppError::Unauthorized);
+        }
+        let user_id: Option<String> =
+            sqlx::query_scalar("SELECT user_id FROM sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        crate::audit::record(
+            &mut tx,
+            &auth_event(
+                "auth.logout",
+                user_id.as_deref(),
+                Outcome::Success,
+                actor_ip,
+                user_agent,
+                Value::Null,
+            ),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Change a password (FR-A3). Verifies the current password, stores
+    /// the new argon2 hash, revokes every *other* session of the user,
+    /// and records `auth.password_change` (plus one
+    /// `auth.session_revoked` when sessions were revoked) in the same
+    /// transaction. The current session stays valid so the user is not
+    /// logged out of the device they are changing the password on.
+    pub async fn change_password(
+        &self,
+        user_id: &str,
+        current_password: &str,
+        new_password: &str,
+        current_session_id: Option<&str>,
+        actor_ip: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> AppResult<UserProfile> {
+        validate_password(new_password)?;
+        let row: Option<UserRow> = sqlx::query_as(
+            "SELECT id, email, password_hash, display_name, role, quota_bytes, \
+             compression_preset, settings, created_at, updated_at \
+             FROM users WHERE id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let user = row.ok_or(AppError::NotFound)?;
+        if !verify_password(&user.password_hash, current_password)? {
+            return Err(AppError::Unauthorized);
+        }
+        let new_hash = hash_password(new_password)?;
+        let now_ms = now_epoch_ms();
+        let mut tx = self.db.pool().begin().await?;
+        sqlx::query(
+            "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&new_hash)
+        .bind(now_ms)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        let revoked: u64 = match current_session_id {
+            Some(session_id) => sqlx::query(
+                "UPDATE sessions SET revoked_at = ? \
+                 WHERE user_id = ? AND id <> ? AND revoked_at IS NULL",
+            )
+            .bind(now_ms)
+            .bind(user_id)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected(),
+            None => sqlx::query(
+                "UPDATE sessions SET revoked_at = ? \
+                 WHERE user_id = ? AND revoked_at IS NULL",
+            )
+            .bind(now_ms)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected(),
+        };
+        crate::audit::record(
+            &mut tx,
+            &auth_event(
+                "auth.password_change",
+                Some(user_id),
+                Outcome::Success,
+                actor_ip,
+                user_agent,
+                Value::Null,
+            ),
+        )
+        .await?;
+        if revoked > 0 {
+            crate::audit::record(
+                &mut tx,
+                &auth_event(
+                    "auth.session_revoked",
+                    Some(user_id),
+                    Outcome::Success,
+                    actor_ip,
+                    user_agent,
+                    serde_json::json!({ "revoked_sessions": revoked, "reason": "password_change" }),
+                ),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        self.get_profile(user_id).await
+    }
+
+    /// Update a profile (FR-C1 settings surface): display name,
+    /// compression preset, and a merge of top-level settings keys.
+    /// Unknown settings keys are stored (forward compatibility); the
+    /// known numeric/boolean keys are validated against the named
+    /// constants in `config.rs`. `compression_preset` inside `settings`
+    /// is dropped — the `users.compression_preset` column is the source
+    /// of truth. No audit event exists in the catalogue for a user
+    /// settings change (Stream 6 may add `user.settings_changed`).
+    pub async fn update_profile(
+        &self,
+        user_id: &str,
+        patch: &UpdateProfilePatch,
+    ) -> AppResult<UserProfile> {
+        let current = self.get_profile(user_id).await?;
+        let display_name = match &patch.display_name {
+            Some(name) => validate_display_name(name)?,
+            None => current.display_name.clone(),
+        };
+        let compression_preset = match &patch.compression_preset {
+            Some(preset) => {
+                if !valid_compression_presets()?.iter().any(|name| name == preset) {
+                    return Err(AppError::validation_failed("auth.invalid_compression_preset"));
+                }
+                preset.clone()
+            }
+            None => current.compression_preset.clone(),
+        };
+        let mut settings = current.settings.clone();
+        if let Some(patch_settings) = &patch.settings {
+            let patch_object = patch_settings
+                .as_object()
+                .ok_or_else(|| AppError::validation_failed("auth.settings_not_object"))?;
+            let merged = settings
+                .as_object_mut()
+                .ok_or_else(|| AppError::Internal)?;
+            for (key, value) in patch_object {
+                validate_setting_value(key, value)?;
+                merged.insert(key.clone(), value.clone());
+            }
+            merged.remove("compression_preset");
+        }
+        let settings_json = serde_json::to_string(&settings)?;
+        sqlx::query(
+            "UPDATE users SET display_name = ?, compression_preset = ?, \
+             settings = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&display_name)
+        .bind(&compression_preset)
+        .bind(&settings_json)
+        .bind(now_epoch_ms())
+        .bind(user_id)
+        .execute(self.db.pool())
+        .await?;
+        self.get_profile(user_id).await
+    }
+
+    /// Quota usage (FR-V4): `used_bytes` counts current versions only;
+    /// `versions_bytes` counts every non-current version.
+    pub async fn quota(&self, user_id: &str) -> AppResult<QuotaInfo> {
+        let profile = self.get_profile(user_id).await?;
+        let used_bytes: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(v.size_bytes), 0) FROM files f \
+             JOIN versions v ON v.id = f.current_version_id \
+             WHERE f.owner_id = ? AND f.is_deleted = 0",
+        )
+        .bind(user_id)
+        .fetch_one(self.db.pool())
+        .await?;
+        let versions_bytes: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(v.size_bytes), 0) FROM versions v \
+             JOIN files f ON f.id = v.file_id \
+             WHERE f.owner_id = ? AND f.is_deleted = 0 \
+             AND (f.current_version_id IS NULL OR v.id <> f.current_version_id)",
+        )
+        .bind(user_id)
+        .fetch_one(self.db.pool())
+        .await?;
+        Ok(QuotaInfo {
+            user_id: user_id.to_string(),
+            quota_bytes: profile.quota_bytes,
+            used_bytes: u64::try_from(used_bytes).unwrap_or(0),
+            versions_bytes: u64::try_from(versions_bytes).unwrap_or(0),
+            unlimited: profile.quota_bytes.is_none(),
+        })
+    }
+}
+
+/// Validate one known settings key against the named config constants.
+/// Unknown keys pass (forward compatibility); known keys must have the
+/// right JSON type and range, or the whole patch is rejected.
+fn validate_setting_value(key: &str, value: &Value) -> AppResult<()> {
+    let invalid = || AppError::validation_failed("auth.invalid_setting_value");
+    match key {
+        "jpeg_quality" => {
+            let quality = value.as_u64().ok_or_else(invalid)?;
+            if quality < u64::from(JPEG_QUALITY_MIN) || quality > u64::from(JPEG_QUALITY_MAX) {
+                return Err(invalid());
+            }
+        }
+        "png_optimization" => {
+            let level = value.as_u64().ok_or_else(invalid)?;
+            if level < u64::from(PNG_OPTIMIZATION_MIN) || level > u64::from(PNG_OPTIMIZATION_MAX)
+            {
+                return Err(invalid());
+            }
+        }
+        "strip_metadata" | "keep_original" => {
+            if !value.is_boolean() {
+                return Err(invalid());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Whether a sqlx error is a UNIQUE-constraint violation (duplicate
+/// email on registration). SQLite reports it as error code 2067
+/// (`SQLITE_CONSTRAINT_UNIQUE`); the message text is never inspected
+/// for anything else.
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db_err) => db_err.code().is_some_and(|code| code == "2067"),
+        _ => false,
+    }
+}
+
+/// Insert a session row inside the caller's transaction and return the
+/// raw cookie token. Only the SHA-256 hash is stored (NFR-S1).
+async fn create_session_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: &str,
+    expiry_secs: u64,
+) -> AppResult<CreatedSession> {
+    let raw_token = generate_token_hex(SESSION_TOKEN_BYTES);
+    let token_hash = sha256_hex(raw_token.as_bytes());
+    let now_ms = now_epoch_ms();
+    let expires_at_ms = now_ms.saturating_add(
+        i64::try_from(expiry_secs)
+            .unwrap_or(0)
+            .saturating_mul(MILLIS_PER_SECOND),
+    );
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at) \
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(Id::new().to_string())
+    .bind(user_id)
+    .bind(&token_hash)
+    .bind(now_ms)
+    .bind(expires_at_ms)
+    .execute(&mut **tx)
+    .await?;
+    Ok(CreatedSession {
+        token: raw_token,
+        expires_at_ms,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Sessions, JWTs, API keys, upload tokens (second impl block: credentials)
+// ---------------------------------------------------------------------------
+
+impl AuthService {
+    // -- web sessions ---------------------------------------------------------
+
+    /// Resolve a raw cookie token to `(user_id, session_id)`. The token
+    /// must exist, be unrevoked and unexpired; `last_used_at` is
+    /// refreshed on every successful lookup.
+    pub async fn authenticate_session(&self, raw_token: &str) -> AppResult<(String, String)> {
+        let token_hash = sha256_hex(raw_token.as_bytes());
+        let now_ms = now_epoch_ms();
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT user_id, id FROM sessions \
+             WHERE token_hash = ? AND revoked_at IS NULL AND expires_at > ?",
+        )
+        .bind(&token_hash)
+        .bind(now_ms)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let (user_id, session_id) = row.ok_or(AppError::Unauthorized)?;
+        sqlx::query("UPDATE sessions SET last_used_at = ? WHERE id = ?")
+            .bind(now_ms)
+            .bind(&session_id)
+            .execute(self.db.pool())
+            .await?;
+        Ok((user_id, session_id))
+    }
+
+    /// Revoke every session of a user (used by admin tooling and by the
+    /// password-change path, which revokes all *other* sessions).
+    /// Returns the number of sessions revoked.
+    pub async fn revoke_all_sessions(&self, user_id: &str) -> AppResult<u64> {
+        let revoked = sqlx::query(
+            "UPDATE sessions SET revoked_at = ? \
+             WHERE user_id = ? AND revoked_at IS NULL",
+        )
+        .bind(now_epoch_ms())
+        .bind(user_id)
+        .execute(self.db.pool())
+        .await?
+        .rows_affected();
+        Ok(revoked)
+    }
+
+    // -- Bearer JWTs ----------------------------------------------------------
+
+    /// Issue a login API JWT for `user_id` (`kind = "api"`, HS256,
+    /// lifetime from `config.api_jwt_lifetime_secs`). It carries every
+    /// scope in the catalogue: it represents the user, not a restricted
+    /// key. It is short-lived and is NOT revoked on logout — the web
+    /// session is the revocable credential; a leaked API JWT expires
+    /// on its own within the configured lifetime.
+    pub async fn issue_api_jwt(&self, user_id: &str) -> AppResult<String> {
+        let now_secs = now_epoch_secs();
+        let claims = ApiClaims {
+            sub: user_id.to_string(),
+            exp: now_secs.saturating_add(self.config.api_jwt_lifetime_secs),
+            iat: now_secs,
+            jti: Id::new().to_string(),
+            kind: TOKEN_KIND_API.to_string(),
+            scopes: valid_scopes()?.clone(),
+        };
+        encode_claims(&claims, jwt_secret(&self.config)?)
+    }
+
+    /// Verify a login API JWT. Rejects anything that is not a valid,
+    /// unexpired `kind = "api"` token — including a minted upload JWT
+    /// (`kind = "upload"`), which must never authenticate as a user.
+    pub fn verify_api_jwt(&self, token: &str) -> AppResult<ApiClaims> {
+        let claims = decode_claims::<ApiClaims>(token, jwt_secret(&self.config)?)?;
+        if claims.kind != TOKEN_KIND_API {
+            return Err(AppError::Unauthorized);
+        }
+        Ok(claims)
+    }
+
+    /// Verify a minted upload JWT. Rejects anything that is not a valid,
+    /// unexpired `kind = "upload"` token — including a login API JWT.
+    pub fn verify_upload_token(&self, token: &str) -> AppResult<UploadClaims> {
+        let claims = decode_claims::<UploadClaims>(token, jwt_secret(&self.config)?)?;
+        if claims.kind != TOKEN_KIND_UPLOAD {
+            return Err(AppError::Unauthorized);
+        }
+        if claims.folder_id.is_empty() || claims.operations.is_empty() {
+            return Err(AppError::Unauthorized);
+        }
+        Ok(claims)
+    }
+
+    // -- API keys (FR-E3) -----------------------------------------------------
+
+    /// Create a scoped API key. The raw key (`odk_` + 32 random bytes,
+    /// hex) is returned exactly once, in [`ApiKeyCreated`]; only its
+    /// SHA-256 hash is stored. Creation is recorded as
+    /// `auth.api_key_created` in the same transaction.
+    pub async fn create_api_key(
+        &self,
+        owner_id: &str,
+        name: Option<&str>,
+        scopes: &[String],
+        root_folder_id: Option<&str>,
+        origins: &[String],
+        actor_ip: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> AppResult<ApiKeyCreated> {
+        let scopes = validate_scopes(scopes)?;
+        let origins = validate_origins(origins)?;
+        let name = match name {
+            Some(name) if !name.trim().is_empty() => {
+                if name.chars().count() > crate::config::API_KEY_NAME_MAX_CHARS {
+                    return Err(AppError::validation_failed("auth.invalid_api_key_name"));
+                }
+                Some(name.trim().to_string())
+            }
+            _ => None,
+        };
+        if let Some(folder_id) = root_folder_id {
+            ensure_folder_owned(self.db.pool(), folder_id, owner_id).await?;
+        }
+        let raw_key = format!("{API_KEY_PREFIX}{}", generate_token_hex(API_KEY_BYTES));
+        let key_hash = sha256_hex(raw_key.as_bytes());
+        let key_id = Id::new().to_string();
+        let now_ms = now_epoch_ms();
+        let mut tx = self.db.pool().begin().await?;
+        sqlx::query(
+            "INSERT INTO api_keys (id, key_hash, owner_id, scopes, root_folder_id, \
+             origins, name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&key_id)
+        .bind(&key_hash)
+        .bind(owner_id)
+        .bind(join_csv(&scopes))
+        .bind(root_folder_id)
+        .bind(join_csv(&origins))
+        .bind(&name)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        crate::audit::record(
+            &mut tx,
+            &auth_event(
+                "auth.api_key_created",
+                Some(owner_id),
+                Outcome::Success,
+                actor_ip,
+                user_agent,
+                serde_json::json!({ "api_key_id": key_id }),
+            ),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ApiKeyCreated {
+            id: key_id,
+            name,
+            raw_key,
+            scopes,
+            root_folder_id: root_folder_id.map(ToString::to_string),
+            origins,
+            created_at: now_ms,
+        })
+    }
+
+    /// List the caller's API keys, newest first, cursor-paginated
+    /// (FR-F8). The raw key is never in the result (FR-E3).
+    pub async fn list_api_keys(
+        &self,
+        owner_id: &str,
+        params: &PageParams,
+    ) -> AppResult<Page<ApiKeyInfo>> {
+        let page_size = params.page_size();
+        let fetch_limit = page_size.saturating_add(CURSOR_FETCH_EXTRA_ROWS);
+        let cursor = params.cursor()?;
+        let rows: Vec<ApiKeyRow> = match cursor {
+            Some(cursor) => sqlx::query_as(
+                "SELECT id, name, scopes, root_folder_id, origins, created_at, \
+                 last_used_at, revoked_at FROM api_keys \
+                 WHERE owner_id = ? AND (created_at < ? OR (created_at = ? AND id < ?)) \
+                 ORDER BY created_at DESC, id DESC LIMIT ?",
+            )
+            .bind(owner_id)
+            .bind(cursor.created_at_ms)
+            .bind(cursor.created_at_ms)
+            .bind(&cursor.id)
+            .bind(i64::from(fetch_limit))
+            .fetch_all(self.db.pool())
+            .await?,
+            None => sqlx::query_as(
+                "SELECT id, name, scopes, root_folder_id, origins, created_at, \
+                 last_used_at, revoked_at FROM api_keys \
+                 WHERE owner_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            )
+            .bind(owner_id)
+            .bind(i64::from(fetch_limit))
+            .fetch_all(self.db.pool())
+            .await?,
+        };
+        let has_next = rows.len() > page_size as usize;
+        let items: Vec<ApiKeyInfo> = rows
+            .into_iter()
+            .take(page_size as usize)
+            .map(ApiKeyRow::into_info)
+            .collect();
+        let next_page_token = if has_next {
+            items.last().map(|last| {
+                Cursor {
+                    created_at_ms: last.created_at,
+                    id: last.id.clone(),
+                }
+                .encode()
+            })
+        } else {
+            None
+        };
+        Ok(Page {
+            items,
+            next_page_token,
+        })
+    }
+
+    /// Revoke an API key (FR-E3: instantly revocable). A soft revoke
+    /// (`revoked_at`); the row stays for the audit trail. Recorded as
+    /// `auth.api_key_revoked` in the same transaction.
+    pub async fn revoke_api_key(
+        &self,
+        owner_id: &str,
+        key_id: &str,
+        actor_ip: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> AppResult<()> {
+        let mut tx = self.db.pool().begin().await?;
+        let revoked = sqlx::query(
+            "UPDATE api_keys SET revoked_at = ? \
+             WHERE id = ? AND owner_id = ? AND revoked_at IS NULL",
+        )
+        .bind(now_epoch_ms())
+        .bind(key_id)
+        .bind(owner_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if revoked == 0 {
+            return Err(AppError::NotFound);
+        }
+        crate::audit::record(
+            &mut tx,
+            &auth_event(
+                "auth.api_key_revoked",
+                Some(owner_id),
+                Outcome::Success,
+                actor_ip,
+                user_agent,
+                serde_json::json!({ "api_key_id": key_id }),
+            ),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Verify a raw API key (FR-E3). The key must carry the `odk_`
+    /// prefix and match a stored, unrevoked hash; `last_used_at` is
+    /// refreshed. A failed verification records `system.access_denied`
+    /// (FR-L2: denied attempts are events too) without storing the
+    /// presented key — only its absence from the table is recorded.
+    pub async fn verify_api_key(&self, raw_key: &str) -> AppResult<ApiKeyAuth> {
+        let Some(key_body) = raw_key.strip_prefix(API_KEY_PREFIX) else {
+            return Err(AppError::Unauthorized);
+        };
+        if key_body.is_empty() {
+            return Err(AppError::Unauthorized);
+        }
+        let key_hash = sha256_hex(raw_key.as_bytes());
+        let row: Option<(String, String, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT id, owner_id, scopes, root_folder_id, origins FROM api_keys \
+             WHERE key_hash = ? AND revoked_at IS NULL",
+        )
+        .bind(&key_hash)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some((key_id, owner_id, scopes, root_folder_id, origins)) = row else {
+            let _ = record_standalone_event(
+                &self.db,
+                &ActivityEvent {
+                    actor_id: None,
+                    actor_kind: ActorKind::User,
+                    actor_label: None,
+                    actor_ip: None,
+                    user_agent: None,
+                    action: "system.access_denied".to_string(),
+                    target_type: Some("api_key".to_string()),
+                    target_id: None,
+                    file_id: None,
+                    outcome: Outcome::Denied,
+                    file_name_snapshot: None,
+                    file_path_snapshot: None,
+                    version_id: None,
+                    details: serde_json::json!({ "reason": "invalid_api_key" }),
+                    correlation_id: Some(Id::new().to_string()),
+                },
+            )
+            .await;
+            return Err(AppError::Unauthorized);
+        };
+        sqlx::query("UPDATE api_keys SET last_used_at = ? WHERE id = ?")
+            .bind(now_epoch_ms())
+            .bind(&key_id)
+            .execute(self.db.pool())
+            .await?;
+        Ok(ApiKeyAuth {
+            key_id,
+            owner_id,
+            scopes: split_csv(&scopes),
+            root_folder_id,
+            origins: split_csv(&origins),
+        })
+    }
+
+    // -- upload tokens (FR-E4) -------------------------------------------------
+
+    /// Mint a short-lived upload JWT from a verified API key. The token
+    /// is scoped to one folder (which must belong to the key owner and,
+    /// when the key has a `root_folder_id`, lie inside it) and one
+    /// operation set. The lifetime defaults to the configured upload-JWT
+    /// lifetime and is clamped to the FR-E4 range (5–15 minutes).
+    /// Minting requires the `files:write` or `uploads:create` scope on
+    /// the key. A full API key must never reach browser JavaScript —
+    /// only this token does (AC25).
+    pub async fn mint_upload_token(
+        &self,
+        key: &ApiKeyAuth,
+        folder_id: &str,
+        operations: Option<Vec<String>>,
+        lifetime_secs: Option<u64>,
+    ) -> AppResult<UploadToken> {
+        if !key.has_scope("files:write") && !key.has_scope("uploads:create") {
+            return Err(AppError::Forbidden);
+        }
+        ensure_folder_owned(self.db.pool(), folder_id, &key.owner_id).await?;
+        if let Some(root_folder_id) = &key.root_folder_id {
+            ensure_folder_within_root(self.db.pool(), folder_id, root_folder_id).await?;
+        }
+        let operations = match operations {
+            Some(operations) if !operations.is_empty() => {
+                for operation in &operations {
+                    if !valid_upload_operations()?.iter().any(|known| known == operation) {
+                        return Err(AppError::validation_failed("auth.unknown_upload_operation"));
+                    }
+                }
+                operations
+            }
+            _ => vec!["upload".to_string()],
+        };
+        let lifetime_secs = lifetime_secs
+            .unwrap_or(self.config.upload_jwt_lifetime_secs)
+            .clamp(
+                UPLOAD_JWT_LIFETIME_SECS_MIN,
+                UPLOAD_JWT_LIFETIME_SECS_MAX,
+            );
+        let now_secs = now_epoch_secs();
+        let claims = UploadClaims {
+            sub: key.owner_id.clone(),
+            exp: now_secs.saturating_add(lifetime_secs),
+            iat: now_secs,
+            jti: Id::new().to_string(),
+            kind: TOKEN_KIND_UPLOAD.to_string(),
+            folder_id: folder_id.to_string(),
+            operations: operations.clone(),
+            api_key_id: key.key_id.clone(),
+        };
+        let token = encode_claims(&claims, jwt_secret(&self.config)?)?;
+        Ok(UploadToken {
+            token,
+            expires_at: i64::try_from(claims.exp).unwrap_or(0),
+            expires_in_secs: lifetime_secs,
+            folder_id: folder_id.to_string(),
+            operations,
+        })
+    }
+
+    // -- credential resolution -------------------------------------------------
+
+    /// Resolve the caller's credential to an [`AuthContext`], trying in
+    /// order: session cookie, Bearer API JWT, API key. A present but
+    /// invalid credential is an error — it never falls through to the
+    /// next kind, so a stolen/expired cookie cannot silently become an
+    /// anonymous call. No credential at all is also an error.
+    pub async fn authenticate(
+        &self,
+        session_token: Option<&str>,
+        bearer_token: Option<&str>,
+        api_key: Option<&str>,
+    ) -> AppResult<AuthContext> {
+        let (user_id, method, scopes, api_key_id, root_folder_id) =
+            if let Some(raw_session) = session_token {
+                let (user_id, _session_id) = self.authenticate_session(raw_session).await?;
+                (
+                    user_id,
+                    AuthMethod::Session,
+                    valid_scopes()?.clone(),
+                    None,
+                    None,
+                )
+            } else if let Some(token) = bearer_token {
+                let claims = self.verify_api_jwt(token)?;
+                (
+                    claims.sub,
+                    AuthMethod::ApiJwt,
+                    claims.scopes,
+                    None,
+                    None,
+                )
+            } else if let Some(raw_key) = api_key {
+                let key = self.verify_api_key(raw_key).await?;
+                (
+                    key.owner_id.clone(),
+                    AuthMethod::ApiKey,
+                    key.scopes.clone(),
+                    Some(key.key_id.clone()),
+                    key.root_folder_id.clone(),
+                )
+            } else {
+                return Err(AppError::Unauthorized);
+            };
+        Ok(AuthContext {
+            user_id: user_id.clone(),
+            method,
+            is_admin: self.user_is_admin(&user_id).await?,
+            scopes,
+            api_key_id,
+            root_folder_id,
+        })
+    }
+
+    /// Whether `user_id` has the `admin` role (drives
+    /// `AuthContext::is_admin` and the `CurrentUser` the auth
+    /// middleware inserts for other streams).
+    async fn user_is_admin(&self, user_id: &str) -> AppResult<bool> {
+        let role: Option<String> =
+            sqlx::query_scalar("SELECT role FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(self.db.pool())
+                .await?;
+        Ok(role.as_deref() == Some("admin"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JWT encode/decode (jsonwebtoken 12, HS256, rust_crypto backend)
+// ---------------------------------------------------------------------------
+
+/// Encode claims to a signed JWT. In jsonwebtoken 12 `from_secret`
+/// returns a `Result` (it rejects empty HMAC keys); the error is
+/// internal — the secret itself is never logged or returned.
+fn encode_claims<T: Serialize>(claims: &T, secret: &str) -> AppResult<String> {
+    let key = jsonwebtoken::EncodingKey::from_secret(secret.as_bytes())
+        .map_err(|_| AppError::Internal)?;
+    jsonwebtoken::encode(&jsonwebtoken::Header::default(), claims, &key)
+        .map_err(|_| AppError::Internal)
+}
+
+/// Decode and verify a JWT. Any failure — bad signature, wrong
+/// algorithm, expired, malformed — is `Unauthorized`, with no detail
+/// leaked to the caller.
+fn decode_claims<T: serde::de::DeserializeOwned>(token: &str, secret: &str) -> AppResult<T> {
+    let key = jsonwebtoken::DecodingKey::from_secret(secret.as_bytes())
+        .map_err(|_| AppError::Unauthorized)?;
+    let mut validation = jsonwebtoken::Validation::default();
+    validation.validate_exp = true;
+    jsonwebtoken::decode::<T>(token, &key, &validation)
+        .map(|data| data.claims)
+        .map_err(|_| AppError::Unauthorized)
+}
+
+// ---------------------------------------------------------------------------
+// Folder ownership / scoping
+// ---------------------------------------------------------------------------
+
+/// The folder must exist and belong to `owner_id`. A missing folder
+/// and another user's folder both return `NotFound` (no existence leak).
+async fn ensure_folder_owned(
+    pool: &sqlx::SqlitePool,
+    folder_id: &str,
+    owner_id: &str,
+) -> AppResult<()> {
+    let owner: Option<String> =
+        sqlx::query_scalar("SELECT owner_id FROM folders WHERE id = ?")
+            .bind(folder_id)
+            .fetch_optional(pool)
+            .await?;
+    match owner {
+        Some(found) if found == owner_id => Ok(()),
+        _ => Err(AppError::NotFound),
+    }
+}
+
+/// The folder must be `root_folder_id` itself or a descendant of it.
+/// Walks the parent chain with a bounded depth guard
+/// (`FOLDER_MAX_DEPTH`); a folder outside the root is `Forbidden`.
+async fn ensure_folder_within_root(
+    pool: &sqlx::SqlitePool,
+    folder_id: &str,
+    root_folder_id: &str,
+) -> AppResult<()> {
+    let mut current = folder_id.to_string();
+    for _ in 0..FOLDER_MAX_DEPTH {
+        if current == root_folder_id {
+            return Ok(());
+        }
+        let parent: Option<Option<String>> =
+            sqlx::query_scalar("SELECT parent_id FROM folders WHERE id = ?")
+                .bind(&current)
+                .fetch_optional(pool)
+                .await?;
+        match parent {
+            Some(Some(parent_id)) => current = parent_id,
+            _ => break,
+        }
+    }
+    Err(AppError::Forbidden)
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::SqlitePool;
+
+    /// Test-only secret; never a real secret.
+    const TEST_SECRET: &str = "test-only-secret-key-for-auth-service";
+
+    /// Test-only user password (inside the configured length bounds).
+    const TEST_PASSWORD: &str = "correct-horse-battery-staple";
+
+    /// Build a service backed by an in-memory SQLite database with the
+    /// full migration set applied.
+    async fn test_service() -> AuthService {
+        let pool = SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("in-memory pool");
+        sqlx::migrate!("../../migrations")
+            .run(&pool)
+            .await
+            .expect("migrations must run");
+        let mut vars = std::collections::HashMap::new();
+        vars.insert(
+            "OPEN_DRIVE_SECRET_KEY".to_string(),
+            TEST_SECRET.to_string(),
+        );
+        let config = Arc::new(Config::from_map(&vars).expect("test config"));
+        AuthService::new(Db::from_pool(pool), config, RateLimiter::new())
+    }
+
+    /// Register one user and return the profile.
+    async fn registered_user(service: &AuthService) -> UserProfile {
+        let (profile, _, _) = service
+            .register("ada@example.com", TEST_PASSWORD, Some("Ada"), None, None)
+            .await
+            .expect("registration must work");
+        profile
+    }
+
+    /// Create one folder owned by `owner_id` and return its id.
+    async fn owned_folder(service: &AuthService, owner_id: &str) -> String {
+        let folder_id = Id::new().to_string();
+        sqlx::query(
+            "INSERT INTO folders (id, parent_id, owner_id, name, created_at, updated_at) \
+             VALUES (?, NULL, ?, 'test-folder', ?, ?)",
+        )
+        .bind(&folder_id)
+        .bind(owner_id)
+        .bind(now_epoch_ms())
+        .bind(now_epoch_ms())
+        .execute(service.db().pool())
+        .await
+        .expect("folder insert must work");
+        folder_id
+    }
+
+    #[test]
+    fn email_validation_accepts_a_normal_address_and_rejects_shapes() {
+        assert_eq!(
+            validate_email("  Ada@Example.COM ").expect("valid email"),
+            "ada@example.com"
+        );
+        assert!(validate_email("not-an-email").is_err());
+        assert!(validate_email("a@b").is_err());
+        assert!(validate_email("a b@example.com").is_err());
+        assert!(validate_email("").is_err());
+    }
+
+    #[test]
+    fn password_validation_enforces_the_configured_bounds() {
+        assert!(validate_password(TEST_PASSWORD).is_ok());
+        assert!(validate_password("short").is_err());
+        let too_long = "x".repeat(PASSWORD_MAX_CHARS + 1);
+        assert!(validate_password(&too_long).is_err());
+    }
+
+    #[test]
+    fn rate_limiter_blocks_after_the_budget_and_is_per_key() {
+        let limiter = RateLimiter::new();
+        let key = "login:203.0.113.1";
+        let other_key = "login:203.0.113.2";
+        assert!(!limiter.is_limited(key, 2, 60));
+        limiter.record(key, 60);
+        assert!(!limiter.is_limited(key, 2, 60));
+        limiter.record(key, 60);
+        assert!(limiter.is_limited(key, 2, 60));
+        assert!(!limiter.is_limited(other_key, 2, 60));
+    }
+
+    #[test]
+    fn scope_catalogue_lists_the_documented_scopes_only() {
+        let scopes = valid_scopes().expect("catalogue");
+        assert!(scopes.contains(&"files:read".to_string()));
+        assert!(scopes.contains(&"files:write".to_string()));
+        assert!(scopes.contains(&"shares:create".to_string()));
+        assert!(scopes.contains(&"uploads:create".to_string()));
+        assert!(is_valid_scope("files:read").expect("scope check"));
+        assert!(!is_valid_scope("files:delete").expect("scope check"));
+        assert!(!is_valid_scope("admin:*").expect("scope check"));
+        let operations = valid_upload_operations().expect("operations");
+        assert_eq!(operations, &vec!["upload".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn register_then_login_issues_a_session_and_an_api_jwt() {
+        let service = test_service().await;
+        let (profile, session, api_jwt) = service
+            .register("ada@example.com", TEST_PASSWORD, Some("Ada"), None, None)
+            .await
+            .expect("registration must work");
+        assert_eq!(profile.email, "ada@example.com");
+        assert_eq!(profile.role, "user");
+        assert_eq!(profile.compression_preset, "balanced");
+        assert!(!session.token.is_empty());
+        let (user_id, _session_id) = service
+            .authenticate_session(&session.token)
+            .await
+            .expect("session must resolve");
+        assert_eq!(user_id, profile.id);
+        let claims = service.verify_api_jwt(&api_jwt).expect("jwt must verify");
+        assert_eq!(claims.sub, profile.id);
+        assert_eq!(claims.kind, TOKEN_KIND_API);
+        // The same token must NOT verify as an upload token.
+        assert!(service.verify_upload_token(&api_jwt).is_err());
+    }
+
+    #[tokio::test]
+    async fn duplicate_email_registration_conflicts() {
+        let service = test_service().await;
+        registered_user(&service).await;
+        let err = service
+            .register("ada@example.com", TEST_PASSWORD, None, None, None)
+            .await
+            .expect_err("duplicate email must fail");
+        assert_eq!(err.code(), "conflict");
+    }
+
+    #[tokio::test]
+    async fn wrong_password_is_unauthorized_and_logged() {
+        let service = test_service().await;
+        let profile = registered_user(&service).await;
+        let err = service
+            .login("ada@example.com", "wrong-password", Some("203.0.113.1"), None)
+            .await
+            .expect_err("wrong password must fail");
+        assert_eq!(err.code(), "unauthorized");
+        let failures: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_events \
+             WHERE event_type = 'auth.login_failure' AND actor_id = ?",
+        )
+        .bind(&profile.id)
+        .fetch_one(service.db().pool())
+        .await
+        .expect("count failures");
+        assert_eq!(failures, 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_email_login_is_unauthorized_and_logged_without_an_actor() {
+        let service = test_service().await;
+        let err = service
+            .login("ghost@example.com", TEST_PASSWORD, Some("203.0.113.1"), None)
+            .await
+            .expect_err("unknown email must fail");
+        assert_eq!(err.code(), "unauthorized");
+        let failures: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_events \
+             WHERE event_type = 'auth.login_failure' AND actor_id IS NULL",
+        )
+        .fetch_one(service.db().pool())
+        .await
+        .expect("count failures");
+        assert_eq!(failures, 1);
+    }
+
+    #[tokio::test]
+    async fn login_rate_limit_blocks_after_five_failures() {
+        let service = test_service().await;
+        registered_user(&service).await;
+        for _ in 0..AUTH_RATE_LIMIT_MAX_ATTEMPTS {
+            let err = service
+                .login("ada@example.com", "wrong-password", Some("203.0.113.9"), None)
+                .await
+                .expect_err("wrong password must fail");
+            assert_eq!(err.code(), "unauthorized");
+        }
+        let err = service
+            .login("ada@example.com", "wrong-password", Some("203.0.113.9"), None)
+            .await
+            .expect_err("sixth attempt must be rate limited");
+        assert_eq!(err.code(), "rate_limited");
+        // A denied (rate-limited) attempt is recorded too (FR-L2).
+        let denied: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_events \
+             WHERE event_type = 'auth.login_failure' AND outcome = 'denied'",
+        )
+        .fetch_one(service.db().pool())
+        .await
+        .expect("count denied");
+        assert_eq!(denied, 1);
+    }
+
+    #[tokio::test]
+    async fn logout_revokes_the_session_server_side() {
+        let service = test_service().await;
+        let profile = registered_user(&service).await;
+        let (_, session, _) = service
+            .login("ada@example.com", TEST_PASSWORD, None, None)
+            .await
+            .expect("login must work");
+        let (user_id, session_id) = service
+            .authenticate_session(&session.token)
+            .await
+            .expect("session must resolve");
+        assert_eq!(user_id, profile.id);
+        service
+            .logout(&session_id, None, None)
+            .await
+            .expect("logout must work");
+        assert!(service.authenticate_session(&session.token).await.is_err());
+        let logouts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_events WHERE event_type = 'auth.logout'",
+        )
+        .fetch_one(service.db().pool())
+        .await
+        .expect("count logouts");
+        assert_eq!(logouts, 1);
+    }
+
+    #[tokio::test]
+    async fn change_password_revokes_other_sessions_and_keeps_the_current_one() {
+        let service = test_service().await;
+        registered_user(&service).await;
+        let (_, first_session, _) = service
+            .login("ada@example.com", TEST_PASSWORD, None, None)
+            .await
+            .expect("first login must work");
+        let (_, second_session, _) = service
+            .login("ada@example.com", TEST_PASSWORD, None, None)
+            .await
+            .expect("second login must work");
+        let (user_id, current_session_id) = service
+            .authenticate_session(&second_session.token)
+            .await
+            .expect("second session must resolve");
+        let err = service
+            .change_password(&user_id, "not-the-password", "new-password-123", None, None, None)
+            .await
+            .expect_err("wrong current password must fail");
+        assert_eq!(err.code(), "unauthorized");
+        service
+            .change_password(
+                &user_id,
+                TEST_PASSWORD,
+                "new-password-123",
+                Some(&current_session_id),
+                None,
+                None,
+            )
+            .await
+            .expect("password change must work");
+        // The other session is revoked; the current one still works.
+        assert!(service
+            .authenticate_session(&first_session.token)
+            .await
+            .is_err());
+        assert!(service
+            .authenticate_session(&second_session.token)
+            .await
+            .is_ok());
+        // The old password no longer works; the new one does.
+        assert!(service
+            .login("ada@example.com", TEST_PASSWORD, None, None)
+            .await
+            .is_err());
+        assert!(service
+            .login("ada@example.com", "new-password-123", None, None)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn update_profile_validates_preset_and_settings() {
+        let service = test_service().await;
+        let profile = registered_user(&service).await;
+        let err = service
+            .update_profile(
+                &profile.id,
+                &UpdateProfilePatch {
+                    compression_preset: Some("ultra".to_string()),
+                    ..UpdateProfilePatch::default()
+                },
+            )
+            .await
+            .expect_err("unknown preset must fail");
+        assert_eq!(err.code(), "validation_failed");
+        let err = service
+            .update_profile(
+                &profile.id,
+                &UpdateProfilePatch {
+                    settings: Some(serde_json::json!({ "jpeg_quality": 10 })),
+                    ..UpdateProfilePatch::default()
+                },
+            )
+            .await
+            .expect_err("out-of-range jpeg quality must fail");
+        assert_eq!(err.code(), "validation_failed");
+        let updated = service
+            .update_profile(
+                &profile.id,
+                &UpdateProfilePatch {
+                    display_name: Some("Ada Lovelace".to_string()),
+                    compression_preset: Some("maximum".to_string()),
+                    settings: Some(serde_json::json!({ "jpeg_quality": 80 })),
+                },
+            )
+            .await
+            .expect("valid patch must work");
+        assert_eq!(updated.display_name, "Ada Lovelace");
+        assert_eq!(updated.compression_preset, "maximum");
+        assert_eq!(updated.settings["jpeg_quality"], 80);
+    }
+
+    #[tokio::test]
+    async fn quota_reports_zero_usage_for_a_new_user() {
+        let service = test_service().await;
+        let profile = registered_user(&service).await;
+        let quota = service.quota(&profile.id).await.expect("quota must work");
+        assert_eq!(quota.used_bytes, 0);
+        assert_eq!(quota.versions_bytes, 0);
+        assert!(quota.unlimited);
+        assert_eq!(quota.quota_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn api_key_create_verify_list_revoke() {
+        let service = test_service().await;
+        let profile = registered_user(&service).await;
+        let created = service
+            .create_api_key(
+                &profile.id,
+                Some("CI key"),
+                &["files:read".to_string(), "files:write".to_string()],
+                None,
+                &["https://example.com".to_string()],
+                None,
+                None,
+            )
+            .await
+            .expect("key creation must work");
+        assert!(created.raw_key.starts_with(API_KEY_PREFIX));
+        // Only the hash is stored: the raw key is not in the table.
+        let stored_hash: String =
+            sqlx::query_scalar("SELECT key_hash FROM api_keys WHERE id = ?")
+                .bind(&created.id)
+                .fetch_one(service.db().pool())
+                .await
+                .expect("fetch hash");
+        assert_ne!(stored_hash, created.raw_key);
+        assert_eq!(stored_hash, sha256_hex(created.raw_key.as_bytes()));
+        let verified = service
+            .verify_api_key(&created.raw_key)
+            .await
+            .expect("key must verify");
+        assert_eq!(verified.owner_id, profile.id);
+        assert!(verified.has_scope("files:read"));
+        assert!(!verified.has_scope("shares:create"));
+        // An unknown scope is rejected at creation.
+        let err = service
+            .create_api_key(
+                &profile.id,
+                None,
+                &["files:delete".to_string()],
+                None,
+                &[],
+                None,
+                None,
+            )
+            .await
+            .expect_err("unknown scope must fail");
+        assert_eq!(err.code(), "validation_failed");
+        // Listing never reveals the key.
+        let page = service
+            .list_api_keys(&profile.id, &PageParams::default())
+            .await
+            .expect("list must work");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].name.as_deref(), Some("CI key"));
+        let listed = serde_json::to_string(&page.items).expect("serialise list");
+        assert!(!listed.contains(&created.raw_key));
+        // Revoke, then verification fails.
+        service
+            .revoke_api_key(&profile.id, &created.id, None, None)
+            .await
+            .expect("revoke must work");
+        assert!(service.verify_api_key(&created.raw_key).await.is_err());
+        let page = service
+            .list_api_keys(&profile.id, &PageParams::default())
+            .await
+            .expect("list must work");
+        assert!(page.items[0].revoked_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn upload_token_minting_is_scoped_clamped_and_kind_separated() {
+        let service = test_service().await;
+        let profile = registered_user(&service).await;
+        let folder_id = owned_folder(&service, &profile.id).await;
+        let read_only = service
+            .create_api_key(
+                &profile.id,
+                None,
+                &["files:read".to_string()],
+                None,
+                &[],
+                None,
+                None,
+            )
+            .await
+            .expect("read-only key must be created");
+        let read_key = service
+            .verify_api_key(&read_only.raw_key)
+            .await
+            .expect("read-only key must verify");
+        // Minting requires files:write or uploads:create.
+        let err = service
+            .mint_upload_token(&read_key, &folder_id, None, None)
+            .await
+            .expect_err("read-only key must not mint");
+        assert_eq!(err.code(), "forbidden");
+        let write_key = service
+            .create_api_key(
+                &profile.id,
+                None,
+                &["files:write".to_string()],
+                None,
+                &[],
+                None,
+                None,
+            )
+            .await
+            .expect("write key must be created");
+        let write_auth = service
+            .verify_api_key(&write_key.raw_key)
+            .await
+            .expect("write key must verify");
+        // A lifetime below the FR-E4 floor clamps up to 5 minutes.
+        let token = service
+            .mint_upload_token(&write_auth, &folder_id, None, Some(60))
+            .await
+            .expect("minting must work");
+        assert_eq!(token.expires_in_secs, UPLOAD_JWT_LIFETIME_SECS_MIN);
+        assert_eq!(token.folder_id, folder_id);
+        assert_eq!(token.operations, vec!["upload".to_string()]);
+        assert_eq!(token.token.matches('.').count(), 2);
+        let claims = service
+            .verify_upload_token(&token.token)
+            .expect("upload token must verify");
+        assert_eq!(claims.kind, TOKEN_KIND_UPLOAD);
+        assert_eq!(claims.folder_id, folder_id);
+        assert_eq!(claims.api_key_id, write_auth.key_id);
+        // An upload token must NOT verify as an API JWT (kind separation).
+        assert!(service.verify_api_jwt(&token.token).is_err());
+        // A lifetime above the FR-E4 ceiling clamps down to 15 minutes.
+        let token = service
+            .mint_upload_token(&write_auth, &folder_id, None, Some(3600))
+            .await
+            .expect("minting must work");
+        assert_eq!(token.expires_in_secs, UPLOAD_JWT_LIFETIME_SECS_MAX);
+        // An unknown operation is rejected.
+        let err = service
+            .mint_upload_token(
+                &write_auth,
+                &folder_id,
+                Some(vec!["delete_everything".to_string()]),
+                None,
+            )
+            .await
+            .expect_err("unknown operation must fail");
+        assert_eq!(err.code(), "validation_failed");
+    }
+
+    #[tokio::test]
+    async fn upload_token_respects_a_root_folder_restriction() {
+        let service = test_service().await;
+        let profile = registered_user(&service).await;
+        let root_id = owned_folder(&service, &profile.id).await;
+        let other_id = owned_folder(&service, &profile.id).await;
+        let key = service
+            .create_api_key(
+                &profile.id,
+                None,
+                &["files:write".to_string()],
+                Some(&root_id),
+                &[],
+                None,
+                None,
+            )
+            .await
+            .expect("restricted key must be created");
+        let auth = service
+            .verify_api_key(&key.raw_key)
+            .await
+            .expect("key must verify");
+        assert!(service
+            .mint_upload_token(&auth, &root_id, None, None)
+            .await
+            .is_ok());
+        let err = service
+            .mint_upload_token(&auth, &other_id, None, None)
+            .await
+            .expect_err("folder outside the root must fail");
+        assert_eq!(err.code(), "forbidden");
+    }
+
+    #[tokio::test]
+    async fn authenticate_prefers_session_and_rejects_an_invalid_cookie() {
+        let service = test_service().await;
+        let profile = registered_user(&service).await;
+        let (_, session, api_jwt) = service
+            .login("ada@example.com", TEST_PASSWORD, None, None)
+            .await
+            .expect("login must work");
+        let context = service
+            .authenticate(Some(&session.token), Some(&api_jwt), None)
+            .await
+            .expect("session must win");
+        assert_eq!(context.method, AuthMethod::Session);
+        assert_eq!(context.user_id, profile.id);
+        let context = service
+            .authenticate(None, Some(&api_jwt), None)
+            .await
+            .expect("bearer must work");
+        assert_eq!(context.method, AuthMethod::ApiJwt);
+        // A present-but-invalid cookie never falls through to the bearer.
+        let err = service
+            .authenticate(Some("deadbeef"), Some(&api_jwt), None)
+            .await
+            .expect_err("invalid cookie must fail");
+        assert_eq!(err.code(), "unauthorized");
+        assert!(service.authenticate(None, None, None).await.is_err());
+    }
+
+    #[test]
+    fn tampered_and_expired_jwts_are_rejected() {
+        let mut vars = std::collections::HashMap::new();
+        vars.insert(
+            "OPEN_DRIVE_SECRET_KEY".to_string(),
+            TEST_SECRET.to_string(),
+        );
+        let config = Config::from_map(&vars).expect("test config");
+        let secret = jwt_secret(&config).expect("secret");
+        // An expired upload token, signed with the right secret. The
+        // expiry is an hour in the past, past jsonwebtoken's default
+        // 60-second leeway, so validation must reject it.
+        let expired = UploadClaims {
+            sub: "user-1".to_string(),
+            exp: now_epoch_secs().saturating_sub(3600),
+            iat: now_epoch_secs().saturating_sub(1000),
+            jti: Id::new().to_string(),
+            kind: TOKEN_KIND_UPLOAD.to_string(),
+            folder_id: "folder-1".to_string(),
+            operations: vec!["upload".to_string()],
+            api_key_id: "key-1".to_string(),
+        };
+        let token = encode_claims(&expired, secret).expect("encode must work");
+        assert!(decode_claims::<UploadClaims>(&token, secret).is_err());
+        // A tampered token (one payload character changed) fails too.
+        let good = ApiClaims {
+            sub: "user-1".to_string(),
+            exp: now_epoch_secs() + 3600,
+            iat: now_epoch_secs(),
+            jti: Id::new().to_string(),
+            kind: TOKEN_KIND_API.to_string(),
+            scopes: vec!["files:read".to_string()],
+        };
+        let token = encode_claims(&good, secret).expect("encode must work");
+        // A tampered token (one extra character) fails signature checks.
+        let tampered = format!("{token}x");
+        assert!(decode_claims::<ApiClaims>(&tampered, secret).is_err());
+        // The untampered token decodes.
+        assert_eq!(
+            decode_claims::<ApiClaims>(&token, secret)
+                .expect("decode must work")
+                .sub,
+            "user-1"
+        );
+    }
+}
