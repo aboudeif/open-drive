@@ -341,7 +341,7 @@ fn UploadRow(entry: UploadEntry, #[prop(into)] on_dismiss: Callback<u64>) -> imp
         <li class="upload-row" data-testid="upload-row">
             <span class="upload-name">{name}</span>
             <progress
-                attr:value=move || percent.map(|value| value.to_string())
+                value=move || percent.map(|value| value.to_string())
                 max="100"
                 aria-label=move || {
                     tr_params("upload.progress", &[("name", &aria_name)])

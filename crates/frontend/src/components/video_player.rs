@@ -35,7 +35,7 @@ pub fn VideoPlayer(videos: RwSignal<Vec<FileItem>>) -> impl IntoView {
             && let Some(video) = videos.get().into_iter().find(|video| video.id == id)
         {
             let mime = video.mime();
-            if let Ok(probe) = web_sys::HtmlVideoElement::new() {
+            if let Some(probe) = probe_video_element() {
                 let answer = probe.can_play_type(&mime);
                 playable.set(Some(!answer.is_empty()));
             } else {
@@ -117,12 +117,25 @@ pub fn VideoPlayer(videos: RwSignal<Vec<FileItem>>) -> impl IntoView {
     }
 }
 
+/// A fresh `<video>` element for a `canPlayType` probe. `HtmlVideoElement`
+/// has no `new()` constructor (unlike `HtmlAudioElement`); elements are
+/// created through the document instead.
+fn probe_video_element() -> Option<web_sys::HtmlVideoElement> {
+    use wasm_bindgen::JsCast;
+    let document = web_sys::window()?.document()?;
+    document
+        .create_element("video")
+        .ok()?
+        .dyn_into::<web_sys::HtmlVideoElement>()
+        .ok()
+}
+
 /// Whether the browser can decode `mime`, probed with
 /// `canPlayType()` on a fresh element (an empty answer means "cannot
 /// play", the FR-D5 pattern). Used per row so an unplayable format
 /// shows its download fallback without being selected first.
 fn browser_can_play(mime: &str) -> bool {
-    web_sys::HtmlVideoElement::new()
+    probe_video_element()
         .map(|probe| !probe.can_play_type(mime).is_empty())
         .unwrap_or(false)
 }
