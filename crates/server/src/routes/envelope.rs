@@ -6,9 +6,9 @@
 //! re-wraps JSON bodies:
 //!
 //! - success: `{data: <body>, meta: {request_id, ...}}`. Paginated
-//!   bodies (an object carrying `next_page_token` plus `items` or
-//!   `rows`) are unwrapped: the items move into `data` and the rest of
-//!   the pagination fields move into `meta`.
+//!   bodies (an object carrying `next_page_token` plus `items`,
+//!   `rows` or `threads`) are unwrapped: the items move into `data`
+//!   and the rest of the pagination fields move into `meta`.
 //! - error (status >= 400): `{error: {code, message, details,
 //!   request_id}}`. The `code` and `message` are taken from the
 //!   handler's body when it is the standard `{"code","message"}`
@@ -129,9 +129,11 @@ async fn wrap_response(response: Response, request_id: &str) -> Response {
 }
 
 /// Success envelope: `{data, meta: {request_id, ...}}`. A paginated
-/// body (object with `next_page_token` plus `items` or `rows`) is
-/// unwrapped: the items become `data`, the remaining pagination keys
-/// move into `meta`.
+/// body (object with `next_page_token` plus `items`, `rows` or
+/// `threads`) is unwrapped: the items become `data`, the remaining
+/// pagination keys move into `meta`. (`threads` is the comment page's
+/// key — without it the comment list would envelope as `data: null`
+/// with the threads stranded in `meta`; Phase 1 Batch 5.)
 fn success_envelope(body: &Value, request_id: &str) -> Value {
     if let Some(object) = body.as_object()
         && object.contains_key("next_page_token")
@@ -140,6 +142,8 @@ fn success_envelope(body: &Value, request_id: &str) -> Value {
             ("items", items.clone())
         } else if let Some(rows) = object.get("rows") {
             ("rows", rows.clone())
+        } else if let Some(threads) = object.get("threads") {
+            ("threads", threads.clone())
         } else {
             ("items", Value::Null)
         };
@@ -247,6 +251,24 @@ mod tests {
         });
         let wrapped = success_envelope(&body, "req-1");
         assert_eq!(wrapped["data"], serde_json::json!([1]));
+        assert!(wrapped["meta"]["next_page_token"].is_null());
+    }
+
+    #[test]
+    fn success_envelope_unwraps_threads_bodies() {
+        // The comment page keys its rows `threads`; without this the
+        // list would envelope as `data: null` (Phase 1 Batch 5).
+        let body = serde_json::json!({
+            "threads": [{"comment": {"id": "c1"}}],
+            "unread_count": 1,
+            "next_page_token": null,
+        });
+        let wrapped = success_envelope(&body, "req-1");
+        assert_eq!(
+            wrapped["data"],
+            serde_json::json!([{"comment": {"id": "c1"}}])
+        );
+        assert_eq!(wrapped["meta"]["unread_count"], 1);
         assert!(wrapped["meta"]["next_page_token"].is_null());
     }
 
