@@ -8,7 +8,7 @@ import { uploadViaApi } from './helpers/api';
 
 async function openComments(page: import('@playwright/test').Page, fileName: string) {
   await page.goto('/files');
-  const row = page.getByTestId('file-row').filter({ hasText: fileName });
+  const row = page.getByTestId('file-tile').filter({ hasText: fileName });
   await row.getByTestId('file-comments').click();
   await expect(page.getByTestId('comments-panel')).toBeVisible();
 }

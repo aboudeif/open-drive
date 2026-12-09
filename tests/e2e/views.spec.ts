@@ -1,25 +1,31 @@
-// Filtered views, lightbox keyboard behaviour and the music player
-// (doc 02 FR-D1, FR-D4, FR-D5, NFR-I1).
+// Filtered views, lightbox keyboard behaviour and the music/video
+// players (doc 02 FR-D1, FR-D4, FR-D5, NFR-I1).
 //
-// - /images shows only images; /music only audio; /files shows all.
+// - /images shows only images; /music only audio; /videos only video;
+//   /files shows all, as a grid of tiles with hover-reveal actions.
 // - Lightbox: Enter opens, arrows move, Home/End jump, Escape closes
 //   and focus returns to the originating thumbnail.
 // - Music: a playable WAV seeks; an unplayable .mid shows a download
 //   button instead of a broken player.
+// - Video: an unplayable .mp4 shows a download button instead of a
+//   broken player (FR-D5 pattern).
 import { expect, test } from '@playwright/test';
 import { loginAsNewUser } from './helpers/auth';
-import { silenceWav, tinyMidi, tinyPng, uploadViaApi } from './helpers/api';
+import { silenceWav, tinyMidi, tinyMp4, tinyPng, uploadViaApi } from './helpers/api';
 
-test('filtered views show only their category; Files shows everything', async ({ page }) => {
+test('filtered views show only their category; Files shows everything as a grid', async ({ page }) => {
   await loginAsNewUser(page);
   await uploadViaApi(page.request, 'view-photo.png', tinyPng(), 'image/png');
   await uploadViaApi(page.request, 'view-song.wav', silenceWav(2), 'audio/wav');
+  await uploadViaApi(page.request, 'view-clip.mp4', tinyMp4(), 'video/mp4');
   await uploadViaApi(page.request, 'view-note.txt', Buffer.from('plain text'));
 
   await page.goto('/files');
-  await expect(page.getByTestId('file-row').filter({ hasText: 'view-photo.png' })).toBeVisible();
-  await expect(page.getByTestId('file-row').filter({ hasText: 'view-song.wav' })).toBeVisible();
-  await expect(page.getByTestId('file-row').filter({ hasText: 'view-note.txt' })).toBeVisible();
+  await expect(page.getByTestId('file-grid')).toBeVisible();
+  await expect(page.getByTestId('file-tile').filter({ hasText: 'view-photo.png' })).toBeVisible();
+  await expect(page.getByTestId('file-tile').filter({ hasText: 'view-song.wav' })).toBeVisible();
+  await expect(page.getByTestId('file-tile').filter({ hasText: 'view-clip.mp4' })).toBeVisible();
+  await expect(page.getByTestId('file-tile').filter({ hasText: 'view-note.txt' })).toBeVisible();
 
   await page.goto('/images');
   await expect(page.getByTestId('gallery-thumb')).toHaveCount(1);
@@ -28,6 +34,27 @@ test('filtered views show only their category; Files shows everything', async ({
   await page.goto('/music');
   await expect(page.getByTestId('track-row').filter({ hasText: 'view-song.wav' })).toBeVisible();
   await expect(page.getByTestId('track-row').filter({ hasText: 'view-note.txt' })).toHaveCount(0);
+
+  await page.goto('/videos');
+  await expect(page.getByTestId('video-row').filter({ hasText: 'view-clip.mp4' })).toBeVisible();
+  await expect(page.getByTestId('video-row').filter({ hasText: 'view-song.wav' })).toHaveCount(0);
+});
+
+test('tile actions are hidden until hover and appear on hover', async ({ page }) => {
+  await loginAsNewUser(page);
+  await uploadViaApi(page.request, 'hover-note.txt', Buffer.from('plain text'));
+  await page.goto('/files');
+  const tile = page.getByTestId('file-tile').filter({ hasText: 'hover-note.txt' });
+  await expect(tile).toBeVisible();
+  const actions = tile.locator('.tile-actions');
+  await expect
+    .poll(() => actions.evaluate((el) => getComputedStyle(el).opacity))
+    .toBe('0');
+  await tile.hover();
+  await expect
+    .poll(() => actions.evaluate((el) => getComputedStyle(el).opacity))
+    .toBe('1');
+  await expect(tile.getByTestId('file-download')).toBeVisible();
 });
 
 test('lightbox keyboard behaviour and focus restore', async ({ page }) => {
@@ -88,6 +115,17 @@ test('music seeks; unplayable format shows a download button', async ({ page }) 
   await expect(midi).toBeVisible();
   await expect(midi.getByTestId('music-download-fallback')).toBeVisible();
   await expect(midi.getByTestId('audio-element')).toHaveCount(0);
+});
+
+test('video view: unplayable format shows a download button', async ({ page }) => {
+  await loginAsNewUser(page);
+  await uploadViaApi(page.request, 'unplayable.mp4', tinyMp4(), 'video/mp4');
+  await page.goto('/videos');
+
+  const clip = page.getByTestId('video-row').filter({ hasText: 'unplayable.mp4' });
+  await expect(clip).toBeVisible();
+  await expect(clip.getByTestId('video-download-fallback')).toBeVisible();
+  await expect(clip.getByTestId('video-element')).toHaveCount(0);
 });
 
 test('activity timeline groups by day and filters by category', async ({ page }) => {

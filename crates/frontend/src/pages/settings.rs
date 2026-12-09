@@ -18,7 +18,7 @@ use crate::constants::{
     STRIP_METADATA_DEFAULT,
 };
 use crate::format::format_size;
-use crate::i18n::{Locale, set_locale, tr, tr_params, use_locale};
+use crate::i18n::{available_locales, set_locale, tr, tr_params, use_locale};
 
 /// Settings page.
 #[component]
@@ -122,9 +122,11 @@ pub fn SettingsPage() -> impl IntoView {
         });
     };
 
-    // Language switching is inlined per button (`locale` is `Copy`, so
-    // each handler owns its own read) instead of a shared closure,
-    // which two `move` handlers could not both own.
+    // Language switching reads its locales from
+    // `available_locales()` (the one place that lists them), so a new
+    // locale file only needs one entry there — no second hardcoded
+    // list (doc 02 NFR-C4). `locale` is `Copy`, so each button's
+    // handler owns its own read.
 
     view! {
         <section class="settings" data-testid="settings-page">
@@ -222,16 +224,18 @@ pub fn SettingsPage() -> impl IntoView {
 
             <h2>{move || tr("settings.language")}</h2>
             <div class="locale-switcher" role="group" aria-label=move || tr("settings.language")>
-                <button
-                    type="button"
-                    class:locale-active=move || locale.get() == Locale::En
-                    on:click=move |_| set_locale(locale, Locale::En)
-                >{move || tr("settings.language_en")}</button>
-                <button
-                    type="button"
-                    class:locale-active=move || locale.get() == Locale::Ar
-                    on:click=move |_| set_locale(locale, Locale::Ar)
-                >{move || tr("settings.language_ar")}</button>
+                <For
+                    each=move || available_locales().to_vec()
+                    key=|item| item.code()
+                    let:choice
+                >
+                    <button
+                        type="button"
+                        class:locale-active=move || locale.get() == choice
+                        aria-pressed=move || (locale.get() == choice).to_string()
+                        on:click=move |_| set_locale(locale, choice)
+                    >{move || tr(&choice.label_key())}</button>
+                </For>
             </div>
 
             <h2>{move || tr("settings.quota")}</h2>

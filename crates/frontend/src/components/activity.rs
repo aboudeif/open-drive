@@ -13,7 +13,7 @@ use crate::api::{
     ActivityEvent, ApiError, list_activity, list_file_activity, render_activity_event,
 };
 use crate::constants::ACTIVITY_CATEGORIES;
-use crate::format::format_timestamp_ms;
+use crate::format::{format_time_hhmm_ms, format_timestamp_ms};
 use crate::i18n::{Locale, tr, use_locale};
 
 /// Activity timeline. `file_id = None` renders the comprehensive log
@@ -207,6 +207,13 @@ fn group_events(events: &[ActivityEvent]) -> Vec<(String, Vec<ActivityEvent>)> {
 
 /// Day-grouped event rows. Grouping is by the date part of the
 /// server-set UTC timestamp (doc 02 FR-L3: server time, never client).
+/// Each row shows the time as `hh:mm` and the rendered activity text
+/// — which already contains the username and the file name exactly
+/// once (see `render_activity_event`) — so no actor or file span is
+/// rendered beside it (Abdullah's 2026-12-09 feedback, point 10:
+/// the file name used to appear twice, in the text and in its own
+/// span; the actor appeared twice the same way). The day is the group
+/// header above the rows.
 #[component]
 fn ActivityGroups(events: RwSignal<Vec<ActivityEvent>>, locale: RwSignal<Locale>) -> impl IntoView {
     view! {
@@ -224,18 +231,12 @@ fn ActivityGroups(events: RwSignal<Vec<ActivityEvent>>, locale: RwSignal<Locale>
                             let:event
                         >
                             <li class="timeline-row" data-testid="activity-event">
-                                <span class="timeline-actor">
-                                    {event.actor_label.clone().unwrap_or_default()}
-                                </span>
+                                <time datetime=format_timestamp_ms(event.occurred_at)>
+                                    {format_time_hhmm_ms(event.occurred_at)}
+                                </time>
                                 <span class="timeline-text">
                                     {render_activity_event(&event, locale.get())}
                                 </span>
-                                <span class="timeline-file">
-                                    {event.file_name_snapshot.clone().unwrap_or_default()}
-                                </span>
-                                <time datetime=format_timestamp_ms(event.occurred_at)>
-                                    {format_timestamp_ms(event.occurred_at)}
-                                </time>
                             </li>
                         </For>
                     </ul>

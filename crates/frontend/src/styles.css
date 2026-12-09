@@ -326,7 +326,6 @@ input[type="range"] { width: 100%; max-width: 28rem; }
   list-style: none;
 }
 .timeline-row ul { list-style: none; padding: 0; }
-.timeline-actor { font-weight: 600; }
 .timeline-row time { color: var(--muted); font-size: 0.9rem; }
 
 /* --- Dialogs --- */
@@ -377,3 +376,170 @@ input[type="range"] { width: 100%; max-width: 28rem; }
   .nav { gap: 0.5rem; }
   .file-list th:nth-child(3), .file-list td:nth-child(3) { display: none; }
 }
+
+/* --- Dark theme (toggled from the header / settings menu) --- */
+html[data-theme="dark"] {
+  --bg: #1a1a18;
+  --surface: #262624;
+  --surface-muted: #333330;
+  --text: #f0efec;
+  --muted: #a9a8a2;
+  --border: #45443f;
+  --accent: #6ea8fe;
+  --accent-contrast: #10131a;
+  --danger: #ff8a94;
+  --success: #7cc98f;
+  --warning-bg: #4a3d16;
+  --focus: #6ea8fe;
+}
+html[data-theme="dark"] .dropzone.drag-over { background: #1d2f45; }
+html[data-theme="dark"] .track-list tr.selected td,
+html[data-theme="dark"] .video-list tr.selected td { background: #1d2f45; }
+html[data-theme="dark"] .search-result .snippet b,
+html[data-theme="dark"] .search-result .snippet mark { background: #6b5d1e; }
+html[data-theme="dark"] .btn-primary:hover { background: #8db9fe; }
+
+/* --- Icon buttons --- */
+.btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.35rem;
+  line-height: 1;
+}
+.btn-icon svg { display: block; }
+.btn-icon-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.btn-icon-text svg { display: block; }
+
+/* --- File tile grid (Files page) --- */
+.file-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 0.75rem;
+}
+.file-tile {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 0.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  position: relative;
+}
+.tile-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 7rem;
+  border-radius: 4px;
+  background: var(--surface-muted);
+  color: var(--muted);
+  position: relative;
+  overflow: hidden;
+}
+.tile-preview svg { width: 3rem; height: 3rem; }
+button.tile-preview { cursor: pointer; font: inherit; border: 0; width: 100%; }
+button.tile-preview:hover { background: var(--border); }
+.tile-thumb { width: 100%; height: auto; display: block; border-radius: 4px; }
+.tile-play {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-contrast);
+}
+.tile-play svg { width: 2.5rem; height: 2.5rem; background: rgba(0, 0, 0, 0.45); border-radius: 50%; padding: 0.4rem; }
+.tile-meta { display: flex; flex-direction: column; gap: 0.25rem; overflow-wrap: anywhere; }
+.tile-meta .file-name { text-align: start; padding: 0; }
+.tile-sub { color: var(--muted); font-size: 0.85rem; }
+.tile-actions { display: flex; gap: 0.35rem; flex-wrap: wrap; }
+/* Hover-reveal: actions stay in the tab order while visually hidden,
+ * and `:focus-within` reveals them for keyboard users (NFR-I1).
+ * Touch devices have no hover, so the actions are always visible. */
+.tile-actions, .row-actions { opacity: 0; transition: opacity 0.15s ease; }
+.file-tile:hover .tile-actions, .file-tile:focus-within .tile-actions,
+.file-list tr:hover .row-actions, .file-list tr:focus-within .row-actions { opacity: 1; }
+@media (hover: none) {
+  .tile-actions, .row-actions { opacity: 1; }
+}
+
+/* --- Floating uploads panel --- */
+.uploads-panel {
+  position: fixed;
+  bottom: 1rem;
+  inset-inline-end: 1rem;
+  width: min(24rem, calc(100vw - 2rem));
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+  z-index: 40;
+  max-height: 60vh;
+  display: flex;
+  flex-direction: column;
+}
+.uploads-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+.uploads-panel-title { font-weight: 700; }
+.uploads-panel .upload-list { overflow: auto; margin: 0; padding: 0 0.75rem; }
+
+/* --- Settings gear menu (header) --- */
+.settings-menu-wrap { position: relative; }
+.settings-menu {
+  position: absolute;
+  inset-inline-end: 0;
+  top: calc(100% + 0.5rem);
+  min-width: 16rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+  padding: 0.5rem;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.settings-menu-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+.settings-menu-section:last-child { border-bottom: 0; padding-bottom: 0; }
+.settings-menu-heading { font-weight: 700; font-size: 0.9rem; color: var(--muted); }
+.settings-menu-link {
+  display: block;
+  padding: 0.4rem 0.6rem;
+  border-radius: var(--radius);
+  text-decoration: none;
+  color: var(--text);
+}
+.settings-menu-link:hover { background: var(--surface-muted); }
+
+/* --- Search box (embedded on every files page) --- */
+.search-box { margin: 0.5rem 0 1rem; }
+.search-field { margin: 0; }
+
+/* --- Videos (mirrors the music view) --- */
+.video-list { width: 100%; border-collapse: collapse; background: var(--surface); }
+.video-list th, .video-list td {
+  text-align: start;
+  padding: 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+.video-list tr.selected td { background: #eaf2fb; }
+.player video { width: 100%; max-height: 70vh; background: #000; border-radius: 4px; }

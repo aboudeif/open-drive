@@ -25,16 +25,11 @@ pub const SEARCH_DEBOUNCE_MS: u64 = 300;
 /// Minimum search-query length in characters before a request is sent.
 pub const SEARCH_MIN_CHARS: usize = 1;
 
-/// Delay in milliseconds between automatic re-runs of an active search
-/// while background text extraction may still be catching up (doc 02
-/// FR-Q2: content search needs the extraction job; the UI re-queries
-/// instead of leaving a stale name-only list on screen).
-pub const SEARCH_CONTENT_REFRESH_INTERVAL_MS: u64 = 5000;
-
-/// Maximum automatic re-runs of an active search. Bounded so a search
-/// page left open does not poll forever; with the interval above this
-/// covers the 60 s window the content-search flow waits in.
-pub const SEARCH_CONTENT_REFRESH_MAX_ATTEMPTS: u32 = 12;
+/// Delay in milliseconds between polls that mirror live tus progress
+/// into an upload entry (doc 02 FR-F2: progress comes from the real
+/// tus `progress` signal in `tus.rs`, never simulated; the poll only
+/// copies that signal into the rendered entry).
+pub const UPLOAD_PROGRESS_POLL_INTERVAL_MS: u64 = 100;
 
 /// Maximum characters in a comment body (MIRROR of core
 /// `COMMENT_MAX_CHARS`, doc 02 D5 approved: 2000).
@@ -139,9 +134,18 @@ pub const PNG_LEVEL_MAXIMUM: u8 = 4;
 #[cfg(target_arch = "wasm32")]
 pub const LOCALE_STORAGE_KEY: &str = "open-drive-locale";
 
+/// localStorage key for the persisted UI theme (`light` / `dark`).
+/// Only read on wasm32 (`theme::stored_theme`), so the definition is
+/// gated the same way as its import there.
+#[cfg(target_arch = "wasm32")]
+pub const THEME_STORAGE_KEY: &str = "open-drive-theme";
+
 // localStorage key for the persisted UI language name (unused; the locale
 // code in `LOCALE_STORAGE_KEY` is the single source of truth).
 // Kept out on purpose: one key, one home (NFR-C4).
+
+/// Scale factor converting a 0.0–1.0 fraction to a percentage (unit conversion, not a business value).
+pub const PERCENT_SCALE: f64 = 100.0;
 
 /// Bytes per kibibyte, used by human-readable size formatting.
 pub const BYTES_PER_KIB: u64 = 1024;
@@ -154,10 +158,6 @@ pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 
 /// Seconds per minute, used by track-duration formatting.
 pub const SECONDS_PER_MINUTE: u64 = 60;
-
-/// Scale factor converting a 0.0–1.0 fraction to a percentage
-/// (unit conversion, not a business value).
-pub const PERCENT_SCALE: f64 = 100.0;
 
 /// Milliseconds in one day (unit conversion, not a business value).
 pub const MILLIS_PER_DAY: i64 = 86_400_000;

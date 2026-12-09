@@ -23,8 +23,10 @@ test('multipart upload via the UI shows the file in the browser', async ({ page 
   await page
     .getByTestId('file-input')
     .setInputFiles({ name: 'ui-upload.txt', mimeType: 'text/plain', buffer: Buffer.from('hello from the UI') });
+  // The progress row lives in the floating uploads panel now.
+  await expect(page.getByTestId('uploads-panel')).toBeVisible();
   await expect(page.getByTestId('upload-row')).toBeVisible();
-  await expect(page.getByTestId('file-row').filter({ hasText: 'ui-upload.txt' })).toBeVisible();
+  await expect(page.getByTestId('file-tile').filter({ hasText: 'ui-upload.txt' })).toBeVisible();
 });
 
 test('tus upload resumes after a killed connection (API level)', async ({ request }) => {
@@ -116,7 +118,7 @@ test('tus upload in the UI resumes after an aborted chunk', async ({ page }) => 
   await writeFile(bigPath, big);
   await page.getByTestId('file-input').setInputFiles(bigPath);
   await expect.poll(() => aborted, { timeout: 30_000 }).toBe(true);
-  await expect(page.getByTestId('file-row').filter({ hasText: 'big-resume.bin' })).toBeVisible({
+  await expect(page.getByTestId('file-tile').filter({ hasText: 'big-resume.bin' })).toBeVisible({
     timeout: 120_000,
   });
 });
@@ -131,5 +133,5 @@ test('the same file uploaded twice creates a new version of one row (dedup is se
   // never a second row; the blob is deduped server-side.
   expect(second.id).toBe(first.id);
   await page.goto('/files');
-  await expect(page.getByTestId('file-row').filter({ hasText: 'twice.txt' })).toHaveCount(1);
+  await expect(page.getByTestId('file-tile').filter({ hasText: 'twice.txt' })).toHaveCount(1);
 });

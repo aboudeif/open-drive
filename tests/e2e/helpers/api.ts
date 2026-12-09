@@ -124,6 +124,16 @@ export function silenceWav(seconds: number): Buffer {
   return Buffer.concat([header, Buffer.alloc(dataSize)]);
 }
 
+/** A minimal MP4: an `ftyp` box only (valid container bytes, no
+ * decodable frames — browsers cannot play it, so the download
+ * fallback is expected). */
+export function tinyMp4(): Buffer {
+  return Buffer.from([
+    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
+    0x00, 0x00, 0x00, 0x00, 0x69, 0x73, 0x6f, 0x6d, 0x69, 0x73, 0x6f, 0x32,
+  ]);
+}
+
 /** A minimal MIDI file (browsers cannot decode it: the download fallback). */
 export function tinyMidi(): Buffer {
   return Buffer.from([

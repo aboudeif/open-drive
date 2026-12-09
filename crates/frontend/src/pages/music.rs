@@ -8,6 +8,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{ApiError, FileItem, list_files};
 use crate::components::music_player::MusicPlayer;
+use crate::components::search::SearchBox;
 use crate::i18n::tr;
 
 /// Music view.
@@ -51,6 +52,7 @@ pub fn MusicPage() -> impl IntoView {
     view! {
         <section class="music-page" data-testid="music-page">
             <h1>{move || tr("music.title")}</h1>
+            <SearchBox />
             <Show when=move || loading.get() fallback=|| view! { <></> }>
                 <p>{move || tr("common.loading")}</p>
             </Show>

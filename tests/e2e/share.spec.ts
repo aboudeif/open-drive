@@ -20,7 +20,7 @@ test('viewer link: anonymous visitor sees and can download the file', async ({
   await loginAsNewUser(page);
   const file = await uploadViaApi(page.request, 'shared.txt', Buffer.from('shared content'));
   await page.goto('/files');
-  const row = page.getByTestId('file-row').filter({ hasText: file.name });
+  const row = page.getByTestId('file-tile').filter({ hasText: file.name });
   await row.getByTestId('file-share').click();
   await page.getByTestId('share-role').selectOption('viewer');
   await page.getByTestId('share-create').click();
@@ -55,7 +55,7 @@ test('revoked link denies the anonymous visitor', async ({ page, browser }) => {
   await loginAsNewUser(page);
   const file = await uploadViaApi(page.request, 'revoked.txt', Buffer.from('x'));
   await page.goto('/files');
-  const row = page.getByTestId('file-row').filter({ hasText: file.name });
+  const row = page.getByTestId('file-tile').filter({ hasText: file.name });
   await row.getByTestId('file-share').click();
   await page.getByTestId('share-create').click();
   const link = await page.getByTestId('share-link').inputValue();
@@ -103,6 +103,7 @@ test('uploader (file-drop) link shows an upload box and no listing', async ({
   const anonPage = await anon.newPage();
   await anonPage.goto(`${BASE_URL}/s/${token}`);
   await expect(anonPage.getByTestId('share-file-input')).toBeVisible();
+  await expect(anonPage.getByTestId('file-tile')).toHaveCount(0);
   await expect(anonPage.getByTestId('file-list')).toHaveCount(0);
   await anonPage
     .getByTestId('share-file-input')

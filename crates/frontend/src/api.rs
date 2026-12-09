@@ -194,6 +194,15 @@ impl FileItem {
         self.category.as_deref() == Some("audio")
     }
 
+    /// Video files (`category == "video"`; doc 02 §1.7 FR-D1, added
+    /// for v0.2.0 by Abdullah's 2026-12-09 feedback). The backend
+    /// category is added by the parallel backend round (see NEED N11
+    /// in `crates/frontend/README.md`); until then no file classifies
+    /// as video and the Videos view is empty.
+    pub fn is_video(&self) -> bool {
+        self.category.as_deref() == Some("video")
+    }
+
     /// Effective MIME type for playback / preview decisions.
     pub fn mime(&self) -> String {
         self.detected_mime
@@ -1332,12 +1341,19 @@ pub async fn get_quota() -> Result<QuotaInfo, ApiError> {
 /// Render one activity event from its template key + params (doc 02
 /// FR-L1/NFR-I3). Falls back to the raw event type when no locale key
 /// exists for it, so a new event type never renders blank.
+///
+/// The server's `params` carry `file_name` / `actor_label` (see NEED
+/// N9), while the locale templates use `{file}` / `{actor}`: the
+/// aliases are filled in here, so the rendered text contains the file
+/// name and the username exactly once — the timeline row shows no
+/// separate actor/file spans (Abdullah's 2026-12-09 feedback,
+/// point 10).
 pub fn render_activity_event(event: &ActivityEvent, locale: Locale) -> String {
     let key = event
         .key
         .clone()
         .unwrap_or_else(|| format!("activity.{}", event.event_type));
-    let params: Vec<(String, String)> = event
+    let mut params: Vec<(String, String)> = event
         .params
         .as_ref()
         .map(|map| {
@@ -1352,18 +1368,42 @@ pub fn render_activity_event(event: &ActivityEvent, locale: Locale) -> String {
                 .collect()
         })
         .unwrap_or_default();
+    // Alias the server's param names to the template placeholders.
+    if !params.iter().any(|(name, _)| name == "file")
+        && let Some((_, file_name)) = params
+            .iter()
+            .find(|(name, _)| name == "file_name")
+            .map(|(name, value)| (name.clone(), value.clone()))
+    {
+        params.push(("file".to_string(), file_name));
+    }
+    if !params.iter().any(|(name, _)| name == "actor")
+        && let Some((_, actor)) = params
+            .iter()
+            .find(|(name, _)| name == "actor_label")
+            .map(|(name, value)| (name.clone(), value.clone()))
+    {
+        params.push(("actor".to_string(), actor));
+    }
     let refs: Vec<(&str, &str)> = params
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     let text = crate::i18n::t_params(&key, locale, &refs);
     if text == key {
-        // No locale key for this event type: show the stable event name
-        // plus the file snapshot instead of a blank row.
-        match &event.file_name_snapshot {
-            Some(name) => format!("{} — {name}", event.event_type),
-            None => event.event_type.clone(),
+        // No locale key for this event type: show the actor (when
+        // known), the stable event name and the file snapshot instead
+        // of a blank row. Each part appears once; the timeline row
+        // adds nothing more.
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(actor) = &event.actor_label {
+            parts.push(actor.clone());
         }
+        parts.push(event.event_type.clone());
+        if let Some(name) = &event.file_name_snapshot {
+            parts.push(name.clone());
+        }
+        parts.join(" — ")
     } else {
         text
     }

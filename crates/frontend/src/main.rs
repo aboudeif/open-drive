@@ -2,8 +2,9 @@
 //!
 //! Routes (doc 03 §5, D4 = Leptos):
 //! `/` and `/files` file browser, `/trash`, `/images`, `/music`,
-//! `/activity`, `/settings`, `/search`, `/login`, `/register`,
-//! `/s/{token}` share preview. The authenticated shell fetches the
+//! `/videos`, `/activity`, `/settings`, `/login`, `/register`,
+//! `/s/{token}` share preview. Search is a box embedded on every
+//! files page, not a route. The authenticated shell fetches the
 //! session once (`GET /v1/users/me`) and redirects anonymous users to
 //! `/login`; share preview and auth pages render without the shell.
 
@@ -13,6 +14,7 @@ mod constants;
 mod format;
 mod i18n;
 mod pages;
+mod theme;
 mod tus;
 
 use leptos::prelude::*;
@@ -23,15 +25,17 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{get_me, provide_session};
 use crate::components::nav::Nav;
+use crate::components::upload_zone::{UploadsPanel, provide_uploads};
 use crate::i18n::{provide_locale, tr};
+use crate::theme::provide_theme;
 use pages::activity_page::ActivityPage;
 use pages::auth::{LoginPage, RegisterPage};
 use pages::files::{FilesPage, TrashPage};
 use pages::images::ImagesPage;
 use pages::music::MusicPage;
-use pages::search_page::SearchPage;
 use pages::settings::SettingsPage;
 use pages::share_preview::SharePreviewPage;
+use pages::videos::VideosPage;
 
 /// Authenticated shell: nav + outlet. Anonymous users are sent to
 /// `/login` (the session check is `GET /v1/users/me`; a 401 means
@@ -54,6 +58,7 @@ fn Shell() -> impl IntoView {
         <main class="page">
             <Outlet />
         </main>
+        <UploadsPanel />
     }
 }
 
@@ -72,7 +77,9 @@ fn NotFoundPage() -> impl IntoView {
 #[component]
 fn App() -> impl IntoView {
     provide_locale();
+    provide_theme();
     provide_session();
+    provide_uploads();
     view! {
         <Router>
             <Routes fallback=|| view! { <NotFoundPage /> }>
@@ -82,9 +89,9 @@ fn App() -> impl IntoView {
                     <Route path=path!("trash") view=TrashPage />
                     <Route path=path!("images") view=ImagesPage />
                     <Route path=path!("music") view=MusicPage />
+                    <Route path=path!("videos") view=VideosPage />
                     <Route path=path!("activity") view=ActivityPage />
                     <Route path=path!("settings") view=SettingsPage />
-                    <Route path=path!("search") view=SearchPage />
                 </ParentRoute>
                 <Route path=path!("login") view=LoginPage />
                 <Route path=path!("register") view=RegisterPage />

@@ -1,0 +1,92 @@
+//! Inline SVG icons for icon buttons (file actions, header quick
+//! actions, player controls). One component, one path table: the
+//! `kind` selects a 24×24 stroke icon rendered in `currentColor`, so
+//! buttons keep their text label as an `aria-label` (NFR-C2, NFR-I1)
+//! instead of visible text. No emoji are used as UI icons.
+
+use leptos::prelude::*;
+
+/// The SVG path data for one icon kind. Stroke icons, drawn on a
+/// 24×24 grid; `fill` icons use a filled path instead (marked below).
+fn icon_paths(kind: &str) -> (&'static str, bool) {
+    match kind {
+        "download" => ("M12 3v12m0 0l-4-4m4 4l4-4M4 21h16", false),
+        "share" => (
+            "M8.6 10.7l6.8-4M8.6 13.3l6.8 4M18 5a3 3 0 1 0 0-.01M6 12a3 3 0 1 0 0-.01M18 19a3 3 0 1 0 0-.01",
+            false,
+        ),
+        "comments" => ("M4 5h16v11H9l-5 4V5z", false),
+        "rename" => ("M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19l-4 1z", false),
+        "move" => (
+            "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7zM12 11v6m0 0l-2-2m2 2l2-2",
+            false,
+        ),
+        "versions" => ("M12 3a9 9 0 1 1-0.01 0M12 7v5l3 3", false),
+        "delete" => (
+            "M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m3 0l-1 13a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1L6 7",
+            false,
+        ),
+        "restore" => ("M3 12a9 9 0 1 0 3-6.7M3 4v5h5M12 8v4l3 3", false),
+        "play" => ("M8 5v14l11-7z", true),
+        "folder" => (
+            "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z",
+            true,
+        ),
+        "file" => (
+            "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6zM14 2v6h6",
+            false,
+        ),
+        "image" => (
+            "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5zM9 10a1.5 1.5 0 1 0 0-.01M3 17l5-5 4 4 3-3 6 6",
+            false,
+        ),
+        "audio" => (
+            "M9 18V5l10-2v13M7 18a2 2 0 1 0 0-.01M17 16a2 2 0 1 0 0-.01",
+            false,
+        ),
+        "video" => (
+            "M3 6a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6zM10 9.5v5l4.5-2.5z",
+            true,
+        ),
+        "gear" => (
+            "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM12 2v3m0 14v3M2 12h3m14 0h3M4.9 4.9l2.1 2.1m10 10l2.1 2.1m0-14.2l-2.1 2.1m-10 10l-2.1 2.1",
+            false,
+        ),
+        "moon" => ("M20 13A8 8 0 1 1 11 4a6.5 6.5 0 0 0 9 9z", false),
+        "sun" => (
+            "M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10zM12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4l1.4 1.4m0-14.2l-1.4 1.4M6.3 17.7l-1.4 1.4",
+            false,
+        ),
+        "language" => (
+            "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3 12h18M12 3c3 3.5 3 14 0 18M12 3c-3 3.5-3 14 0 18",
+            false,
+        ),
+        "search" => ("M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5", false),
+        "chevron-down" => ("M6 9l6 6 6-6", false),
+        "chevron-up" => ("M6 15l6-6 6 6", false),
+        "close" => ("M6 6l12 12M18 6L6 18", false),
+        _ => ("M12 5v14M5 12h14", false),
+    }
+}
+
+/// One inline SVG icon, decorative (`aria-hidden`): the owning button
+/// carries the accessible name.
+#[component]
+pub fn Icon(kind: &'static str) -> impl IntoView {
+    let (paths, filled) = icon_paths(kind);
+    view! {
+        <svg
+            viewBox="0 0 24 24"
+            width="20"
+            height="20"
+            aria-hidden="true"
+            fill=if filled { "currentColor" } else { "none" }
+            stroke=if filled { "none" } else { "currentColor" }
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+        >
+            <path d=paths />
+        </svg>
+    }
+}

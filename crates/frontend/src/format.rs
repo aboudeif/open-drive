@@ -32,6 +32,16 @@ pub fn format_duration(secs: f64) -> String {
     format!("{minutes}:{seconds:02}")
 }
 
+/// An epoch-millisecond timestamp as a 24-hour `hh:mm` UTC time, e.g.
+/// `17:15`. Activity rows show the day in the group header and only
+/// the time on the row (Abdullah's 2026-12-09 feedback, point 10).
+pub fn format_time_hhmm_ms(ms: i64) -> String {
+    let day_ms = ms.rem_euclid(MILLIS_PER_DAY);
+    let hour = day_ms / MILLIS_PER_HOUR;
+    let minute = (day_ms % MILLIS_PER_HOUR) / MILLIS_PER_MINUTE;
+    format!("{hour:02}:{minute:02}")
+}
+
 /// An epoch-millisecond timestamp as an ISO-8601 UTC string
 /// (`YYYY-MM-DDTHH:MM:SSZ`), e.g. `2026-12-08T17:15:00Z`.
 ///
@@ -170,6 +180,16 @@ mod tests {
         assert_eq!(format_duration(187.0), "3:07");
         assert_eq!(format_duration(5.0), "0:05");
         assert_eq!(format_duration(0.0), "0:00");
+    }
+
+    #[test]
+    fn times_format_as_hhmm_utc() {
+        // Verified with `date -u -d @<epoch-seconds> "+%H:%M"`.
+        assert_eq!(format_time_hhmm_ms(0), "00:00");
+        assert_eq!(format_time_hhmm_ms(1_796_750_100_000), "17:15");
+        assert_eq!(format_time_hhmm_ms(1_709_208_000_000), "12:00");
+        // A negative timestamp still wraps to a valid time of day.
+        assert_eq!(format_time_hhmm_ms(-3_600_000), "23:00");
     }
 
     #[test]

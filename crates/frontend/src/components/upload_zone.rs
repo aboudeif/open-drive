@@ -1,36 +1,78 @@
-//! Upload zone: drag-drop + file picker, multipart and tus dispatch.
+//! Upload zone: drag-drop + file picker, multipart and tus dispatch,
+//! plus the floating uploads panel.
 //!
 //! Routing rule (doc 02 FR-F2): files at or below the small-upload cap
 //! go by single-request multipart; larger files go by resumable tus.
 //! A 413 from multipart falls back to tus. A tus failure is never
 //! silently downgraded to a non-resumable upload for a large file.
 //!
+//! Upload state lives in a context-provided [`UploadStore`] (one per
+//! app), so the drop zone on the Files page and the floating
+//! [`UploadsPanel`] (rendered in the app shell, visible on every page)
+//! share it. Progress comes from the real tus `progress` signal in
+//! `tus.rs` — a poll loop copies that signal into the entry; nothing
+//! is simulated or faked. Multipart uploads have no progress events,
+//! so they render an indeterminate bar until they finish.
+//!
 //! Every entry reports progress and a locale-mapped error; nothing is
 //! logged to the console and no file content ever leaves the upload
-//! requests.
+//! requests. There is no cancel per upload today (none existed before
+//! this round); finished entries can be dismissed.
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
-use crate::api::{ApiError, upload_small};
-use crate::constants::{PERCENT_SCALE, SMALL_UPLOAD_MAX_BYTES};
+use crate::api::{ApiError, sleep_ms, upload_small};
+use crate::constants::{PERCENT_SCALE, SMALL_UPLOAD_MAX_BYTES, UPLOAD_PROGRESS_POLL_INTERVAL_MS};
 use crate::i18n::{tr, tr_params};
 use crate::tus::{TusStatus, tus_upload};
 
 /// One in-flight or finished upload, rendered as a progress row.
 #[derive(Debug, Clone)]
 pub struct UploadEntry {
+    /// Stable id (entries are looked up by id, never by index, so a
+    /// dismiss cannot shift another entry's updates).
+    pub id: u64,
     /// File name (data from the user's own file picker, not UI copy).
     pub name: String,
-    /// 0.0–1.0.
-    pub progress: f64,
+    /// 0.0–1.0 while a tus upload reports real progress; `None` while
+    /// a multipart upload is in flight (no progress events exist for
+    /// it — the bar renders indeterminate, never faked).
+    pub progress: Option<f64>,
     /// Locale key of the status line, or `None` while uploading.
     pub status_key: Option<String>,
     /// Locale key of the failure, when failed.
     pub error_key: Option<String>,
     /// Whether the upload finished successfully.
     pub done: bool,
+}
+
+/// Shared upload state, provided once at the app root.
+#[derive(Debug, Clone, Copy)]
+pub struct UploadStore {
+    /// All entries, newest last.
+    pub entries: RwSignal<Vec<UploadEntry>>,
+    /// Next entry id.
+    pub next_id: RwSignal<u64>,
+    /// Whether the floating panel is collapsed to its header.
+    pub collapsed: RwSignal<bool>,
+}
+
+/// Provide the upload store in context. Called once at the app root.
+pub fn provide_uploads() -> UploadStore {
+    let store = UploadStore {
+        entries: RwSignal::new(Vec::new()),
+        next_id: RwSignal::new(0),
+        collapsed: RwSignal::new(false),
+    };
+    provide_context(store);
+    store
+}
+
+/// Read the upload store from context.
+pub fn use_uploads() -> UploadStore {
+    expect_context::<UploadStore>()
 }
 
 /// Props: destination folder signal (`None` = root; read at upload
@@ -41,7 +83,7 @@ pub fn UploadZone(
     parent_id: RwSignal<Option<String>>,
     #[prop(into)] on_uploaded: Callback<()>,
 ) -> impl IntoView {
-    let entries: RwSignal<Vec<UploadEntry>> = RwSignal::new(Vec::new());
+    let store = use_uploads();
     let drag_over: RwSignal<bool> = RwSignal::new(false);
     let input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
 
@@ -54,44 +96,67 @@ pub fn UploadZone(
             // Read the destination at upload time, not at render time.
             let parent_id = parent_id.get();
             let on_uploaded = on_uploaded;
+            let entries = store.entries;
+            let id = store.next_id.get_untracked();
+            store.next_id.set(id + 1);
             entries.update(|list| {
                 list.push(UploadEntry {
+                    id,
                     name: name.clone(),
-                    progress: 0.0,
+                    progress: None,
                     status_key: Some("upload.uploading".to_string()),
                     error_key: None,
                     done: false,
                 });
             });
-            let entry_index = entries.get_untracked().len() - 1;
-            let entries = entries;
+            // The tus progress/status signals, mirrored into the
+            // entry by a poll loop below (real tus events only).
+            let progress: RwSignal<f64> = RwSignal::new(0.0);
+            let status: RwSignal<TusStatus> = RwSignal::new(TusStatus::Creating);
+            let finished: RwSignal<bool> = RwSignal::new(false);
+            let entries_for_mirror = entries;
             spawn_local(async move {
-                let set_entry = move |progress: f64,
-                                      status_key: Option<String>,
-                                      error_key: Option<String>,
-                                      done: bool| {
-                    entries.update(|list| {
-                        if let Some(entry) = list.get_mut(entry_index) {
-                            entry.progress = progress;
-                            entry.status_key = status_key;
-                            entry.error_key = error_key;
-                            entry.done = done;
+                loop {
+                    sleep_ms(UPLOAD_PROGRESS_POLL_INTERVAL_MS).await;
+                    if finished.get_untracked() {
+                        break;
+                    }
+                    let value = progress.get_untracked();
+                    entries_for_mirror.update(|list| {
+                        if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                            entry.progress = Some(value);
+                            if status.get_untracked() == TusStatus::Failed {
+                                entry.status_key = Some("upload.failed".to_string());
+                            }
                         }
                     });
-                };
-                let result = upload_one(&file, size, parent_id.as_deref()).await;
+                }
+            });
+            let entries_for_upload = entries;
+            spawn_local(async move {
+                let result = upload_one(&file, size, parent_id.as_deref(), progress, status).await;
+                finished.set(true);
                 match result {
                     Ok(_) => {
-                        set_entry(1.0, Some("upload.complete".to_string()), None, true);
+                        entries_for_upload.update(|list| {
+                            if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                                entry.progress = Some(1.0);
+                                entry.status_key = Some("upload.complete".to_string());
+                                entry.error_key = None;
+                                entry.done = true;
+                            }
+                        });
                         on_uploaded.run(());
                     }
                     Err(err) => {
-                        set_entry(
-                            0.0,
-                            Some("upload.failed".to_string()),
-                            Some(err.locale_key()),
-                            false,
-                        );
+                        entries_for_upload.update(|list| {
+                            if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                                entry.progress = None;
+                                entry.status_key = Some("upload.failed".to_string());
+                                entry.error_key = Some(err.locale_key());
+                                entry.done = false;
+                            }
+                        });
                     }
                 }
             });
@@ -171,23 +236,92 @@ pub fn UploadZone(
                     on:change=on_pick
                 />
             </div>
-            <ul class="upload-list" aria-live="polite">
-                <For
-                    each=move || entries.get()
-                    key=|entry| entry.name.clone()
-                    let:entry
-                >
-                    <UploadRow entry=entry />
-                </For>
-            </ul>
         </section>
+    }
+}
+
+/// Floating, minimizable uploads panel (bottom corner, rendered in the
+/// app shell). Hidden while no upload has ever started; the header
+/// shows the overall state (uploading vs finished) and a
+/// collapse/expand toggle, and each row shows one upload's real
+/// progress. Finished rows can be dismissed.
+#[component]
+pub fn UploadsPanel() -> impl IntoView {
+    let store = use_uploads();
+    // `Callback` (Copy): the `For` children closure must stay `Fn`,
+    // so the dismiss handler is a `Copy` handle, not a plain closure.
+    let dismiss: Callback<u64> = Callback::new(move |id: u64| {
+        store
+            .entries
+            .update(|list| list.retain(|entry| entry.id != id));
+    });
+    let toggle = move |_| store.collapsed.update(|collapsed| *collapsed = !*collapsed);
+
+    view! {
+        <Show when=move || !store.entries.get().is_empty() fallback=|| view! { <></> }>
+            <aside class="uploads-panel" aria-label=move || tr("upload.panel_title") data-testid="uploads-panel">
+                <div class="uploads-panel-header">
+                    <span class="uploads-panel-title">
+                        {move || tr("upload.panel_title")}
+                        " — "
+                        {move || {
+                            let any_active = store
+                                .entries
+                                .get()
+                                .iter()
+                                .any(|entry| !entry.done && entry.error_key.is_none());
+                            if any_active {
+                                tr("upload.uploading")
+                            } else {
+                                tr("upload.complete")
+                            }
+                        }}
+                    </span>
+                    <button
+                        type="button"
+                        class="btn btn-icon"
+                        data-testid="uploads-panel-toggle"
+                        aria-label=move || {
+                            if store.collapsed.get() {
+                                tr("upload.panel_expand")
+                            } else {
+                                tr("upload.panel_collapse")
+                            }
+                        }
+                        aria-expanded=move || (!store.collapsed.get()).to_string()
+                        on:click=toggle
+                    >
+                        {move || {
+                            if store.collapsed.get() {
+                                view! { <crate::components::icons::Icon kind="chevron-up" /> }.into_any()
+                            } else {
+                                view! { <crate::components::icons::Icon kind="chevron-down" /> }.into_any()
+                            }
+                        }}
+                    </button>
+                </div>
+                <Show when=move || !store.collapsed.get() fallback=|| view! { <></> }>
+                    <ul class="upload-list" aria-live="polite">
+                        <For
+                            each=move || store.entries.get()
+                            key=|entry| entry.id
+                            let:entry
+                        >
+                            <UploadRow entry=entry on_dismiss=dismiss />
+                        </For>
+                    </ul>
+                </Show>
+            </aside>
+        </Show>
     }
 }
 
 /// One upload's progress row.
 #[component]
-fn UploadRow(entry: UploadEntry) -> impl IntoView {
-    let percent = (entry.progress * PERCENT_SCALE) as u64;
+fn UploadRow(entry: UploadEntry, #[prop(into)] on_dismiss: Callback<u64>) -> impl IntoView {
+    let percent = entry
+        .progress
+        .map(|progress| (progress * PERCENT_SCALE) as u64);
     let name = entry.name.clone();
     // A separate clone for the aria-label closure, so the closure's
     // `move` does not take the name the row itself renders.
@@ -200,47 +334,72 @@ fn UploadRow(entry: UploadEntry) -> impl IntoView {
     let error_text = entry.error_key.clone().map(|key| tr(&key));
     let has_error = error_text.is_some();
     let error_text = error_text.unwrap_or_default();
+    let is_finished = entry.done || has_error;
+    let dismiss_id = entry.id;
+    let dismiss = move |_| on_dismiss.run(dismiss_id);
     view! {
         <li class="upload-row" data-testid="upload-row">
             <span class="upload-name">{name}</span>
-            <progress value=entry.progress.to_string() max="1" aria-label=move || {
-                tr_params("upload.progress", &[("name", &aria_name)])
-            }>{percent}"%"</progress>
+            <progress
+                attr:value=move || percent.map(|value| value.to_string())
+                max="100"
+                aria-label=move || {
+                    tr_params("upload.progress", &[("name", &aria_name)])
+                }
+            >
+                {move || percent.map(|value| format!("{value}%")).unwrap_or_default()}
+            </progress>
             <span class="upload-status">
-                {status_text} " " {move || format!("{percent}%")}
+                {status_text} " " {move || percent.map(|value| format!("{value}%")).unwrap_or_default()}
             </span>
             <Show when=move || has_error fallback=|| view! { <></> }>
                 <span class="error" role="alert">{error_text.clone()}</span>
+            </Show>
+            <Show when=move || is_finished fallback=|| view! { <></> }>
+                <button
+                    type="button"
+                    class="btn btn-icon"
+                    aria-label=move || tr("common.close")
+                    on:click=dismiss
+                >
+                    <crate::components::icons::Icon kind="close" />
+                </button>
             </Show>
         </li>
     }
 }
 
 /// Dispatch one file: multipart under the cap, tus above it, tus retry
-/// on a 413 from multipart.
+/// on a 413 from multipart. The tus progress/status signals are the
+/// real tus events from [`tus_upload`]; multipart uploads never touch
+/// them (their bar stays indeterminate).
 async fn upload_one(
     file: &web_sys::File,
     size: u64,
     parent_id: Option<&str>,
+    progress: RwSignal<f64>,
+    status: RwSignal<TusStatus>,
 ) -> Result<crate::api::FileItem, ApiError> {
     if size <= SMALL_UPLOAD_MAX_BYTES {
         match upload_small(parent_id, file).await {
             Ok(item) => Ok(item),
-            Err(err) if err.code == "payload_too_large" => upload_with_tus(file, parent_id).await,
+            Err(err) if err.code == "payload_too_large" => {
+                upload_with_tus(file, parent_id, progress, status).await
+            }
             Err(err) => Err(err),
         }
     } else {
-        upload_with_tus(file, parent_id).await
+        upload_with_tus(file, parent_id, progress, status).await
     }
 }
 
-/// Run a tus upload with progress/status signals (not rendered here; the
-/// entry row shows completion/failure).
+/// Run a tus upload with the given progress/status signals (reported
+/// by [`tus_upload`] from real chunk offsets).
 async fn upload_with_tus(
     file: &web_sys::File,
     parent_id: Option<&str>,
+    progress: RwSignal<f64>,
+    status: RwSignal<TusStatus>,
 ) -> Result<crate::api::FileItem, ApiError> {
-    let progress: RwSignal<f64> = RwSignal::new(0.0);
-    let status: RwSignal<TusStatus> = RwSignal::new(TusStatus::Creating);
     tus_upload(file, parent_id, progress, status).await
 }

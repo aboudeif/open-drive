@@ -3,9 +3,14 @@
 //! Cursor pagination (FR-F8), breadcrumbs, rename/move/delete dialogs,
 //! trash view with restore + permanent delete, versions, sharing and
 //! comments. `category` filters the view (D1: Files = everything);
-//! `gallery` renders the image grid + lightbox instead of the table.
-//! Breadcrumbs are kept locally: the server has no ancestor endpoint
-//! yet (NEED N2), so a fresh page load starts at the root.
+//! `gallery` renders the image grid + lightbox instead of the tile
+//! grid. The Files page renders a GRID of tiles (Abdullah's 2026-12-09
+//! feedback, point 1): folders show a folder icon, images their 256 px
+//! thumbnail, videos a tile with a play overlay, other files a type
+//! icon. File controls are icon buttons, hidden until the tile/row is
+//! hovered or keyboard-focused within (point 2). Breadcrumbs are kept
+//! locally: the server has no ancestor endpoint yet (NEED N2), so a
+//! fresh page load starts at the root.
 //!
 //! Ownership note: row handlers each own a `Copy` `Callback<()>` handle
 //! wrapping their own clone of the row's item, so no `move` closure
@@ -20,7 +25,9 @@ use crate::components::comments::CommentsPanel;
 use crate::components::dialogs::{
     DeleteDialog, MoveDialog, RenameDialog, TrashRestoreButton, VersionsDialog,
 };
+use crate::components::icons::Icon;
 use crate::components::lightbox::Lightbox;
+use crate::components::search::SearchBox;
 use crate::components::share_dialog::ShareDialog;
 use crate::components::upload_zone::UploadZone;
 use crate::constants::THUMBNAIL_GRID_PX;
@@ -124,6 +131,24 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
         });
     });
 
+    // The item-action callbacks are `Copy` `Callback`s (not plain
+    // closures) because both the tile grid and the trash table take
+    // them, and only one branch renders.
+    let open_cb: Callback<FileItem> = Callback::new(open_folder);
+    let rename_cb: Callback<FileItem> =
+        Callback::new(move |file: FileItem| rename_target.set(Some(file)));
+    let move_cb: Callback<FileItem> =
+        Callback::new(move |file: FileItem| move_target.set(Some(file)));
+    let delete_cb: Callback<FileItem> =
+        Callback::new(move |file: FileItem| delete_target.set(Some(file)));
+    let versions_cb: Callback<FileItem> =
+        Callback::new(move |file: FileItem| versions_target.set(Some(file)));
+    let share_cb: Callback<FileItem> =
+        Callback::new(move |file: FileItem| share_target.set(Some(file)));
+    let comments_cb: Callback<FileItem> =
+        Callback::new(move |file: FileItem| comments_target.set(Some(file)));
+    let reload_cb: Callback<()> = Callback::new(move |_| reload.run(()));
+
     let title_key = if trash {
         "files.trash_title"
     } else if gallery || category == "image" {
@@ -135,6 +160,8 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
     view! {
         <section class="file-browser" aria-label=move || tr(title_key) data-testid="file-browser">
             <h1>{move || tr(title_key)}</h1>
+
+            <SearchBox />
 
             <Show when=move || !trash fallback=|| view! { <></> }>
                 <UploadZone
@@ -205,18 +232,33 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
             </Show>
 
             <Show when=move || gallery fallback=move || view! {
-                <FileTable
-                    items=items
-                    trash=trash
-                    on_open=open_folder
-                    on_rename=move |file: FileItem| rename_target.set(Some(file))
-                    on_move=move |file: FileItem| move_target.set(Some(file))
-                    on_delete=move |file: FileItem| delete_target.set(Some(file))
-                    on_versions=move |file: FileItem| versions_target.set(Some(file))
-                    on_share=move |file: FileItem| share_target.set(Some(file))
-                    on_comments=move |file: FileItem| comments_target.set(Some(file))
-                    on_reload=move || reload.run(())
-                />
+                <Show when=move || trash fallback=move || view! {
+                    <FileGrid
+                        items=items
+                        trash=false
+                        on_open=open_cb
+                        on_rename=rename_cb
+                        on_move=move_cb
+                        on_delete=delete_cb
+                        on_versions=versions_cb
+                        on_share=share_cb
+                        on_comments=comments_cb
+                        on_reload=reload_cb
+                    />
+                }>
+                    <FileTable
+                        items=items
+                        trash=true
+                        on_open=open_cb
+                        on_rename=rename_cb
+                        on_move=move_cb
+                        on_delete=delete_cb
+                        on_versions=versions_cb
+                        on_share=share_cb
+                        on_comments=comments_cb
+                        on_reload=reload_cb
+                    />
+                </Show>
             }>
                 <GalleryGrid items=items on_open_lightbox=move |index: usize| lightbox_index.set(Some(index)) />
             </Show>
@@ -309,7 +351,325 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
     }
 }
 
-/// File table (list mode) with per-row actions.
+/// Compression report line (doc 02 FR-C9), shared by the tile grid
+/// and the trash table: original → compressed (saving) · quality ·
+/// mode. Renders nothing when the file has no compression report.
+#[component]
+fn CompressionInfoText(item: FileItem) -> impl IntoView {
+    // Compression report parts (data only); the locale text is composed
+    // inside a reactive closure below, so a language switch re-renders it.
+    let compression_parts: Option<(String, String, String, String, String)> =
+        item.compression.as_ref().map(|info| {
+            let mode_key = match info.mode.as_deref() {
+                Some("lossless") => "files.compression_lossless",
+                Some("already_optimized") => "files.compression_already_optimized",
+                _ => "files.compression_visually_lossless",
+            };
+            (
+                format_size(info.original_size_bytes),
+                format_size(
+                    info.compressed_size_bytes
+                        .unwrap_or(info.original_size_bytes),
+                ),
+                info.saving_percent
+                    .map(|percent| format!("{percent:.0}%"))
+                    .unwrap_or_default(),
+                info.quality_label.clone().unwrap_or_default(),
+                mode_key.to_string(),
+            )
+        });
+    let compression_parts_for_when = compression_parts.clone();
+    let compression_parts_for_text = compression_parts.clone();
+    view! {
+        <Show when={
+            let parts = compression_parts_for_when.clone();
+            move || parts.is_some()
+        } fallback=|| view! { <></> }>
+            <span class="compression-info">
+                {let parts_source = compression_parts_for_text.clone(); move || {
+                    let parts = parts_source.clone().unwrap_or_default();
+                    tr_params(
+                        "files.compression",
+                        &[
+                            ("original", &parts.0),
+                            ("compressed", &parts.1),
+                            ("saving", &parts.2),
+                            ("quality", &parts.3),
+                            ("mode", &tr(&parts.4)),
+                        ],
+                    )
+                }}
+            </span>
+        </Show>
+    }
+}
+
+/// Per-item actions, shared by the tile grid and the trash table.
+/// Icon buttons only: each carries its text label as an `aria-label`,
+/// and the parent tile/row reveals them on hover or `:focus-within`
+/// (Abdullah's 2026-12-09 feedback, point 2). The buttons stay in the
+/// tab order while visually hidden, so keyboard users reach them.
+#[component]
+#[allow(clippy::too_many_arguments)]
+fn ItemActions(
+    item: FileItem,
+    trash: bool,
+    #[prop(into)] on_rename: Callback<FileItem>,
+    #[prop(into)] on_move: Callback<FileItem>,
+    #[prop(into)] on_delete: Callback<FileItem>,
+    #[prop(into)] on_versions: Callback<FileItem>,
+    #[prop(into)] on_share: Callback<FileItem>,
+    #[prop(into)] on_comments: Callback<FileItem>,
+    #[prop(into)] on_reload: Callback<()>,
+) -> impl IntoView {
+    let is_folder = item.is_folder();
+    let download_href = item.content_url("original");
+    let compressed_href = item.content_url("compressed");
+    let has_compressed = item
+        .compression
+        .as_ref()
+        .and_then(|info| info.compressed_size_bytes)
+        .is_some();
+    let unread = item.unread_comment_count;
+    // One `Callback<()>` per action, each owning its own clone of the
+    // item, so the view's children closures stay `Fn` (and `Send +
+    // Sync`). `Callback` is `Copy`, so every handler site owns a handle.
+    let share_click = Callback::new({
+        let item = item.clone();
+        move |_| on_share.run(item.clone())
+    });
+    let comments_click = Callback::new({
+        let item = item.clone();
+        move |_| on_comments.run(item.clone())
+    });
+    let rename_click = Callback::new({
+        let item = item.clone();
+        move |_| on_rename.run(item.clone())
+    });
+    let move_click = Callback::new({
+        let item = item.clone();
+        move |_| on_move.run(item.clone())
+    });
+    let versions_click = Callback::new({
+        let item = item.clone();
+        move |_| on_versions.run(item.clone())
+    });
+    let delete_click = Callback::new({
+        let item = item.clone();
+        move |_| on_delete.run(item.clone())
+    });
+    // Clone for the trash view's restore button (borrowed, never moved,
+    // by the `Show` children below).
+    let restore_item = item.clone();
+
+    view! {
+        <Show when=move || !is_folder fallback=|| view! { <></> }>
+            <a class="btn btn-icon" href=download_href.clone() data-testid="file-download" aria-label=move || tr("files.download") download>
+                <Icon kind="download" />
+            </a>
+        </Show>
+        <Show when=move || !is_folder && has_compressed fallback=|| view! { <></> }>
+            <a class="btn btn-icon" href=compressed_href.clone() aria-label=move || tr("files.download_compressed") download>
+                <Icon kind="download" />
+            </a>
+        </Show>
+        <Show when=move || trash fallback=move || view! {
+            <button type="button" class="btn btn-icon" data-testid="file-share" aria-label=move || tr("files.share") on:click=move |_| share_click.run(())>
+                <Icon kind="share" />
+            </button>
+            <button type="button" class="btn btn-icon" data-testid="file-comments" aria-label=move || tr("files.comments") on:click=move |_| comments_click.run(())>
+                <Icon kind="comments" />
+                <Show when={move || unread > 0} fallback=|| view! { <></> }>
+                    <span class="badge">{unread}</span>
+                </Show>
+            </button>
+            <button type="button" class="btn btn-icon" data-testid="file-rename" aria-label=move || tr("files.rename") on:click=move |_| rename_click.run(())>
+                <Icon kind="rename" />
+            </button>
+            <button type="button" class="btn btn-icon" data-testid="file-move" aria-label=move || tr("files.move") on:click=move |_| move_click.run(())>
+                <Icon kind="move" />
+            </button>
+            <button type="button" class="btn btn-icon" data-testid="file-versions" aria-label=move || tr("files.versions") on:click=move |_| versions_click.run(())>
+                <Icon kind="versions" />
+            </button>
+            <button type="button" class="btn btn-icon btn-danger" data-testid="file-delete" aria-label=move || tr("files.delete") on:click=move |_| delete_click.run(())>
+                <Icon kind="delete" />
+            </button>
+        }>
+            <TrashRestoreButton file=restore_item.clone() on_restored=move || on_reload.run(()) />
+            <button type="button" class="btn btn-icon btn-danger" data-testid="file-delete-permanent" aria-label=move || tr("files.delete") on:click=move |_| delete_click.run(())>
+                <Icon kind="delete" />
+            </button>
+        </Show>
+    }
+}
+
+/// File tile grid (Files page). Folders open on click; files show a
+/// thumbnail (images) or a type icon tile (video tiles carry a play
+/// overlay). Every tile keeps the full per-file actions via
+/// [`ItemActions`], keyboard-reachable (NFR-I1).
+#[component]
+#[allow(clippy::too_many_arguments)]
+fn FileGrid(
+    items: RwSignal<Vec<FileItem>>,
+    trash: bool,
+    #[prop(into)] on_open: Callback<FileItem>,
+    #[prop(into)] on_rename: Callback<FileItem>,
+    #[prop(into)] on_move: Callback<FileItem>,
+    #[prop(into)] on_delete: Callback<FileItem>,
+    #[prop(into)] on_versions: Callback<FileItem>,
+    #[prop(into)] on_share: Callback<FileItem>,
+    #[prop(into)] on_comments: Callback<FileItem>,
+    #[prop(into)] on_reload: Callback<()>,
+) -> impl IntoView {
+    view! {
+        <div class="file-grid" data-testid="file-grid">
+            <For each=move || items.get() key=|item| item.id.clone() let:item>
+                <FileTile
+                    item=item
+                    trash=trash
+                    on_open=on_open
+                    on_rename=on_rename
+                    on_move=on_move
+                    on_delete=on_delete
+                    on_versions=on_versions
+                    on_share=on_share
+                    on_comments=on_comments
+                    on_reload=on_reload
+                />
+            </For>
+        </div>
+    }
+}
+
+/// One file/folder tile. The preview area shows the folder icon, the
+/// image thumbnail, or a type icon (videos get a play overlay); the
+/// name, size and modified time sit below it, and the icon actions
+/// reveal on hover / `:focus-within`.
+#[component]
+#[allow(clippy::too_many_arguments)]
+fn FileTile(
+    item: FileItem,
+    trash: bool,
+    #[prop(into)] on_open: Callback<FileItem>,
+    #[prop(into)] on_rename: Callback<FileItem>,
+    #[prop(into)] on_move: Callback<FileItem>,
+    #[prop(into)] on_delete: Callback<FileItem>,
+    #[prop(into)] on_versions: Callback<FileItem>,
+    #[prop(into)] on_share: Callback<FileItem>,
+    #[prop(into)] on_comments: Callback<FileItem>,
+    #[prop(into)] on_reload: Callback<()>,
+) -> impl IntoView {
+    let is_folder = item.is_folder();
+    let is_image = item.is_image();
+    let is_video = item.is_video();
+    let is_audio = item.is_audio();
+    let mime_mismatch = item.mime_mismatch;
+    let name_for_file = item.name.clone();
+    let name_for_folder = item.name.clone();
+    let updated_at = crate::format::format_timestamp_ms(item.updated_at);
+    let size_text = format_size(item.size_bytes);
+    let thumb_src = item.grid_thumbnail_url();
+    let alt = item.name.clone();
+    let open_click = Callback::new({
+        let item = item.clone();
+        move |_| on_open.run(item.clone())
+    });
+    // The compression line needs its own clone: the tile body below
+    // moves the item into `ItemActions`.
+    let compression_item = item.clone();
+    // Preview, chosen once at setup (the type flags are plain bools
+    // derived from the tile's item, not signals): folders open on
+    // click, images show their thumbnail, videos a tile with a play
+    // overlay, other files a type icon. A plain `if`/`else` keeps the
+    // owned strings (thumbnail URL, name) out of nested `Show`
+    // closures, which must stay `Fn`.
+    let preview = if is_folder {
+        let folder_name = name_for_folder.clone();
+        view! {
+            <button
+                type="button"
+                class="tile-preview tile-preview-folder"
+                data-testid="folder-open"
+                aria-label=folder_name
+                on:click=move |_| open_click.run(())
+            >
+                <Icon kind="folder" />
+            </button>
+        }
+        .into_any()
+    } else if is_image {
+        view! {
+            <img
+                class="tile-thumb"
+                src=thumb_src
+                alt=alt
+                loading="lazy"
+                width=THUMBNAIL_GRID_PX.to_string()
+                height=THUMBNAIL_GRID_PX.to_string()
+            />
+        }
+        .into_any()
+    } else {
+        let icon_kind = if is_video {
+            "video"
+        } else if is_audio {
+            "audio"
+        } else {
+            "file"
+        };
+        view! {
+            <div class="tile-preview" aria-hidden="true">
+                <Icon kind=icon_kind />
+                <Show when=move || is_video fallback=|| view! { <></> }>
+                    <span class="tile-play"><Icon kind="play" /></span>
+                </Show>
+            </div>
+        }
+        .into_any()
+    };
+    view! {
+        <article class="file-tile" data-testid="file-tile">
+            {preview}
+            <div class="tile-meta">
+                <Show
+                    when=move || is_folder
+                    fallback={
+                        let name_for_file = name_for_file.clone();
+                        move || view! { <span class="file-name">{name_for_file.clone()}</span> }
+                    }
+                >
+                    <button
+                        type="button"
+                        class="btn btn-link file-name"
+                        on:click=move |_| open_click.run(())
+                    >{name_for_folder.clone()}</button>
+                </Show>
+                <span class="tile-sub">{size_text} " · " {updated_at}</span>
+                <Show when=move || mime_mismatch fallback=|| view! { <></> }>
+                    <span class="warning" role="alert">{move || tr("files.mime_mismatch_warning")}</span>
+                </Show>
+                <CompressionInfoText item=compression_item.clone() />
+            </div>
+            <div class="tile-actions" aria-label=move || tr("files.actions")>
+                <ItemActions
+                    item=item
+                    trash=trash
+                    on_rename=on_rename
+                    on_move=on_move
+                    on_delete=on_delete
+                    on_versions=on_versions
+                    on_share=on_share
+                    on_comments=on_comments
+                    on_reload=on_reload
+                />
+            </div>
+        </article>
+    }
+}
+
+/// File table (trash view only) with per-row actions. The Files page
+/// uses the tile grid ([`FileGrid`]) instead.
 #[component]
 #[allow(clippy::too_many_arguments)]
 fn FileTable(
@@ -354,9 +714,8 @@ fn FileTable(
     }
 }
 
-/// One file/folder row. Each action handler is a `Copy` `Callback<()>`
-/// wrapping its own clone of the row item, so no `move` closure takes
-/// the item another handler (or the view) still needs.
+/// One file/folder row (trash view). The name, size and modified cells
+/// stay; the actions live in [`ItemActions`].
 #[component]
 #[allow(clippy::too_many_arguments)]
 fn FileRow(
@@ -372,78 +731,18 @@ fn FileRow(
     #[prop(into)] on_reload: Callback<()>,
 ) -> impl IntoView {
     let is_folder = item.is_folder();
-    let download_href = item.content_url("original");
-    let compressed_href = item.content_url("compressed");
-    let has_compressed = item
-        .compression
-        .as_ref()
-        .and_then(|info| info.compressed_size_bytes)
-        .is_some();
-    // Compression report parts (data only); the locale text is composed
-    // inside a reactive closure below, so a language switch re-renders it.
-    let compression_parts: Option<(String, String, String, String, String)> =
-        item.compression.as_ref().map(|info| {
-            let mode_key = match info.mode.as_deref() {
-                Some("lossless") => "files.compression_lossless",
-                Some("already_optimized") => "files.compression_already_optimized",
-                _ => "files.compression_visually_lossless",
-            };
-            (
-                format_size(info.original_size_bytes),
-                format_size(
-                    info.compressed_size_bytes
-                        .unwrap_or(info.original_size_bytes),
-                ),
-                info.saving_percent
-                    .map(|percent| format!("{percent:.0}%"))
-                    .unwrap_or_default(),
-                info.quality_label.clone().unwrap_or_default(),
-                mode_key.to_string(),
-            )
-        });
-    let compression_parts_for_when = compression_parts.clone();
-    let compression_parts_for_text = compression_parts.clone();
-    let unread = item.unread_comment_count;
     let mime_mismatch = item.mime_mismatch;
     let name_for_file = item.name.clone();
     let name_for_folder = item.name.clone();
     let updated_at = crate::format::format_timestamp_ms(item.updated_at);
     let size_text = format_size(item.size_bytes);
-    // One `Callback<()>` per action, each owning its own clone of the
-    // row item: the row view's children closures must stay `Fn` (and
-    // `Send + Sync`), so a handler cannot move a shared `Rc` out of
-    // them. `Callback` is `Copy`, so every handler site owns a handle.
     let open_click = Callback::new({
         let item = item.clone();
         move |_| on_open.run(item.clone())
     });
-    let share_click = Callback::new({
-        let item = item.clone();
-        move |_| on_share.run(item.clone())
-    });
-    let comments_click = Callback::new({
-        let item = item.clone();
-        move |_| on_comments.run(item.clone())
-    });
-    let rename_click = Callback::new({
-        let item = item.clone();
-        move |_| on_rename.run(item.clone())
-    });
-    let move_click = Callback::new({
-        let item = item.clone();
-        move |_| on_move.run(item.clone())
-    });
-    let versions_click = Callback::new({
-        let item = item.clone();
-        move |_| on_versions.run(item.clone())
-    });
-    let delete_click = Callback::new({
-        let item = item.clone();
-        move |_| on_delete.run(item.clone())
-    });
-    // Clone for the trash view's restore button (borrowed, never moved,
-    // by the `Show` children below).
-    let restore_item = item.clone();
+    // The compression line needs its own clone: the row body below
+    // moves the item into `ItemActions`.
+    let compression_item = item.clone();
 
     view! {
         <tr data-testid="file-row">
@@ -468,68 +767,22 @@ fn FileRow(
                 <Show when=move || mime_mismatch fallback=|| view! { <></> }>
                     <span class="warning" role="alert">{move || tr("files.mime_mismatch_warning")}</span>
                 </Show>
-                <Show when={
-                    let parts = compression_parts_for_when.clone();
-                    move || parts.is_some()
-                } fallback=|| view! { <></> }>
-                    <span class="compression-info">
-                        {let parts_source = compression_parts_for_text.clone(); move || {
-                            let parts = parts_source.clone().unwrap_or_default();
-                            tr_params(
-                                "files.compression",
-                                &[
-                                    ("original", &parts.0),
-                                    ("compressed", &parts.1),
-                                    ("saving", &parts.2),
-                                    ("quality", &parts.3),
-                                    ("mode", &tr(&parts.4)),
-                                ],
-                            )
-                        }}
-                    </span>
-                </Show>
+                <CompressionInfoText item=compression_item.clone() />
             </td>
             <td>{size_text}</td>
             <td>{updated_at}</td>
             <td class="row-actions">
-                <Show when=move || !is_folder fallback=|| view! { <></> }>
-                    <a class="btn" href=download_href.clone() data-testid="file-download" download>
-                        {move || tr("files.download")}
-                    </a>
-                </Show>
-                <Show when=move || !is_folder && has_compressed fallback=|| view! { <></> }>
-                    <a class="btn" href=compressed_href.clone() download>
-                        {move || tr("files.download_compressed")}
-                    </a>
-                </Show>
-                <Show when=move || trash fallback=move || view! {
-                    <button type="button" class="btn" data-testid="file-share" on:click=move |_| share_click.run(())>
-                            {move || tr("files.share")}
-                        </button>
-                        <button type="button" class="btn" data-testid="file-comments" on:click=move |_| comments_click.run(())>
-                            {move || tr("files.comments")}
-                            <Show when={move || unread > 0} fallback=|| view! { <></> }>
-                                <span class="badge">{unread}</span>
-                            </Show>
-                        </button>
-                        <button type="button" class="btn" data-testid="file-rename" on:click=move |_| rename_click.run(())>
-                            {move || tr("files.rename")}
-                        </button>
-                        <button type="button" class="btn" data-testid="file-move" on:click=move |_| move_click.run(())>
-                            {move || tr("files.move")}
-                        </button>
-                        <button type="button" class="btn" data-testid="file-versions" on:click=move |_| versions_click.run(())>
-                            {move || tr("files.versions")}
-                        </button>
-                        <button type="button" class="btn btn-danger" data-testid="file-delete" on:click=move |_| delete_click.run(())>
-                            {move || tr("files.delete")}
-                        </button>
-                    }>
-                    <TrashRestoreButton file=restore_item.clone() on_restored=move || on_reload.run(()) />
-                    <button type="button" class="btn btn-danger" data-testid="file-delete-permanent" on:click=move |_| delete_click.run(())>
-                        {move || tr("files.delete")}
-                    </button>
-                </Show>
+                <ItemActions
+                    item=item
+                    trash=trash
+                    on_rename=on_rename
+                    on_move=on_move
+                    on_delete=on_delete
+                    on_versions=on_versions
+                    on_share=on_share
+                    on_comments=on_comments
+                    on_reload=on_reload
+                />
             </td>
         </tr>
     }

@@ -23,7 +23,7 @@ over credentials (cookies), tus headers and multipart bodies.
 ## i18n approach
 
 - Every user-facing string lives in `locales/en.json` + `locales/ar.json`
-  (242 keys each, verified equal key sets and equal `{placeholder}`
+  (257 keys each, verified equal key sets and equal `{placeholder}`
   sets by `/tmp/check_locales.py` — re-run it after any locale change).
 - Components call `tr("key")` / `tr_params("key", &[("name", value)])`
   inside `move ||` closures so a language switch re-renders.
@@ -111,6 +111,53 @@ assembled server and the frontend matches it:
   field; timestamps are epoch-ms.
 - **N10 — RESOLVED.** `sdk.spec.ts` is Stream 6's; its live
   mint → upload → `complete` test now runs (un-skipped at assembly).
+- **N11 — RESOLVED (UI round, 2026-12-09; backend landed in batch 1,
+  commit `c64a190c`).** Video category. The frontend assumes the
+  music-endpoint shape: `GET /v1/files?category=video` returns
+  `FileItem` rows with `category: "video"` (and `duration_secs` when
+  known); video playback is native `<video controls>` over
+  `GET /v1/files/{id}/content?variant=original` (Range-capable, FR-F4),
+  with a `canPlayType` probe and a download fallback (FR-D5 pattern).
+  The backend now has the `Video` category (`media.rs`,
+  `?category=video` listing, migration 0020 widening the CHECK), so
+  the Videos view is populated.
+
+## UI round notes (Abdullah's 2026-12-09 feedback, points 1–11)
+
+- Files page: tile grid (`FileGrid`/`FileTile` in `file_browser.rs`);
+  folders show a folder icon, images their 256 px thumbnail, videos a
+  tile with a play overlay, other files a type icon. Trash stays a
+  table (`FileTable`/`FileRow`).
+- File controls are icon buttons (`components/icons.rs`, one SVG path
+  table; each button keeps its text label as an `aria-label`), hidden
+  until hover or `:focus-within` on the tile/row (always visible on
+  touch: `@media (hover: none)`).
+- Uploads: state lives in a context-provided `UploadStore`
+  (`upload_zone.rs`); the drop zone stays on the Files page and the
+  progress renders in a floating, collapsible `UploadsPanel` in the app
+  shell. Progress comes from the real tus `progress` signal in `tus.rs`
+  (a 100 ms poll copies it into the entry); multipart uploads render
+  an indeterminate bar — never faked progress. No cancel per upload
+  exists (none existed before); finished rows can be dismissed.
+- Search is a reusable `SearchBox` (`components/search.rs`) embedded
+  on Files, Images, Music and Videos (Files is the home page). The
+  standalone `/search` route and `pages/search_page.rs` are deleted,
+  with the 12×5 s content-refresh loop and its constants — search fires
+  on debounced text change only (`SEARCH_DEBOUNCE_MS = 300`).
+- Header ends with a gear icon opening a composite settings menu
+  (`nav.rs`): language picker, dark-mode toggle, Activity, Settings
+  page, sign out. A language icon (cycles locales) and a dark-mode
+  icon stay in the header as quick access; everything in the header
+  also lives in the menu. The theme is a `data-theme` attribute on
+  `<html>` (`src/theme.rs`, persisted to localStorage); the settings
+  page and the menu read locales from `i18n::available_locales()`
+  (the one place that lists them).
+- Activity rows show the day in the group header, the time as `hh:mm`
+  (`format_time_hhmm_ms`), and the rendered activity text — which
+  contains the username and the file name exactly once
+  (`render_activity_event` aliases the server's `file_name` /
+  `actor_label` params to the templates' `{file}` / `{actor}`); the
+  old separate actor/file spans are removed.
 
 ## Compliance notes (doc 02 §3)
 

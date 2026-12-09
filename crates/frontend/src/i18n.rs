@@ -45,6 +45,14 @@ impl Locale {
         }
     }
 
+    /// Locale key of the language's own display name in the picker
+    /// (e.g. `settings.language_en` = "English"). Derived from the
+    /// code, so a new locale file only needs its `settings.language_*`
+    /// key added — no second list to update.
+    pub fn label_key(&self) -> String {
+        format!("settings.language_{}", self.code())
+    }
+
     /// Text direction for the `<html dir>` attribute. Only used on
     /// wasm32 (`apply_locale_to_document`); kept for the host unit
     /// tests as well.
@@ -104,6 +112,15 @@ pub fn t_params(key: &str, locale: Locale, params: &[(&str, &str)]) -> String {
         text = text.replace(&placeholder, value);
     }
     text
+}
+
+/// The locales the UI offers, in picker order. This is the ONE place
+/// that lists them: the header quick switcher, the settings menu and
+/// the settings page all read from here, so adding a locale file later
+/// (and one entry here) is enough — no second hardcoded list exists
+/// (doc 02 NFR-C4).
+pub fn available_locales() -> &'static [Locale] {
+    &[Locale::En, Locale::Ar]
 }
 
 /// Read the persisted locale from localStorage (wasm only). Native test
