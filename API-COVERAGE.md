@@ -224,7 +224,8 @@ current bare-body responses untouched, and under `/api/v1` with the
 route exists under both prefixes with the same resource paths
 (`files`, `favorites`, `search`, `activity`, `shares`, `uploads`, …);
 the full rename to the spec's resource names (`files` → `nodes`,
-`users/me` → `me`) is deferred to the frontend-switch batch. The
+`users/me` → `me`) landed as Batch 1.5 below (backend only — the
+frontend still calls `/v1`). The
 public share-embed routes (`/s/{token}/preview`, `/s/{token}/content`)
 live outside both prefixes. The tus creation `Location` header uses
 the prefix the client called (`/api/v1/uploads/{id}` vs
@@ -291,3 +292,66 @@ it); the destination folder resolves as `?folder_id=` →
 owner checks apply to upload-JWT callers unchanged. Covered by six
 new tests in `crates/server/tests/tus_api.rs` and by the un-skipped
 live SDK E2E test.
+
+## Phase 1 Batch 1.5 — `/api/v1` resource renames (2026-12-09)
+
+The `/api/v1` surface now matches the spec (doc 12 §2). `/v1` keeps
+every current path and byte-identical behaviour (the frontend still
+calls it); only `/api/v1` was renamed. The mounts are built
+separately in `app::build_router`: the legacy modules mount under
+`/v1`, while `/api/v1` merges `routes_auth_api::routes_api_v1`,
+`routes::files::routes_api_v1`, the unchanged modules, and
+`routes::api_v1` (renamed resources), under the envelope middleware.
+
+Renames (old `/api/v1` path → new path; the old path no longer
+exists under `/api/v1`):
+
+| Old `/api/v1` path | New `/api/v1` path | Notes |
+|---|---|---|
+| `GET /api/v1/users/me` | `GET /api/v1/me` | DTO unchanged, opaque `settings` JSON kept; no avatar field exists anywhere, none invented. |
+| `PATCH /api/v1/users/me` | `PATCH /api/v1/me` | Same DTO and flat-settings merge as before. |
+| `GET /api/v1/files` | `GET /api/v1/nodes` | Same list (sort/order/pagination, `trash` flag). |
+| `GET /api/v1/files/{id}` | `GET /api/v1/nodes/{id}` | Same enriched DTO. |
+| `PATCH /api/v1/files/{id}` | `PATCH /api/v1/nodes/{id}` | Rename/move, same `base_version` guard. |
+| `DELETE /api/v1/files/{id}` | `DELETE /api/v1/nodes/{id}` | Trash; `?permanent=true` stays a `/v1`-only flag form. |
+| `POST /api/v1/files` (JSON folder payload) | `POST /api/v1/folders` | Dedicated folder creation; a JSON body to `POST /api/v1/files` is now `validation_failed` (`upload.invalid_multipart`). |
+| `POST /api/v1/files/{id}/restore` | `POST /api/v1/trash/{id}/restore` | Same restore (name-collision handling unchanged). |
+| `DELETE /api/v1/files/{id}?permanent=true` | `DELETE /api/v1/trash/{id}` | Same permanent delete: live items are `validation_failed` (`file.not_trashed`); freshly trashed items are 409 until the 30-day retention window passes. |
+| — | `GET /api/v1/trash` | Trash view, per-parent like the list (root when `parent_id` is omitted); the `?trash=true` flag form keeps working under `/v1/files`. |
+| — | `GET /api/v1/auth/session` | New session introspection: `{user, method, is_admin}` where `method` is `session` / `api_jwt` / `api_key`; 401 with no (or an invalid) credential. No expiry is reported (API-JWT/API-key callers have no session). |
+| — | `GET /api/v1/files/{id}/download` | New thin alias for `content` that always forces `Content-Disposition: attachment` (equivalent to `content?download=1`); `?variant=` still applies. |
+
+Kept as-is under `/api/v1` (no rename): `POST /api/v1/files`
+(multipart small-file upload), `GET /api/v1/files/{id}/content`,
+`/files/{id}/versions` (+ restore), `/files/{id}/thumbnail`,
+`/files/{id}/compression`, `/files/{id}/comments…`,
+`/files/{id}/activity`, `/files/{id}/shares`,
+`/files/{id}/favorite` (PUT/DELETE), favorites, shares (the
+`{token}` segment still holds the share id), uploads (tus), search,
+activity, notifications, auth flows, API keys, tokens.
+`GET /api/v1/users/me/quota` also keeps its path for now — the
+storage-usage endpoint that replaces it is the next batch's job
+(Phase 1 item 1.3). Not built in this batch, per doc 12 §2/§4.5:
+`/nodes/{id}/children`, PUT-parts upload, `POST …/complete`,
+`/api/v1/shared-with-me` (Phase 3), settings endpoints (next batch).
+
+Unmatched `/api/v1/*` paths now answer 404
+`{error: {code: "not_found", …}}` (enveloped) from a fallback on
+the `/api/v1` router, instead of falling through to the SPA
+placeholder (which answered 503 `frontend_not_built` with no
+frontend build, and would serve `index.html` with one). This is
+what makes the renames provable: `GET /api/v1/files/file-1`,
+`PATCH/DELETE /api/v1/files/file-1`,
+`POST /api/v1/files/file-1/restore` and `GET /api/v1/users/me`
+all 404. The one exception is `GET /api/v1/files`, which is 405:
+`POST /files` still exists on that path (multipart upload).
+
+Covered by `crates/server/tests/api_v1.rs` (10 → 15 tests): nodes
+rename + old paths gone, folders/upload split, trash routes +
+`/v1` flag forms, `/me` + session (via a real register → session
+cookie), download alias. Two test realities worth knowing: the
+seeded fixture rows have no version, so `trash_file` (which writes
+a delete-marker version) refuses them with 409 — the trash tests
+use real uploaded files; and the seeded `folder-1` IS the owner's
+root folder (earliest top-level folder), so it cannot serve as an
+"other parent" in per-parent assertions.
