@@ -107,7 +107,7 @@ pub async fn list_favorites(
     Ok(Page {
         items: rows
             .into_iter()
-            .map(|file| ListItem::File(Box::new(FileDto::from(file))))
+            .map(|file| ListItem::File(Box::new(file)))
             .collect(),
         next_page_token,
     })

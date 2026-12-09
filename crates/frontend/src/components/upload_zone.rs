@@ -289,7 +289,9 @@ pub fn UploadsPanel() -> impl IntoView {
         if let Some(entry) = failed {
             // Replace the failed row with a fresh transport attempt. The file
             // handle, original folder and refresh callback remain unchanged.
-            store.entries.update(|list| list.retain(|candidate| candidate.id != id));
+            store
+                .entries
+                .update(|list| list.retain(|candidate| candidate.id != id));
             enqueue_upload(store, entry.file, entry.parent_id, entry.on_uploaded);
         }
     });

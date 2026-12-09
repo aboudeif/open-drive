@@ -161,7 +161,16 @@ pub fn ActivityTimeline(file_id: Option<String>) -> impl IntoView {
                                 <dl>
                                     <div><dt>{move || tr("activity.detail_action")}</dt><dd>{render_activity_event(&event, locale.get())}</dd></div>
                                     <div><dt>{move || tr("activity.detail_time")}</dt><dd>{format_timestamp_ms(event.occurred_at)}</dd></div>
-                                    <Show when=move || event.file_name_snapshot.is_some() fallback=|| view! { <></> }>
+                                    <Show
+                                        when={
+                                            // Fresh clone per render: the `when` closure must
+                                            // stay `Fn`, so it cannot move the event's
+                                            // snapshot out of the details closure.
+                                            let snapshot = event.file_name_snapshot.clone();
+                                            move || snapshot.is_some()
+                                        }
+                                        fallback=|| view! { <></> }
+                                    >
                                         <div><dt>{move || tr("activity.detail_target")}</dt><dd>{event.file_name_snapshot.clone().unwrap_or_default()}</dd></div>
                                     </Show>
                                 </dl>

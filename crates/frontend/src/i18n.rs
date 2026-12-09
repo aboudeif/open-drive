@@ -110,10 +110,9 @@ fn tables() -> &'static HashMap<&'static str, HashMap<String, String>> {
     static TABLES: OnceLock<HashMap<&'static str, HashMap<String, String>>> = OnceLock::new();
     TABLES.get_or_init(|| {
         let mut tables = HashMap::new();
-        let additions: HashMap<String, HashMap<String, String>> = serde_json::from_str(include_str!(
-            "../locales/redesign.json"
-        ))
-        .expect("redesign locale file must be valid JSON");
+        let additions: HashMap<String, HashMap<String, String>> =
+            serde_json::from_str(include_str!("../locales/redesign.json"))
+                .expect("redesign locale file must be valid JSON");
         for (code, raw) in [
             ("en", include_str!("../locales/en.json")),
             ("ar", include_str!("../locales/ar.json")),

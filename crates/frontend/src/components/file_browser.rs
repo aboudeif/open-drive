@@ -62,7 +62,9 @@ fn stored_list_view() -> bool {
 
 fn persist_list_view(list: bool) {
     #[cfg(target_arch = "wasm32")]
-    if let Some(storage) = web_sys::window().and_then(|window| window.local_storage().ok().flatten()) {
+    if let Some(storage) =
+        web_sys::window().and_then(|window| window.local_storage().ok().flatten())
+    {
         let _ = storage.set_item("open-drive-file-view", if list { "list" } else { "grid" });
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -1005,12 +1007,21 @@ fn FileRow(
                         <input
                             type="checkbox"
                             aria-label=move || tr("files.select_item")
-                            prop:checked=move || selected_ids.get().contains(&selected_id_for_check)
-                            on:change=move |_| selected_ids.update(|ids| {
-                                if !ids.insert(selected_id_for_change.clone()) {
-                                    ids.remove(&selected_id_for_change);
-                                }
-                            })
+                            prop:checked={
+                                // Fresh clone per render: the row is built
+                                // inside a `Show` closure that must stay
+                                // `Fn`, so it cannot move the row id out.
+                                let selected_id_for_check = selected_id_for_check.clone();
+                                move || selected_ids.get().contains(&selected_id_for_check)
+                            }
+                            on:change={
+                                let selected_id_for_change = selected_id_for_change.clone();
+                                move |_| selected_ids.update(|ids| {
+                                    if !ids.insert(selected_id_for_change.clone()) {
+                                        ids.remove(&selected_id_for_change);
+                                    }
+                                })
+                            }
                         />
                     </label>
                 </Show>

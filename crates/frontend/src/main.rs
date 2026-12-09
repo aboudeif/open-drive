@@ -24,8 +24,8 @@ use leptos_router::path;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{get_me, provide_session};
-use crate::components::nav::Nav;
 use crate::components::music_player::{PersistentMusicPlayer, provide_audio_player};
+use crate::components::nav::Nav;
 use crate::components::upload_zone::{UploadsPanel, provide_uploads};
 use crate::i18n::{provide_locale, tr};
 use crate::theme::provide_theme;
