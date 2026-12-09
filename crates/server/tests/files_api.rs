@@ -838,7 +838,7 @@ async fn folder_download_returns_zip_not_json() {
     let mut names: Vec<String> = Vec::new();
     for index in 0..archive.len() {
         let entry = archive.by_index(index).expect("zip entry");
-        names.push(entry.name().to_string());
+        names.push(entry.name().expect("entry name").to_string());
     }
     names.sort();
     assert_eq!(names, vec!["Live/b.txt".to_string(), "a.txt".to_string()]);
