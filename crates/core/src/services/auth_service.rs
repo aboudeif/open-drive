@@ -185,6 +185,63 @@ impl RateLimiter {
             .or_default()
             .push_back(Instant::now());
     }
+
+    /// Atomically check the budget and record one attempt for `key`
+    /// (Phase 1, item 1.10: upload creation, search). Returns `true`
+    /// when the attempt is within budget — and is recorded — and
+    /// `false` when the key already used its whole budget (nothing is
+    /// recorded). One lock acquisition covers check + record, so two
+    /// concurrent requests cannot both slip through the last slot.
+    pub fn try_acquire(&self, key: &str, max_attempts: u32, window_secs: u64) -> bool {
+        let window = Duration::from_secs(window_secs);
+        let mut locked = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::prune(&mut locked, key, window);
+        let queue = locked.entry(key.to_string()).or_default();
+        if u32::try_from(queue.len()).unwrap_or(u32::MAX) >= max_attempts {
+            return false;
+        }
+        queue.push_back(Instant::now());
+        true
+    }
+
+    /// Seconds until the oldest attempt for `key` leaves the window —
+    /// the `Retry-After` value for a limited caller (Phase 1, item
+    /// 1.10). `0` when the key has no attempts in the window; at
+    /// least `1` otherwise (a limited caller always waits a bit).
+    pub fn retry_after_secs(&self, key: &str, window_secs: u64) -> u64 {
+        let window = Duration::from_secs(window_secs);
+        let locked = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(oldest) = locked.get(key).and_then(|queue| queue.front().copied()) else {
+            return 0;
+        };
+        let Some(remaining) = oldest
+            .checked_add(window)
+            .and_then(|expiry| expiry.checked_duration_since(Instant::now()))
+        else {
+            return 0;
+        };
+        (remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)).max(1)
+    }
+}
+
+/// Rate-limit key for upload creations by one user (Phase 1, item
+/// 1.10: `UPLOAD_CREATE_RATE_LIMIT_MAX` per
+/// `UPLOAD_CREATE_RATE_LIMIT_WINDOW_SECS`).
+pub fn upload_create_rate_limit_key(user_id: &str) -> String {
+    format!("upload_create:{user_id}")
+}
+
+/// Rate-limit key for searches by one user (Phase 1, item 1.10:
+/// `SEARCH_RATE_LIMIT_MAX_ATTEMPTS` per
+/// `SEARCH_RATE_LIMIT_WINDOW_SECS`).
+pub fn search_rate_limit_key(user_id: &str) -> String {
+    format!("search:{user_id}")
 }
 
 /// Rate-limit key for login attempts from one client address.
@@ -2107,6 +2164,29 @@ mod tests {
         limiter.record(key, 60);
         assert!(limiter.is_limited(key, 2, 60));
         assert!(!limiter.is_limited(other_key, 2, 60));
+    }
+
+    #[test]
+    fn try_acquire_records_within_budget_and_blocks_past_it() {
+        // Phase 1, item 1.10: the upload/search limiter consumes one
+        // attempt per request and refuses past the budget.
+        let limiter = RateLimiter::new();
+        let key = upload_create_rate_limit_key("user-1");
+        let other_key = upload_create_rate_limit_key("user-2");
+        assert!(limiter.try_acquire(&key, 2, 60));
+        assert!(limiter.try_acquire(&key, 2, 60));
+        assert!(!limiter.try_acquire(&key, 2, 60));
+        // A limited key reports a positive Retry-After; an untouched
+        // key reports zero.
+        assert!(limiter.retry_after_secs(&key, 60) >= 1);
+        assert!(limiter.retry_after_secs(&key, 60) <= 60);
+        assert_eq!(limiter.retry_after_secs(&other_key, 60), 0);
+        // Budgets are per key: the other user is unaffected.
+        assert!(limiter.try_acquire(&other_key, 2, 60));
+        // The key builders namespace upload and search separately, so
+        // a search never consumes upload budget (or the reverse).
+        assert_ne!(key, search_rate_limit_key("user-1"));
+        assert!(limiter.try_acquire(&search_rate_limit_key("user-1"), 2, 60));
     }
 
     #[test]

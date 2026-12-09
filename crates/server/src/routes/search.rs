@@ -15,6 +15,7 @@
 //! content, NFR-S6).
 
 use axum::extract::{Query, State};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -27,6 +28,7 @@ use open_drive_core::services::search::{
 };
 use open_drive_core::types::{PageParams, SortOrder};
 
+use crate::routes::rate_limit::{check_search, rate_limited_response};
 use crate::state::AppState;
 
 use super::auth::CurrentUser;
@@ -86,7 +88,13 @@ async fn search_handler(
     State(state): State<AppState>,
     user: CurrentUser,
     Query(params): Query<SearchQuery>,
-) -> AppResult<Json<SearchResponse>> {
+) -> AppResult<Response> {
+    // Search rate limit (Phase 1, item 1.10: 120/minute per user),
+    // checked before any query work: a limited request costs no FTS
+    // time. A limited answer is 429 with `Retry-After`.
+    if let Some(retry_after) = check_search(&state, &user.id) {
+        return Ok(rate_limited_response(retry_after));
+    }
     let page = PageParams {
         page_size: params.page_size,
         page_token: params.page_token,
@@ -146,7 +154,8 @@ async fn search_handler(
     Ok(Json(SearchResponse {
         items,
         next_page_token: next,
-    }))
+    })
+    .into_response())
 }
 
 #[cfg(test)]

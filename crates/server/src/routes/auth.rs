@@ -16,6 +16,7 @@ use axum::http::HeaderMap;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use open_drive_core::error::AppError;
+use open_drive_core::services::auth_service::AuthMethod;
 use open_drive_core::services::{Actor, RequestMeta};
 use open_drive_core::types::Id;
 
@@ -26,6 +27,11 @@ pub struct CurrentUser {
     pub id: String,
     /// Whether the caller is an admin.
     pub is_admin: bool,
+    /// How the caller authenticated (Phase 1, item 1.9): the CSRF
+    /// middleware only challenges cookie (`Session`) callers — a
+    /// Bearer JWT or API key is an explicit, non-ambient credential
+    /// and is never CSRF-checked.
+    pub method: AuthMethod,
 }
 
 impl CurrentUser {
@@ -100,6 +106,12 @@ pub fn request_meta(headers: &HeaderMap) -> RequestMeta {
 /// tests in `crates/server/tests/`; it is never mounted in production
 /// routing. (Kept here so the tests and the routes share the exact
 /// extension type.)
+///
+/// The simulated auth method comes from `x-test-auth-method`
+/// (`session` / `api_jwt` / `api_key`) and defaults to `api_jwt`: the
+/// header simulates an explicit Bearer caller, never an ambient
+/// cookie, so existing mutation tests (which model API clients) are
+/// not CSRF-challenged. CSRF tests opt into `session` explicitly.
 pub async fn test_auth_middleware(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -115,9 +127,19 @@ pub async fn test_auth_middleware(
             .get("x-test-admin")
             .and_then(|value| value.to_str().ok())
             == Some("true");
+        let method = match request
+            .headers()
+            .get("x-test-auth-method")
+            .and_then(|value| value.to_str().ok())
+        {
+            Some("session") => AuthMethod::Session,
+            Some("api_key") => AuthMethod::ApiKey,
+            _ => AuthMethod::ApiJwt,
+        };
         request.extensions_mut().insert(CurrentUser {
             id: user_id,
             is_admin,
+            method,
         });
     }
     next.run(request).await

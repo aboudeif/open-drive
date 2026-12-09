@@ -128,6 +128,14 @@ pub const PNG_LEVEL_MAX: u8 = 6;
 /// `PNG_OPTIMIZATION_MAXIMUM`, doc 02 FR-C4).
 pub const PNG_LEVEL_MAXIMUM: u8 = 4;
 
+/// Name of the double-submit CSRF cookie (Phase 1, item 1.9): the
+/// server sets it at login; the fetch layer reads it from
+/// `document.cookie` and echoes it in `CSRF_HEADER_NAME`.
+pub const CSRF_COOKIE_NAME: &str = "open_drive_csrf";
+
+/// Request header carrying the CSRF token (Phase 1, item 1.9).
+pub const CSRF_HEADER_NAME: &str = "X-CSRF-Token";
+
 /// localStorage key for the persisted UI locale (not user-facing copy).
 /// Only read on wasm32 (`i18n::stored_locale` / `set_locale`), so the
 /// definition is gated the same way as its import there.

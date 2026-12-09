@@ -25,7 +25,8 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, Request, RequestCredentials, RequestInit, Response};
 
 use crate::constants::{
-    API_BASE, MILLIS_PER_DAY, PAGE_SIZE_DEFAULT, THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX,
+    API_BASE, CSRF_COOKIE_NAME, CSRF_HEADER_NAME, MILLIS_PER_DAY, PAGE_SIZE_DEFAULT,
+    THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX,
 };
 use crate::format::date_to_epoch_ms;
 use crate::i18n::Locale;
@@ -55,6 +56,7 @@ impl ApiError {
             "validation_failed" => "error.validation_failed".to_string(),
             "payload_too_large" => "error.payload_too_large".to_string(),
             "rate_limited" => "error.rate_limited".to_string(),
+            "csrf_failed" => "error.csrf_failed".to_string(),
             "offset_mismatch" => "error.offset_mismatch".to_string(),
             "share_password_required" => "error.share_password_required".to_string(),
             "share_expired" => "error.share_expired".to_string(),
@@ -597,8 +599,35 @@ struct ErrorBody {
     message: Option<String>,
 }
 
+/// Read the CSRF token from `document.cookie` (Phase 1, item 1.9).
+/// `None` when the cookie is absent — anonymous, or a session created
+/// before CSRF landed (the next authenticated GET mints the cookie, so
+/// a missing token only ever delays the first mutation after login).
+/// The cookie lives on `HtmlDocument` in web-sys, not `Document`.
+pub fn csrf_token() -> Option<String> {
+    let document = web_sys::window()?.document()?;
+    let html_document: web_sys::HtmlDocument = document.dyn_into().ok()?;
+    let cookies = html_document.cookie().ok()?;
+    cookies.split(';').find_map(|part| {
+        let part = part.trim();
+        part.strip_prefix(&format!("{CSRF_COOKIE_NAME}="))
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Whether `method` is a state-changing HTTP method (CSRF-checked
+/// server-side for cookie-authenticated callers; safe methods never
+/// carry a token).
+fn is_mutating_method(method: &str) -> bool {
+    matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+}
+
 /// Raw request: returns `(status, body_text)`. `content_type` is omitted
 /// for `FormData` bodies so the browser sets the multipart boundary.
+/// State-changing requests carry the CSRF token from
+/// [`csrf_token`] (Phase 1, item 1.9) when one is present; safe
+/// methods and anonymous calls send no token header.
 async fn fetch_raw(
     method: &str,
     url: &str,
@@ -608,13 +637,20 @@ async fn fetch_raw(
     let opts = RequestInit::new();
     opts.set_method(method);
     opts.set_credentials(RequestCredentials::Include);
+    let headers = Headers::new().map_err(|_| ApiError::network())?;
     if let Some(content_type) = content_type {
-        let headers = Headers::new().map_err(|_| ApiError::network())?;
         headers
             .set("Content-Type", content_type)
             .map_err(|_| ApiError::network())?;
-        opts.set_headers(&headers);
     }
+    if is_mutating_method(method)
+        && let Some(token) = csrf_token()
+    {
+        headers
+            .set(CSRF_HEADER_NAME, &token)
+            .map_err(|_| ApiError::network())?;
+    }
+    opts.set_headers(&headers);
     if let Some(body) = body {
         opts.set_body(&body);
     }
@@ -673,6 +709,9 @@ pub async fn fetch_empty(method: &str, url: &str, json_body: Option<&str>) -> Re
 
 /// Raw `Response` (status + headers + text) for tus, which reads the
 /// `Upload-Offset` / `Location` headers instead of a JSON body.
+/// State-changing requests carry the CSRF token from [`csrf_token`]
+/// (Phase 1, item 1.9) when one is present, exactly like
+/// [`fetch_raw`]; safe methods send no token header.
 pub async fn fetch_response(
     method: &str,
     url: &str,
@@ -682,11 +721,17 @@ pub async fn fetch_response(
     let opts = RequestInit::new();
     opts.set_method(method);
     opts.set_credentials(RequestCredentials::Include);
-    if !headers.is_empty() {
+    let csrf = is_mutating_method(method).then(csrf_token).flatten();
+    if !headers.is_empty() || csrf.is_some() {
         let header_map = Headers::new().map_err(|_| ApiError::network())?;
         for (name, value) in headers {
             header_map
                 .set(name, value)
+                .map_err(|_| ApiError::network())?;
+        }
+        if let Some(token) = csrf {
+            header_map
+                .set(CSRF_HEADER_NAME, &token)
                 .map_err(|_| ApiError::network())?;
         }
         opts.set_headers(&header_map);

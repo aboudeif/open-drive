@@ -12,7 +12,7 @@
 import { expect, test } from '@playwright/test';
 import { writeFile } from 'node:fs/promises';
 import { loginAsNewUser } from './helpers/auth';
-import { loginViaApi, registerViaApi, uploadViaApi } from './helpers/api';
+import { csrfHeaders, loginViaApi, registerViaApi, uploadViaApi } from './helpers/api';
 
 const SMALL_UPLOAD_MAX_BYTES = 100 * 1024 * 1024;
 const TUS_TEST_SIZE_BYTES = 105 * 1024 * 1024;
@@ -40,6 +40,7 @@ test('tus upload resumes after a killed connection (API level)', async ({ reques
       'Tus-Resumable': '1.0.0',
       'Upload-Length': String(content.length),
       'Upload-Metadata': metadata,
+      ...(await csrfHeaders(request)),
     },
   });
   expect(created.status(), 'tus creation').toBe(201);
@@ -54,6 +55,7 @@ test('tus upload resumes after a killed connection (API level)', async ({ reques
       'Tus-Resumable': '1.0.0',
       'Upload-Offset': '0',
       'Content-Type': 'application/offset+octet-stream',
+      ...(await csrfHeaders(request)),
     },
     data: content.subarray(0, half),
   });
@@ -68,6 +70,7 @@ test('tus upload resumes after a killed connection (API level)', async ({ reques
       'Tus-Resumable': '1.0.0',
       'Upload-Offset': '0',
       'Content-Type': 'application/offset+octet-stream',
+      ...(await csrfHeaders(request)),
     },
     data: content.subarray(half),
   });
@@ -79,6 +82,7 @@ test('tus upload resumes after a killed connection (API level)', async ({ reques
       'Tus-Resumable': '1.0.0',
       'Upload-Offset': String(half),
       'Content-Type': 'application/offset+octet-stream',
+      ...(await csrfHeaders(request)),
     },
     data: content.subarray(half),
   });

@@ -446,6 +446,16 @@ pub const UPLOAD_CREATE_RATE_LIMIT_MAX: u32 = 60;
 /// Rate-limit window for upload creation, in seconds (NFR-S5).
 pub const UPLOAD_CREATE_RATE_LIMIT_WINDOW_SECS: u64 = 60 * 60;
 
+/// Maximum searches per user per window (Phase 1, item 1.10; doc 10
+/// §9). Implementation choice: 120 per minute — generous for
+/// interactive use (the search box debounces to ~300 ms, so a
+/// sustained typist fires far below this), low enough to blunt abuse
+/// of the FTS endpoint.
+pub const SEARCH_RATE_LIMIT_MAX_ATTEMPTS: u32 = 120;
+
+/// Rate-limit window for searches, in seconds (Phase 1, item 1.10).
+pub const SEARCH_RATE_LIMIT_WINDOW_SECS: u64 = 60;
+
 /// Random share-token length in bytes (FR-S2; hex-encoded on the wire).
 pub const SHARE_TOKEN_BYTES: usize = 32;
 
@@ -461,6 +471,24 @@ pub const PASSWORD_SALT_BYTES: usize = 16;
 /// Name of the session cookie (FR-A2). The cookie holds only the raw
 /// random session token; only its SHA-256 hash is stored server-side.
 pub const SESSION_COOKIE_NAME: &str = "open_drive_session";
+
+/// Name of the double-submit CSRF cookie (Phase 1, item 1.9; doc 10
+/// §9). The cookie is readable by the frontend (NOT `HttpOnly` — the
+/// fetch layer reads it and echoes it in the `CSRF_HEADER_NAME`
+/// header); the value is a random token, never a secret. Set at login
+/// / registration and refreshed by the CSRF middleware whenever a
+/// cookie-authenticated request arrives without one.
+pub const CSRF_COOKIE_NAME: &str = "open_drive_csrf";
+
+/// Name of the request header carrying the CSRF token (Phase 1, item
+/// 1.9). On a cookie-authenticated state-changing request the value
+/// must equal the `CSRF_COOKIE_NAME` cookie; Bearer / API-key
+/// authenticated requests never send it.
+pub const CSRF_HEADER_NAME: &str = "x-csrf-token";
+
+/// Random CSRF-token length in bytes (Phase 1, item 1.9). The
+/// hex-encoded token on the wire is twice this long.
+pub const CSRF_TOKEN_BYTES: usize = 32;
 
 /// Lifetime in seconds of a login API JWT (Bearer token issued at
 /// login, `kind = "api"`). Implementation choice: 1 hour — short

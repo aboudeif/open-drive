@@ -158,6 +158,11 @@ pub async fn seed_fixture(db: &Db) {
 /// One HTTP call against the test app. `user` is `(user_id, is_admin)`;
 /// `None` means unauthenticated. Returns status + parsed JSON body
 /// (or `Value::Null` for an empty body).
+///
+/// Shared harness: some suites use [`call_raw`] (headers/status)
+/// instead, so this helper carries the same `#[allow(dead_code)]` as
+/// the other subset-used helpers below.
+#[allow(dead_code)]
 pub async fn call(
     app: &Router,
     method: Method,

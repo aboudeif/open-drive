@@ -127,6 +127,7 @@ pub async fn auth_middleware(
         request.extensions_mut().insert(CurrentUser {
             id: context.user_id,
             is_admin: context.is_admin,
+            method: context.method,
         });
     }
     next.run(request).await
@@ -243,8 +244,9 @@ fn user_agent(headers: &HeaderMap) -> Option<String> {
 /// Whether the session cookie must carry the `Secure` attribute: only
 /// when the configured public URL uses `https` (the literal below is
 /// the URL-scheme check, the same pattern foundation `db.rs` uses for
-/// the `sqlite://` scheme — not an environment value).
-fn cookie_secure(state: &AppState) -> bool {
+/// the `sqlite://` scheme — not an environment value). Shared with
+/// the CSRF cookie builder in `routes::csrf`.
+pub(crate) fn cookie_secure(state: &AppState) -> bool {
     state.config.public_url.starts_with("https://")
 }
 
@@ -304,9 +306,12 @@ fn clear_session_cookie(state: &AppState) -> AppResult<HeaderValue> {
     HeaderValue::from_str(&cookie).map_err(|_| AppError::Internal)
 }
 
-/// Attach a `Set-Cookie` header to a response header map.
+/// Attach a `Set-Cookie` header to a response header map. Appends
+/// (never inserts): login/register set two cookies (session + CSRF)
+/// and logout clears both, so a second value must not replace the
+/// first.
 fn with_cookie(headers: &mut HeaderMap, cookie: HeaderValue) {
-    headers.insert(header::SET_COOKIE, cookie);
+    headers.append(header::SET_COOKIE, cookie);
 }
 
 /// Resolve the caller from the request headers (cookie, then Bearer,
@@ -344,7 +349,10 @@ async fn current_session_id(state: &AppState, headers: &HeaderMap) -> Option<Str
         .map(|(_user_id, session_id)| session_id)
 }
 
-/// A JSON body for an auth response, with the session cookie attached.
+/// A JSON body for an auth response, with the session cookie and the
+/// CSRF cookie attached (Phase 1, item 1.9: the double-submit token
+/// is minted at login/registration, so the browser holds it before
+/// its first mutation).
 fn auth_response(
     state: &AppState,
     status: StatusCode,
@@ -356,6 +364,10 @@ fn auth_response(
     with_cookie(
         &mut headers,
         set_session_cookie(state, session_token, state.config.session_expiry_secs)?,
+    );
+    with_cookie(
+        &mut headers,
+        crate::routes::csrf::set_csrf_cookie(state, &crate::routes::csrf::generate_csrf_token())?,
     );
     let body = AuthResponse {
         user,
@@ -428,6 +440,10 @@ async fn logout(
         .await?;
     let mut response_headers = HeaderMap::new();
     with_cookie(&mut response_headers, clear_session_cookie(&state)?);
+    with_cookie(
+        &mut response_headers,
+        crate::routes::csrf::clear_csrf_cookie(&state)?,
+    );
     Ok((StatusCode::NO_CONTENT, response_headers))
 }
 

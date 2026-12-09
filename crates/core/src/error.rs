@@ -46,6 +46,13 @@ pub enum AppError {
     #[error("rate_limited")]
     RateLimited,
 
+    /// A cookie-authenticated state-changing request arrived without
+    /// a valid CSRF token (403, Phase 1 item 1.9). The code is stable;
+    /// no detail is leaked (a token mismatch and a missing token are
+    /// indistinguishable to the caller).
+    #[error("csrf_failed")]
+    CsrfFailed,
+
     /// An unexpected internal failure (500). The cause is logged
     /// server-side with `tracing`; the client only sees the code.
     #[error("internal")]
@@ -73,6 +80,7 @@ impl AppError {
             Self::PayloadTooLarge => "payload_too_large",
             Self::OffsetMismatch => "offset_mismatch",
             Self::RateLimited => "rate_limited",
+            Self::CsrfFailed => "csrf_failed",
             Self::Internal => "internal",
             Self::Unavailable => "unavailable",
         }
@@ -89,6 +97,7 @@ impl AppError {
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::OffsetMismatch => StatusCode::CONFLICT,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::CsrfFailed => StatusCode::FORBIDDEN,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -183,6 +192,8 @@ mod tests {
             AppError::RateLimited.status_code(),
             StatusCode::TOO_MANY_REQUESTS
         );
+        assert_eq!(AppError::CsrfFailed.status_code(), StatusCode::FORBIDDEN);
+        assert_eq!(AppError::CsrfFailed.code(), "csrf_failed");
         assert_eq!(
             AppError::Internal.status_code(),
             StatusCode::INTERNAL_SERVER_ERROR

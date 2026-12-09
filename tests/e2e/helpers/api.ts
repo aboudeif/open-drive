@@ -50,6 +50,24 @@ export interface UploadedFile {
   name: string;
 }
 
+/** CSRF cookie/header names (must match `CSRF_COOKIE_NAME` /
+ * `CSRF_HEADER_NAME` in `crates/core/src/config.rs`). */
+const CSRF_COOKIE_NAME = 'open_drive_csrf';
+const CSRF_HEADER_NAME = 'X-CSRF-Token';
+
+/** Read the CSRF token the server set at login/register from this
+ * request context's cookies (Phase 1, item 1.9: cookie-authenticated
+ * mutations must send `X-CSRF-Token` matching the `open_drive_csrf`
+ * cookie). Returns `{}` when no token is present — unauthenticated
+ * calls, which need no token. */
+export async function csrfHeaders(
+  request: APIRequestContext,
+): Promise<Record<string, string>> {
+  const state = await request.storageState();
+  const token = state.cookies.find((c) => c.name === CSRF_COOKIE_NAME)?.value;
+  return token ? { [CSRF_HEADER_NAME]: token } : {};
+}
+
 /** Small-file multipart upload via the API. Returns the file id. */
 export async function uploadViaApi(
   request: APIRequestContext,
@@ -58,6 +76,7 @@ export async function uploadViaApi(
   mimeType = 'text/plain',
 ): Promise<UploadedFile> {
   const response = await request.post('/v1/files', {
+    headers: await csrfHeaders(request),
     multipart: {
       file: { name, mimeType, buffer: content },
     },
@@ -75,6 +94,7 @@ export async function createShareViaApi(
   extra: Record<string, unknown> = {},
 ): Promise<{ token: string; id: string }> {
   const response = await request.post('/v1/shares', {
+    headers: await csrfHeaders(request),
     data: { file_id: fileId, role, hide_download: false, ...extra },
   });
   expect(response.ok(), `share failed: ${response.status()} ${await response.text()}`).toBeTruthy();

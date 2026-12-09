@@ -57,9 +57,9 @@ use crate::state::AppState;
 /// Methods the preflight response allows (the API's method set).
 const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, HEAD, DELETE, OPTIONS";
 
-/// Request headers the preflight response allows: auth, tus, and the
-/// idempotency header.
-const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-API-Key, Upload-Length, Upload-Offset, Upload-Metadata, Tus-Resumable, Idempotency-Key";
+/// Request headers the preflight response allows: auth, tus, the
+/// CSRF token header (Phase 1, item 1.9), and the idempotency header.
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-API-Key, X-CSRF-Token, Upload-Length, Upload-Offset, Upload-Metadata, Tus-Resumable, Idempotency-Key";
 
 /// Path prefix of the share-preview embed, which sets its own CSP
 /// `frame-ancestors` value (see the module docs) instead of the app default.

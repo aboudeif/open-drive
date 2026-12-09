@@ -384,6 +384,103 @@ frontend startup-load of the server locale/theme (the
 frontend-switch batch's job), CSRF (1.9), rate limits (1.10), dedup
 (1.14).
 
+## Phase 1 Batch 3 — CSRF protection + upload/search rate limits (2026-12-09)
+
+Item 1.9 — CSRF protection for cookie-authenticated mutations
+(double-submit cookie; `crates/server/src/routes/csrf.rs`, constants
+in `crates/core/src/config.rs`: `CSRF_COOKIE_NAME =
+"open_drive_csrf"`, `CSRF_HEADER_NAME = "x-csrf-token"`,
+`CSRF_TOKEN_BYTES = 32`, hex-encoded to 64 chars). The token is
+random, not a secret, and never logged. Rules: safe methods
+(GET/HEAD/OPTIONS) are never challenged; unauthenticated requests
+pass through (the handler answers 401 itself); Bearer API-JWT /
+API-key callers are never challenged (they are not ambient
+credentials); a session caller that also presents an `Authorization:
+Bearer …` or non-empty `X-API-Key` header is exempt too (the header
+proves the caller is not a confused deputy — a cross-site page
+cannot set those headers without a CORS preflight the server would
+refuse). Only a cookie-authenticated mutation with no explicit
+credential must send `X-CSRF-Token` equal to the `open_drive_csrf`
+cookie. Missing/invalid/mismatched token → 403 `csrf_failed`, the
+message is the code itself (missing vs wrong is
+indistinguishable). The middleware mints a fresh CSRF cookie on the
+response when a cookie-authenticated request arrives without a
+well-formed cookie — on safe methods (healing sessions created
+before CSRF landed, e.g. app startup `GET /v1/users/me`) and on the
+403 itself, so the client can read it and retry. Cookie: `Path=/`,
+`SameSite=Lax`, `Max-Age` = session expiry, `Secure` only when the
+public URL is `https`, deliberately NOT `HttpOnly` (the frontend
+must read it). Login/register set the CSRF cookie alongside the
+session cookie; logout clears both. `X-CSRF-Token` was added to the
+CORS allow headers. The layer sits on both the `/v1` and `/api/v1`
+nests, outside the envelope middleware, so a CSRF rejection under
+`/api/v1` is enveloped as `{error: {code: "csrf_failed", …}}`.
+`CurrentUser` gained a `method: AuthMethod` field so the middleware
+knows which credential authenticated the caller; the test-only auth
+middleware reads `x-test-auth-method` (`session` / `api_jwt` /
+`api_key`, default `api_jwt`), so existing mutation tests modelling
+API clients are not CSRF-challenged. Frontend:
+`crates/frontend/src/api.rs` reads the cookie and auto-adds the
+header on mutating calls in both fetch choke points (`fetch_raw`
+and `fetch_response`, so the tus client is covered too);
+`error.csrf_failed` was added to all 9 locales (266 keys each).
+E2E: `tests/e2e/helpers/api.ts` gained `csrfHeaders(request)`
+(reads the cookie from the Playwright storage state), used by
+`uploadViaApi` and `createShareViaApi`; `sdk.spec.ts` and
+`upload.spec.ts` pass it on their cookie-authenticated mutations
+(the SDK's upload-JWT calls are exempt, unchanged).
+
+Item 1.10 — upload-create and search rate limits, enforced
+per user. Upload creation: the already-defined constants
+`UPLOAD_CREATE_RATE_LIMIT_MAX = 60`,
+`UPLOAD_CREATE_RATE_LIMIT_WINDOW_SECS = 3600` (60/hour) are now
+enforced; search: new constants
+`SEARCH_RATE_LIMIT_MAX_ATTEMPTS = 120`,
+`SEARCH_RATE_LIMIT_WINDOW_SECS = 60` (120/minute — generous for
+interactive use, the search box debounces ~300 ms, yet low enough
+to blunt FTS abuse). Enforcement is handler-level, on a separate
+`AppState.api_rate_limiter` (`RateLimiter::try_acquire` is atomic
+check+record under one lock, so concurrent requests cannot both
+slip through the last slot; `retry_after_secs` reports the ceiling
+of the wait until the oldest attempt leaves the window): tus
+creation (`POST /v1/uploads` and `/api/v1/uploads`), multipart
+upload (`POST /v1/files`, `POST /api/v1/files`) — folder creation
+does NOT count, anonymous share file-drop does NOT count — and
+`GET /v1/search`, `GET /api/v1/search`, checked before any FTS
+work. The key is the user id (`upload_create:{user_id}` /
+`search:{user_id}`), so an upload-JWT creation counts toward the
+same budget as the session/API-key caller of the same user, and
+login/register budgets (the separate `auth_rate_limiter`) never
+interfere. A request over budget → 429 `rate_limited` with a
+`Retry-After` header (≥ 1 second); the budget is per request, not
+per success, so a request failing validation still consumes it.
+E2E suites were not changed for the limits: each e2e test registers
+a fresh user, so per-user budgets are separate, and no suite comes
+near 60 uploads or 120 searches per user.
+
+Covered by `crates/server/tests/csrf_api.rs` (8 tests): cookie
+mutation without token → 403 `csrf_failed`; matching token → 201;
+mismatch / header-only / cookie-only → 403; safe GET needs no token
+and mints a 64-hex cookie that then works for a mutation; Bearer
+mutation without token → 201; explicit `X-API-Key` exempts a
+session caller; `/api/v1/folders` without token → enveloped 403
+`{error: {code: "csrf_failed"}}` with `request_id`; and a
+real-auth end-to-end (no test middleware): register sets both
+cookies, cookie mutation without token → 403, with token → 201,
+Bearer + cookie without token → 201, logout clears both cookies.
+Covered by `crates/server/tests/rate_limit_api.rs` (4 tests): tus
+creation 60× 201 then 61st → 429 `rate_limited` + `Retry-After`
+≥ 1, other user still 201; multipart 60× 201 then 61st → 429 +
+`Retry-After`; search 120× 200 then 121st → 429 + `Retry-After`
+≥ 1, other user still 200; upload-JWT creation counts toward the
+same user budget (budget spent as the session caller, then a JWT
+creation → 429).
+
+Handoff: `/api/v1/auth/session`, `/api/v1/auth/login` and
+`/api/v1/auth/register` still return the legacy `UserProfile` with
+the opaque settings blob (only `/me` was typed in Batch 2) — the
+frontend-switch batch must handle that.
+
 Unmatched `/api/v1/*` paths now answer 404
 `{error: {code: "not_found", …}}` (enveloped) from a fallback on
 the `/api/v1` router, instead of falling through to the SPA

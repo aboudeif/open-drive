@@ -53,6 +53,7 @@ use open_drive_core::services::tus::{
 
 use super::auth::{CurrentUser, request_meta};
 use super::auth_api::BEARER_SCHEME_PREFIX;
+use crate::routes::rate_limit::{check_upload_create, rate_limited_response};
 
 /// tus checksum-extension status for a chunk checksum mismatch (460).
 /// Not a standard HTTP status; the tus checksum extension defines it.
@@ -240,6 +241,17 @@ async fn create_handler(
         Ok(caller) => caller,
         Err(err) => return tus_error_response(err),
     };
+    // Upload-create rate limit (Phase 1, item 1.10: 60/hour per user).
+    // Checked after the caller resolves so the key is the user id
+    // whatever credential minted the upload — session, API JWT, API
+    // key, or a minted upload JWT. A limited creation is 429 with
+    // `Retry-After` (and the tus headers, like every tus response).
+    if let Some(retry_after) = check_upload_create(&state, &caller.actor.user_id) {
+        let mut response = rate_limited_response(retry_after);
+        set_header(response.headers_mut(), "tus-resumable", TUS_VERSION);
+        set_header(response.headers_mut(), "tus-version", TUS_VERSION);
+        return response;
+    }
     // An upload JWT binds the upload to one folder (FR-E4): a
     // `?folder_id=` that disagrees with the binding is rejected; with
     // no query parameter the binding is the folder. Without a token

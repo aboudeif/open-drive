@@ -665,37 +665,47 @@ pub struct CreateFolderRequest {
 /// is a small-file upload; JSON is a folder creation. Multipart is the
 /// only path that accepts file bytes, and it streams them to a staging
 /// file (never into RAM, NFR-P2); files larger than the configured small
-/// cap must use tus (413 from the streaming cap below).
+/// cap must use tus (413 from the streaming cap below). Multipart
+/// uploads count against the per-user upload-create rate limit (Phase
+/// 1, item 1.10: 60/hour); folder creation does not.
 async fn create_handler(
     State(state): State<AppState>,
     user: CurrentUser,
     headers: HeaderMap,
     request: Request,
-) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+) -> AppResult<Response> {
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
     if content_type.starts_with("multipart/form-data") {
+        if let Some(retry_after) = crate::routes::rate_limit::check_upload_create(&state, &user.id)
+        {
+            return Ok(crate::routes::rate_limit::rate_limited_response(
+                retry_after,
+            ));
+        }
         let file = upload_multipart(&state, &user, headers, request).await?;
-        return Ok((StatusCode::CREATED, Json(serde_json::to_value(file)?)));
+        return Ok((StatusCode::CREATED, Json(serde_json::to_value(file)?)).into_response());
     }
     let Json(req) = axum::Json::<CreateFolderRequest>::from_request(request, &state)
         .await
         .map_err(|_| AppError::validation_failed("file.invalid_create"))?;
-    create_folder_inner(&state, &user, &headers, req).await
+    let (status, body) = create_folder_inner(&state, &user, &headers, req).await?;
+    Ok((status, body).into_response())
 }
 
 /// `POST /api/v1/files` — multipart small-file upload ONLY. The folder
 /// payload that `POST /v1/files` also accepts moved to
 /// `POST /api/v1/folders`; a JSON body here is a validation failure,
-/// not a folder.
+/// not a folder. Multipart uploads count against the per-user
+/// upload-create rate limit (Phase 1, item 1.10: 60/hour).
 pub(crate) async fn upload_multipart_handler(
     State(state): State<AppState>,
     user: CurrentUser,
     headers: HeaderMap,
     request: Request,
-) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+) -> AppResult<Response> {
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -703,8 +713,13 @@ pub(crate) async fn upload_multipart_handler(
     if !content_type.starts_with("multipart/form-data") {
         return Err(AppError::validation_failed("upload.invalid_multipart"));
     }
+    if let Some(retry_after) = crate::routes::rate_limit::check_upload_create(&state, &user.id) {
+        return Ok(crate::routes::rate_limit::rate_limited_response(
+            retry_after,
+        ));
+    }
     let file = upload_multipart(&state, &user, headers, request).await?;
-    Ok((StatusCode::CREATED, Json(serde_json::to_value(file)?)))
+    Ok((StatusCode::CREATED, Json(serde_json::to_value(file)?)).into_response())
 }
 
 /// `POST /api/v1/folders` — dedicated folder creation, split out from

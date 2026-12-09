@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::{Method, Request, StatusCode};
+use axum::http::{HeaderMap, Method, Request, StatusCode};
 use common::{call, call_raw, seed_file, seed_fixture};
 use open_drive::app::build_router;
 use open_drive::routes::auth::test_auth_middleware;
@@ -583,10 +583,46 @@ async fn api_v1_tus_location_uses_api_prefix() {
     );
 }
 
+/// A registered user's credentials as a browser would hold them:
+/// the combined `Cookie` header value (session + CSRF cookies) and
+/// the CSRF token to send as `X-CSRF-Token` on mutations (Phase 1,
+/// item 1.9: a cookie-authenticated mutation without the token is
+/// 403 `csrf_failed`, so session tests must behave like the real
+/// frontend and send it).
+struct SessionAuth {
+    cookie: String,
+    csrf_token: String,
+}
+
+/// Build a [`SessionAuth`] from a register/login response's
+/// `Set-Cookie` headers (one per cookie).
+fn session_auth_from_headers(headers: &HeaderMap) -> SessionAuth {
+    let mut session_pair = None;
+    let mut csrf_pair = None;
+    for value in headers.get_all("set-cookie") {
+        let value = value.to_str().expect("Set-Cookie must be ASCII");
+        let pair = value.split(';').next().expect("cookie pair");
+        if pair.starts_with("open_drive_session=") {
+            session_pair = Some(pair.to_string());
+        } else if pair.starts_with("open_drive_csrf=") {
+            csrf_pair = Some(pair.to_string());
+        }
+    }
+    let session_pair = session_pair.expect("register must set a session cookie");
+    let csrf_pair = csrf_pair.expect("register must set a CSRF cookie");
+    let csrf_token = csrf_pair
+        .strip_prefix("open_drive_csrf=")
+        .expect("csrf pair prefix")
+        .to_string();
+    SessionAuth {
+        cookie: format!("{session_pair}; {csrf_pair}"),
+        csrf_token,
+    }
+}
+
 /// Register a fresh user through the real `/api/v1/auth/register`
-/// flow and return the session cookie pair
-/// (`open_drive_session=…`, without attributes) for later calls.
-async fn register_session_cookie(app: &Router, email: &str) -> String {
+/// flow and return their [`SessionAuth`] for later calls.
+async fn register_session_cookie(app: &Router, email: &str) -> SessionAuth {
     let (status, headers, bytes) = call_raw(
         app,
         Method::POST,
@@ -606,16 +642,7 @@ async fn register_session_cookie(app: &Router, email: &str) -> String {
         "{}",
         String::from_utf8_lossy(&bytes)
     );
-    let set_cookie = headers
-        .get("set-cookie")
-        .and_then(|value| value.to_str().ok())
-        .expect("register must set a session cookie")
-        .to_string();
-    set_cookie
-        .split(';')
-        .next()
-        .expect("cookie pair")
-        .to_string()
+    session_auth_from_headers(&headers)
 }
 
 #[tokio::test]
@@ -961,7 +988,7 @@ async fn api_v1_trash_routes_and_v1_flag_forms() {
 async fn api_v1_me_and_session() {
     let app = test_app().await;
     seed_fixture(&app.db).await;
-    let cookie = register_session_cookie(&app.app, "me@example.com").await;
+    let session = register_session_cookie(&app.app, "me@example.com").await;
 
     // GET /me returns the typed profile: locale/theme as typed fields,
     // no opaque settings blob (Phase 1, item 1.2).
@@ -971,7 +998,10 @@ async fn api_v1_me_and_session() {
         "/api/v1/me",
         None,
         None,
-        &[("cookie", &cookie)],
+        &[
+            ("cookie", session.cookie.as_str()),
+            ("x-csrf-token", session.csrf_token.as_str()),
+        ],
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -990,7 +1020,10 @@ async fn api_v1_me_and_session() {
         "/api/v1/me",
         None,
         Some(json!({ "display_name": "Renamed Owner" })),
-        &[("cookie", &cookie)],
+        &[
+            ("cookie", session.cookie.as_str()),
+            ("x-csrf-token", session.csrf_token.as_str()),
+        ],
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -1004,7 +1037,10 @@ async fn api_v1_me_and_session() {
         "/api/v1/auth/session",
         None,
         None,
-        &[("cookie", &cookie)],
+        &[
+            ("cookie", session.cookie.as_str()),
+            ("x-csrf-token", session.csrf_token.as_str()),
+        ],
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -1024,7 +1060,10 @@ async fn api_v1_me_and_session() {
         "/api/v1/users/me",
         None,
         None,
-        &[("cookie", &cookie)],
+        &[
+            ("cookie", session.cookie.as_str()),
+            ("x-csrf-token", session.csrf_token.as_str()),
+        ],
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -1038,7 +1077,10 @@ async fn api_v1_me_and_session() {
         "/v1/users/me",
         None,
         None,
-        &[("cookie", &cookie)],
+        &[
+            ("cookie", session.cookie.as_str()),
+            ("x-csrf-token", session.csrf_token.as_str()),
+        ],
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -1101,17 +1143,28 @@ async fn api_v1_download_alias_forces_attachment() {
 
 /// One authenticated JSON call with a session cookie (the `call`
 /// helper only supports the test-user headers, which the account
-/// endpoints do not accept — they need a real session). Returns the
-/// status plus the parsed body.
+/// endpoints do not accept — they need a real session). Sends the
+/// CSRF token on every call, like the frontend fetch layer; it is
+/// ignored on safe methods. Returns the status plus the parsed body.
 async fn call_cookie(
     app: &Router,
     method: Method,
     uri: &str,
-    cookie: &str,
+    session: &SessionAuth,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let (status, _headers, bytes) =
-        call_raw(app, method, uri, None, body, &[("cookie", cookie)]).await;
+    let (status, _headers, bytes) = call_raw(
+        app,
+        method,
+        uri,
+        None,
+        body,
+        &[
+            ("cookie", session.cookie.as_str()),
+            ("x-csrf-token", session.csrf_token.as_str()),
+        ],
+    )
+    .await;
     let value = if bytes.is_empty() {
         Value::Null
     } else {
@@ -1121,10 +1174,10 @@ async fn call_cookie(
 }
 
 /// Register a fresh user through the real `/api/v1/auth/register`
-/// flow and return the session cookie pair plus the user's id (the
+/// flow and return their [`SessionAuth`] plus the user's id (the
 /// multipart upload helper authenticates by test-user id, so storage
 /// tests need the real id to upload as the registered user).
-async fn register_user(app: &Router, email: &str) -> (String, String) {
+async fn register_user(app: &Router, email: &str) -> (SessionAuth, String) {
     let (status, headers, bytes) = call_raw(
         app,
         Method::POST,
@@ -1149,15 +1202,7 @@ async fn register_user(app: &Router, email: &str) -> (String, String) {
         .as_str()
         .expect("register must return a user id")
         .to_string();
-    let cookie = headers
-        .get("set-cookie")
-        .and_then(|value| value.to_str().ok())
-        .expect("register must set a session cookie")
-        .split(';')
-        .next()
-        .expect("cookie pair")
-        .to_string();
-    (cookie, user_id)
+    (session_auth_from_headers(&headers), user_id)
 }
 /// Assert a 422 whose enveloped `error.details.detail` names the field.
 fn assert_field_error(body: &Value, detail: &str) {
@@ -1169,11 +1214,11 @@ fn assert_field_error(body: &Value, detail: &str) {
 async fn api_v1_settings_typed_get_patch_and_validation() {
     let app = test_app().await;
     seed_fixture(&app.db).await;
-    let cookie = register_session_cookie(&app.app, "settings@example.com").await;
+    let session = register_session_cookie(&app.app, "settings@example.com").await;
 
     // Defaults for a new user: English, light theme, balanced preset.
     let (status, body) =
-        call_cookie(&app.app, Method::GET, "/api/v1/settings", &cookie, None).await;
+        call_cookie(&app.app, Method::GET, "/api/v1/settings", &session, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["settings"]["locale"], "en");
     assert_eq!(body["data"]["settings"]["theme"], "light");
@@ -1184,7 +1229,7 @@ async fn api_v1_settings_typed_get_patch_and_validation() {
         &app.app,
         Method::PATCH,
         "/api/v1/settings",
-        &cookie,
+        &session,
         Some(json!({ "locale": "ar", "theme": "dark" })),
     )
     .await;
@@ -1193,7 +1238,7 @@ async fn api_v1_settings_typed_get_patch_and_validation() {
     assert_eq!(body["data"]["settings"]["theme"], "dark");
     assert_eq!(body["data"]["settings"]["compression_preset"], "balanced");
     let (status, body) =
-        call_cookie(&app.app, Method::GET, "/api/v1/settings", &cookie, None).await;
+        call_cookie(&app.app, Method::GET, "/api/v1/settings", &session, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["settings"]["locale"], "ar");
     assert_eq!(body["data"]["settings"]["theme"], "dark");
@@ -1213,7 +1258,7 @@ async fn api_v1_settings_typed_get_patch_and_validation() {
             &app.app,
             Method::PATCH,
             "/api/v1/settings",
-            &cookie,
+            &session,
             Some(patch),
         )
         .await;
@@ -1221,7 +1266,7 @@ async fn api_v1_settings_typed_get_patch_and_validation() {
         assert_field_error(&body, detail);
     }
     let (status, body) =
-        call_cookie(&app.app, Method::GET, "/api/v1/settings", &cookie, None).await;
+        call_cookie(&app.app, Method::GET, "/api/v1/settings", &session, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["settings"]["locale"], "ar");
     assert_eq!(body["data"]["settings"]["theme"], "dark");
@@ -1231,7 +1276,7 @@ async fn api_v1_settings_typed_get_patch_and_validation() {
         &app.app,
         Method::PATCH,
         "/api/v1/settings",
-        &cookie,
+        &session,
         Some(json!({ "keep_original": false })),
     )
     .await;
@@ -1247,14 +1292,14 @@ async fn api_v1_settings_typed_get_patch_and_validation() {
 async fn api_v1_me_typed_patch_and_keep_original_rejected() {
     let app = test_app().await;
     seed_fixture(&app.db).await;
-    let cookie = register_session_cookie(&app.app, "metyped@example.com").await;
+    let session = register_session_cookie(&app.app, "metyped@example.com").await;
 
     // PATCH /me sets the typed locale/theme and returns no blob.
     let (status, body) = call_cookie(
         &app.app,
         Method::PATCH,
         "/api/v1/me",
-        &cookie,
+        &session,
         Some(json!({ "locale": "fr", "theme": "system" })),
     )
     .await;
@@ -1268,7 +1313,7 @@ async fn api_v1_me_typed_patch_and_keep_original_rejected() {
         &app.app,
         Method::PATCH,
         "/api/v1/me",
-        &cookie,
+        &session,
         Some(json!({ "keep_original": true })),
     )
     .await;
@@ -1282,7 +1327,10 @@ async fn api_v1_me_typed_patch_and_keep_original_rejected() {
         "/v1/users/me",
         None,
         None,
-        &[("cookie", &cookie)],
+        &[
+            ("cookie", session.cookie.as_str()),
+            ("x-csrf-token", session.csrf_token.as_str()),
+        ],
     )
     .await;
     assert_eq!(
@@ -1299,7 +1347,7 @@ async fn api_v1_me_typed_patch_and_keep_original_rejected() {
 async fn api_v1_compression_settings_get_put_and_png_level_regression() {
     let app = test_app().await;
     seed_fixture(&app.db).await;
-    let cookie = register_session_cookie(&app.app, "compression@example.com").await;
+    let session = register_session_cookie(&app.app, "compression@example.com").await;
 
     // Defaults are the balanced preset row: JPEG 85, PNG 2, strip on.
     // Compression is future-uploads-only, stated on the wire.
@@ -1307,7 +1355,7 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
         &app.app,
         Method::GET,
         "/api/v1/settings/compression",
-        &cookie,
+        &session,
         None,
     )
     .await;
@@ -1323,7 +1371,7 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
         &app.app,
         Method::PUT,
         "/api/v1/settings/compression",
-        &cookie,
+        &session,
         Some(json!({ "jpeg_quality": 90, "png_level": 6, "strip_metadata": false })),
     )
     .await;
@@ -1339,7 +1387,7 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
         &app.app,
         Method::PUT,
         "/api/v1/settings/compression",
-        &cookie,
+        &session,
         Some(json!({ "preset": "maximum" })),
     )
     .await;
@@ -1349,12 +1397,12 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
     assert_eq!(body["data"]["compression"]["png_level"], 6);
 
     // A fresh user switching to Maximum gets the preset-row values.
-    let cookie2 = register_session_cookie(&app.app, "compression2@example.com").await;
+    let session2 = register_session_cookie(&app.app, "compression2@example.com").await;
     let (status, body) = call_cookie(
         &app.app,
         Method::PUT,
         "/api/v1/settings/compression",
-        &cookie2,
+        &session2,
         Some(json!({ "preset": "maximum" })),
     )
     .await;
@@ -1388,7 +1436,7 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
             &app.app,
             Method::PUT,
             "/api/v1/settings/compression",
-            &cookie,
+            &session,
             Some(patch),
         )
         .await;
@@ -1401,7 +1449,7 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
         &app.app,
         Method::PUT,
         "/api/v1/settings/compression",
-        &cookie,
+        &session,
         Some(json!({ "keep_original": false })),
     )
     .await;
@@ -1427,7 +1475,7 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
             &app.app,
             Method::PATCH,
             "/v1/users/me",
-            &cookie,
+            &session,
             Some(patch),
         )
         .await;
@@ -1439,7 +1487,7 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
 async fn api_v1_storage_usage_is_used_only() {
     let app = test_app().await;
     seed_fixture(&app.db).await;
-    let (cookie, user_id) = register_user(&app.app, "storage@example.com").await;
+    let (session, user_id) = register_user(&app.app, "storage@example.com").await;
 
     // Empty drive: zero everywhere, a calculated_at timestamp, and no
     // quota / total / plan field anywhere in the shape.
@@ -1451,7 +1499,7 @@ async fn api_v1_storage_usage_is_used_only() {
         &app.app,
         Method::GET,
         "/api/v1/storage/usage",
-        &cookie,
+        &session,
         None,
     )
     .await;
@@ -1476,7 +1524,7 @@ async fn api_v1_storage_usage_is_used_only() {
         &app.app,
         Method::GET,
         "/api/v1/storage/usage",
-        &cookie,
+        &session,
         None,
     )
     .await;
@@ -1495,7 +1543,10 @@ async fn api_v1_storage_usage_is_used_only() {
         "/api/v1/users/me/quota",
         None,
         None,
-        &[("cookie", &cookie)],
+        &[
+            ("cookie", session.cookie.as_str()),
+            ("x-csrf-token", session.csrf_token.as_str()),
+        ],
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -1507,7 +1558,10 @@ async fn api_v1_storage_usage_is_used_only() {
         "/v1/users/me/quota",
         None,
         None,
-        &[("cookie", &cookie)],
+        &[
+            ("cookie", session.cookie.as_str()),
+            ("x-csrf-token", session.csrf_token.as_str()),
+        ],
     )
     .await;
     assert_eq!(

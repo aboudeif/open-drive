@@ -54,7 +54,14 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::routes::shares::routes(state.clone()))
         .merge(crate::routes::compression::routes(state.clone()))
         .merge(crate::routes::media::routes(state.clone()))
-        .merge(crate::routes::search::routes(state.clone()));
+        .merge(crate::routes::search::routes(state.clone()))
+        // CSRF protection (Phase 1, item 1.9) layers on both API
+        // mounts. It runs after the outer auth middleware (which
+        // inserts `CurrentUser`) and before the handlers.
+        .layer(from_fn_with_state(
+            state.clone(),
+            crate::routes::csrf::csrf_middleware,
+        ));
     let api_v1 = Router::new()
         .merge(crate::routes::auth_api::routes_api_v1(state.clone()))
         .merge(crate::routes::files::routes_api_v1(state.clone()))
@@ -73,9 +80,16 @@ pub fn build_router(state: AppState) -> Router {
         // the frontend's `index.html` or the `frontend_not_built`
         // placeholder. This is what makes the Batch 1.5 renames
         // provable — the old `/api/v1/files…` paths 404 instead of
-        // falling through. The fallback is registered BEFORE the layer
-        // so the envelope middleware wraps its response too.
+        // falling through. The fallback is registered BEFORE the
+        // layers so both middlewares wrap its response too. Layer
+        // order (last added runs first): the envelope runs before
+        // CSRF, so a CSRF rejection under `/api/v1` is enveloped
+        // (`{error: {code: "csrf_failed", …}}`).
         .fallback(api_v1_not_found)
+        .layer(from_fn_with_state(
+            state.clone(),
+            crate::routes::csrf::csrf_middleware,
+        ))
         .layer(from_fn(crate::routes::envelope::api_envelope));
     let mut router = Router::new()
         .route("/healthz", get(healthz))

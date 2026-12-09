@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { csrfHeaders } from './helpers/api';
 
 // SDK end-to-end tests (doc 04 §3.10, AC26).
 //
@@ -123,6 +124,7 @@ test('sdk end-to-end: mint token, upload via sdk, complete fires with file id', 
   expect(register.ok()).toBeTruthy();
 
   const keyResponse = await request.post('/v1/api-keys', {
+    headers: await csrfHeaders(request),
     data: { name: 'sdk-e2e', scopes: ['uploads:create'] },
   });
   expect(keyResponse.ok()).toBeTruthy();
@@ -131,6 +133,7 @@ test('sdk end-to-end: mint token, upload via sdk, complete fires with file id', 
 
   // A folder to bind the token to (minting requires a folder id).
   const folderResponse = await request.post('/v1/files', {
+    headers: await csrfHeaders(request),
     data: { kind: 'folder', name: 'sdk-target' },
   });
   expect(folderResponse.ok()).toBeTruthy();

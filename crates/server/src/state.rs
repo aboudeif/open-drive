@@ -26,6 +26,12 @@ pub struct AppState {
     /// NFR-S5). Keyed by client IP + endpoint (see
     /// `login_rate_limit_key` / `register_rate_limit_key`).
     pub auth_rate_limiter: RateLimiter,
+    /// Shared in-memory rate limiter for the per-user API limits
+    /// (Phase 1, item 1.10: upload creation, search). Keyed by user id
+    /// (see `upload_create_rate_limit_key` /
+    /// `search_rate_limit_key`). Separate from the auth limiter so
+    /// login/registration budgets and API budgets never interfere.
+    pub api_rate_limiter: RateLimiter,
 }
 
 impl AppState {
@@ -33,12 +39,14 @@ impl AppState {
     pub fn new(config: Arc<Config>, db: Db, blobs: LocalBlobStore) -> Self {
         let jobs = JobQueue::new(db.clone());
         let auth_rate_limiter = RateLimiter::new();
+        let api_rate_limiter = RateLimiter::new();
         Self {
             config,
             db,
             blobs,
             jobs,
             auth_rate_limiter,
+            api_rate_limiter,
         }
     }
 }
