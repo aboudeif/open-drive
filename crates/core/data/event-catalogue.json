@@ -38,6 +38,8 @@
       "file.deleted",
       "file.restored",
       "file.compressed",
+      "file.favorited",
+      "file.unfavorited",
       "file.version_restored"
     ],
     "organisation": [

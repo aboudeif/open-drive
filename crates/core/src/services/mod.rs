@@ -26,6 +26,7 @@ pub mod auth_service;
 pub mod comments;
 pub mod compression;
 pub mod extraction;
+pub mod favorites;
 pub mod files;
 pub mod job_handlers;
 pub mod media;

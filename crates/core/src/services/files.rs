@@ -240,7 +240,7 @@ impl ListItem {
 }
 
 #[derive(Debug, sqlx::FromRow)]
-struct FileRow {
+pub(crate) struct FileRow {
     id: String,
     folder_id: String,
     owner_id: String,
@@ -332,7 +332,7 @@ impl From<FolderRow> for FolderDto {
 /// Columns of `files` joined to the current version, for `SELECT`s that
 /// return a [`FileDto`]. Kept as one fragment so every query returns the
 /// same shape.
-const FILE_COLUMNS: &str = "f.id, f.folder_id, f.owner_id, f.name, \
+pub(crate) const FILE_COLUMNS: &str = "f.id, f.folder_id, f.owner_id, f.name, \
     f.detected_mime, f.extension_mime, f.category, f.mime_mismatch, \
     f.width, f.height, f.duration_secs, f.artist, f.album, f.title, \
     f.track_no, f.date_taken, f.has_gps, f.current_version_id, \

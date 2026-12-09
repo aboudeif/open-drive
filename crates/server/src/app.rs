@@ -28,8 +28,10 @@ use crate::state::AppState;
 pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .merge(crate::routes::auth_api::routes(state.clone()))
         .merge(crate::routes::files::routes(state.clone()))
+        .merge(crate::routes::favorites::routes(state.clone()))
         .merge(crate::routes::tus::routes(state.clone()))
         .merge(crate::routes::comments::routes(state.clone()))
         .merge(crate::routes::activity::routes(state.clone()))
@@ -77,6 +79,22 @@ pub fn build_router(state: AppState) -> Router {
 /// by orchestrators (Docker healthcheck, Caddy).
 async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, axum::Json(json!({ "status": "ok" })))
+}
+
+/// Readiness is deliberately small but checks the dependency needed by
+/// every authenticated product route: the database connection pool.
+async fn readyz(axum::extract::State(state): axum::extract::State<AppState>) -> impl IntoResponse {
+    match sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(state.db.pool())
+        .await
+    {
+        Ok(_) => (StatusCode::OK, axum::Json(json!({ "status": "ready" }))).into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({ "code": "unavailable" })),
+        )
+            .into_response(),
+    }
 }
 
 /// Fallback served at every path when the frontend has not been built

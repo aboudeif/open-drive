@@ -9,6 +9,7 @@ pub mod auth;
 pub mod auth_api;
 pub mod comments;
 pub mod compression;
+pub mod favorites;
 pub mod files;
 pub mod media;
 pub mod search;
