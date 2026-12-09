@@ -36,6 +36,9 @@ test('filtered views show only their category; Files shows everything as a grid'
   await expect(page.getByTestId('track-row').filter({ hasText: 'view-note.txt' })).toHaveCount(0);
 
   await page.goto('/videos');
+  // Videos defaults to the grid (redesign); the rows — and their
+  // category filter — live in the list view.
+  await page.getByRole('button', { name: 'List view' }).click();
   await expect(page.getByTestId('video-row').filter({ hasText: 'view-clip.mp4' })).toBeVisible();
   await expect(page.getByTestId('video-row').filter({ hasText: 'view-song.wav' })).toHaveCount(0);
 });
@@ -96,7 +99,7 @@ test('music seeks; unplayable format shows a download button', async ({ page }) 
 
   const song = page.getByTestId('track-row').filter({ hasText: 'seek-song.wav' });
   await song.getByTestId('track-play').click();
-  const audio = page.getByTestId('audio-element');
+  const audio = page.getByTestId('persistent-audio-element');
   await expect(audio).toBeVisible();
   await expect
     .poll(
@@ -114,7 +117,7 @@ test('music seeks; unplayable format shows a download button', async ({ page }) 
   const midi = page.getByTestId('track-row').filter({ hasText: 'unplayable.mid' });
   await expect(midi).toBeVisible();
   await expect(midi.getByTestId('music-download-fallback')).toBeVisible();
-  await expect(midi.getByTestId('audio-element')).toHaveCount(0);
+  await expect(midi.getByTestId('persistent-audio-element')).toHaveCount(0);
 });
 
 test('video view: unplayable format shows a download button', async ({ page }) => {
@@ -132,6 +135,9 @@ test('video view: unplayable format shows a download button', async ({ page }) =
     'video/x-msvideo',
   );
   await page.goto('/videos');
+  // Videos defaults to the grid (redesign); the row download fallback
+  // (FR-D5) lives in the list view.
+  await page.getByRole('button', { name: 'List view' }).click();
 
   const clip = page.getByTestId('video-row').filter({ hasText: 'unplayable.avi' });
   await expect(clip).toBeVisible();
