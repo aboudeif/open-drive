@@ -55,8 +55,8 @@
  * logged or included in an error message.
  */
 
-/** SDK version (matches the server's 0.1.0 MVP). */
-const SDK_VERSION = '0.1.0';
+/** SDK version (matches the server's 0.2.0). */
+const SDK_VERSION = '0.2.0';
 
 /** tus protocol version sent on every tus request. */
 const TUS_VERSION = '1.0.0';

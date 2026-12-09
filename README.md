@@ -7,7 +7,7 @@ upload, browse, organise and share files and folders, with compression
 of files and images during upload, comments, per-file activity history —
 plus a free desktop app to end file/photo chaos on desktop.
 
-> **Status: under development — MVP 0.1.0 in progress.** The foundation
+> **Status: under development — v0.2.0 in progress.** The foundation
 > (server skeleton, core library, migrations, CI) is in place. Auth,
 > files, sharing, comments, search and the web UI land stream by stream.
 

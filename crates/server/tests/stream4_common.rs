@@ -348,6 +348,17 @@ pub async fn thumbnail_via_api(
     common::call_raw(&app.app, axum::http::Method::GET, &uri, user, None, &[]).await
 }
 
+/// A minimal MP4: a 24-byte `ftyp` box with major brand `isom`,
+/// then padding. `infer` 0.16's `is_mp4` needs bytes 4..8 to be
+/// `ftyp` and bytes 8..12 to be a known brand (`isom` is one).
+pub fn mp4_bytes() -> Vec<u8> {
+    let mut bytes = vec![0u8; 64];
+    bytes[0..4].copy_from_slice(&24u32.to_be_bytes());
+    bytes[4..8].copy_from_slice(b"ftyp");
+    bytes[8..12].copy_from_slice(b"isom");
+    bytes
+}
+
 /// Bytes `infer` recognises as a ZIP archive (used for the
 /// `.jpg`-that-is-really-an-archive mime-mismatch case).
 pub fn zip_bytes() -> Vec<u8> {

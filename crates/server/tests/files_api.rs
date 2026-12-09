@@ -11,6 +11,7 @@
 //! here — that is an assembly issue, not a Stream 3 defect.
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -203,6 +204,44 @@ async fn call_multipart(
         serde_json::from_slice(&bytes).expect("response body must be JSON")
     };
     (status, value)
+}
+
+/// Minimal WAV bytes: a 44-byte RIFF header + 1 second of 8 kHz
+/// 16-bit mono silence. `infer` recognises the RIFF/WAVE magic as
+/// `audio/x-wav`, so the upload classifies as audio at once (the upload
+/// path sniffs the staging file synchronously).
+fn wav_bytes() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 8000;
+    const SAMPLES: usize = 8000;
+    let data_len = (SAMPLES * 2) as u32;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    bytes.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    bytes.extend_from_slice(&vec![0u8; data_len as usize]);
+    bytes
+}
+
+/// Minimal MP4 bytes: a 24-byte `ftyp` box with major brand `isom`,
+/// then padding. `infer` 0.16's `is_mp4` needs bytes 4..8 to be `ftyp`
+/// and bytes 8..12 to be a known brand (`isom` is one), so the upload
+/// classifies as video at once.
+fn mp4_bytes() -> Vec<u8> {
+    let mut bytes = vec![0u8; 64];
+    bytes[0..4].copy_from_slice(&24u32.to_be_bytes());
+    bytes[4..8].copy_from_slice(b"ftyp");
+    bytes[8..12].copy_from_slice(b"isom");
+    bytes
 }
 
 #[tokio::test]
@@ -605,5 +644,285 @@ async fn trash_restore_permanent_delete_keeps_activity() {
         .await
         .expect("refcount");
     assert_eq!(ref_count, 0);
+    let _ = std::fs::remove_dir_all(&app.dir);
+}
+
+#[tokio::test]
+async fn category_filter_excludes_folders_from_music_view() {
+    let app = test_app().await;
+    seed_user(&app.db, OWNER_ID).await;
+    // An empty folder whose name looks like a music file: the exact
+    // shape that leaked into the Music view (2026-12-09).
+    let (status, folder) = call_json(
+        &app.app,
+        Method::POST,
+        "/v1/files",
+        Some(OWNER_ID),
+        Some(json!({"kind": "folder", "name": "song.mp3"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let folder_id = folder["id"].as_str().expect("folder id").to_string();
+    // A real audio file and a non-audio file at the same level.
+    let wav = wav_bytes();
+    let (status, _) = call_multipart(&app.app, "/v1/files", OWNER_ID, "song.wav", &wav, None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) =
+        call_multipart(&app.app, "/v1/files", OWNER_ID, "notes.txt", b"hello", None).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // The audio-filtered listing (what the Music page fetches) holds
+    // only audio files: no folder of any kind, and no non-audio file.
+    let (status, page) = call_json(
+        &app.app,
+        Method::GET,
+        "/v1/files?category=audio",
+        Some(OWNER_ID),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = page["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "only the audio file may be listed");
+    assert_eq!(items[0]["kind"].as_str(), Some("file"));
+    assert_eq!(items[0]["name"].as_str(), Some("song.wav"));
+    assert_eq!(items[0]["category"].as_str(), Some("audio"));
+    assert!(
+        items
+            .iter()
+            .all(|item| item["id"].as_str() != Some(folder_id.as_str())),
+        "the music-named folder must never appear in the music listing"
+    );
+
+    // The unfiltered listing is unchanged: the folder is still there.
+    let (status, page) = call_json(&app.app, Method::GET, "/v1/files", Some(OWNER_ID), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let items = page["items"].as_array().expect("items");
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"].as_str() == Some(folder_id.as_str())
+                && item["kind"].as_str() == Some("folder")),
+        "the folder must still appear in the unfiltered listing"
+    );
+    let _ = std::fs::remove_dir_all(&app.dir);
+}
+
+#[tokio::test]
+async fn video_listing_includes_video_and_music_listing_excludes_it() {
+    let app = test_app().await;
+    seed_user(&app.db, OWNER_ID).await;
+    let mp4 = mp4_bytes();
+    let (status, _) = call_multipart(&app.app, "/v1/files", OWNER_ID, "clip.mp4", &mp4, None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let wav = wav_bytes();
+    let (status, _) = call_multipart(&app.app, "/v1/files", OWNER_ID, "song.wav", &wav, None).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // The videos listing holds the video and nothing else.
+    let (status, page) = call_json(
+        &app.app,
+        Method::GET,
+        "/v1/files?category=video",
+        Some(OWNER_ID),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = page["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "only the video may be listed");
+    assert_eq!(items[0]["name"].as_str(), Some("clip.mp4"));
+    assert_eq!(items[0]["category"].as_str(), Some("video"));
+
+    // The music listing holds the audio file and never the video.
+    let (status, page) = call_json(
+        &app.app,
+        Method::GET,
+        "/v1/files?category=audio",
+        Some(OWNER_ID),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let items = page["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "only the audio file may be listed");
+    assert_eq!(items[0]["name"].as_str(), Some("song.wav"));
+    let _ = std::fs::remove_dir_all(&app.dir);
+}
+
+#[tokio::test]
+async fn folder_download_returns_zip_not_json() {
+    let app = test_app().await;
+    seed_user(&app.db, OWNER_ID).await;
+    seed_user(&app.db, OTHER_ID).await;
+    let (status, album) = call_json(
+        &app.app,
+        Method::POST,
+        "/v1/files",
+        Some(OWNER_ID),
+        Some(json!({"kind": "folder", "name": "Album"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let album_id = album["id"].as_str().expect("folder id").to_string();
+    let (status, live) = call_json(
+        &app.app,
+        Method::POST,
+        "/v1/files",
+        Some(OWNER_ID),
+        Some(json!({"kind": "folder", "name": "Live", "parent_id": album_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let live_id = live["id"].as_str().expect("folder id").to_string();
+    let (status, _) = call_multipart(
+        &app.app,
+        "/v1/files",
+        OWNER_ID,
+        "a.txt",
+        b"hello album",
+        Some(&album_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = call_multipart(
+        &app.app,
+        "/v1/files",
+        OWNER_ID,
+        "b.txt",
+        b"live track",
+        Some(&live_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    // A file outside the folder must not end up in the archive.
+    let (status, _) =
+        call_multipart(&app.app, "/v1/files", OWNER_ID, "c.txt", b"outside", None).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // The folder download is a ZIP, never JSON.
+    let (status, headers, bytes) = call_raw(
+        &app.app,
+        Method::GET,
+        &format!("/v1/files/{album_id}/content"),
+        Some(OWNER_ID),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/zip")
+    );
+    let disposition = headers
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .expect("content-disposition")
+        .to_string();
+    assert!(
+        disposition.contains("Album.zip"),
+        "archive must be named after the folder: {disposition}"
+    );
+    assert!(
+        !bytes.starts_with(b"{"),
+        "a folder download must never return a JSON body"
+    );
+    assert!(
+        bytes.starts_with(b"PK\x03\x04"),
+        "the body must start with the ZIP local-file signature"
+    );
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("response must be a valid ZIP");
+    assert_eq!(archive.len(), 2, "exactly the folder's two live files");
+    let mut names: Vec<String> = Vec::new();
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).expect("zip entry");
+        names.push(entry.name().to_string());
+    }
+    names.sort();
+    assert_eq!(names, vec!["Live/b.txt".to_string(), "a.txt".to_string()]);
+    let mut content = String::new();
+    archive
+        .by_name("a.txt")
+        .expect("a.txt entry")
+        .read_to_string(&mut content)
+        .expect("read entry");
+    assert_eq!(content, "hello album");
+    let mut content = String::new();
+    archive
+        .by_name("Live/b.txt")
+        .expect("Live/b.txt entry")
+        .read_to_string(&mut content)
+        .expect("read entry");
+    assert_eq!(content, "live track");
+
+    // `?variant=compressed` is ignored for folders: still a ZIP.
+    let (status, headers, _) = call_raw(
+        &app.app,
+        Method::GET,
+        &format!("/v1/files/{album_id}/content?variant=compressed"),
+        Some(OWNER_ID),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/zip")
+    );
+
+    // An empty folder downloads as a valid, empty ZIP.
+    let (status, empty) = call_json(
+        &app.app,
+        Method::POST,
+        "/v1/files",
+        Some(OWNER_ID),
+        Some(json!({"kind": "folder", "name": "Empty"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let empty_id = empty["id"].as_str().expect("folder id").to_string();
+    let (status, headers, bytes) = call_raw(
+        &app.app,
+        Method::GET,
+        &format!("/v1/files/{empty_id}/content"),
+        Some(OWNER_ID),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/zip")
+    );
+    let archive =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("response must be a valid ZIP");
+    assert_eq!(archive.len(), 0, "an empty folder zips to an empty archive");
+
+    // Access: another user gets 404, anonymous gets 401 — the folder
+    // download leaks no more than the file download does.
+    let (status, _, _) = call_raw(
+        &app.app,
+        Method::GET,
+        &format!("/v1/files/{album_id}/content"),
+        Some(OTHER_ID),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call_raw(
+        &app.app,
+        Method::GET,
+        &format!("/v1/files/{album_id}/content"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
     let _ = std::fs::remove_dir_all(&app.dir);
 }

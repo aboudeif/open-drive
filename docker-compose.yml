@@ -5,7 +5,7 @@
 services:
   app:
     build: .
-    image: open-drive:0.1.0
+    image: open-drive:0.2.0
     restart: unless-stopped
     environment:
       # Listen on all interfaces inside the container; Caddy terminates TLS.

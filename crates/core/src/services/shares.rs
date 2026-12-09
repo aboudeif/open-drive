@@ -284,7 +284,7 @@ pub struct ShareItemView {
     /// Detected MIME type (files only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detected_mime: Option<String>,
-    /// `image` | `audio` | `other` (files only).
+    /// `image` | `audio` | `video` | `other` (files only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
 }

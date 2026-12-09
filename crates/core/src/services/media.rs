@@ -40,13 +40,16 @@ use crate::error::{AppError, AppResult};
 // Type detection (FR-D2)
 // ---------------------------------------------------------------------------
 
-/// File category, stored in `files.category`. Only three values exist in
-/// the MVP (doc 03 §4.1): images, audio, everything else.
+/// File category, stored in `files.category`. Four values exist since
+/// v0.2.0 (doc 03 §4.1): images, audio, video, everything else. Video
+/// was added in v0.2.0 at Abdullah's request, overriding doc 02 FR-D7
+/// (which excluded video preview from the 0.1.0 MVP).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileCategory {
     Image,
     Audio,
+    Video,
     Other,
 }
 
@@ -56,6 +59,7 @@ impl FileCategory {
         match self {
             Self::Image => "image",
             Self::Audio => "audio",
+            Self::Video => "video",
             Self::Other => "other",
         }
     }
@@ -65,6 +69,7 @@ impl FileCategory {
         match value {
             "image" => Ok(Self::Image),
             "audio" => Ok(Self::Audio),
+            "video" => Ok(Self::Video),
             "other" => Ok(Self::Other),
             _ => Err(AppError::validation_failed("media.unknown_category")),
         }
@@ -124,8 +129,9 @@ pub fn detect(bytes: &[u8], filename: &str) -> Detection {
         Some(kind) => match kind.matcher_type() {
             infer::MatcherType::Image => FileCategory::Image,
             infer::MatcherType::Audio => FileCategory::Audio,
-            // Recognised magic that is neither image nor audio: the
-            // file is what its bytes say it is, not what its name
+            infer::MatcherType::Video => FileCategory::Video,
+            // Recognised magic that is neither image, audio nor video:
+            // the file is what its bytes say it is, not what its name
             // claims. Falling back to the extension here used to
             // classify a ZIP archive named `.jpg` as an image, which
             // sent non-image bytes into the thumbnail decoder and
@@ -165,6 +171,7 @@ fn category_from_mime(mime: Option<&str>) -> FileCategory {
     match mime {
         Some(value) if value.starts_with("image/") => FileCategory::Image,
         Some(value) if value.starts_with("audio/") => FileCategory::Audio,
+        Some(value) if value.starts_with("video/") => FileCategory::Video,
         _ => FileCategory::Other,
     }
 }
@@ -194,10 +201,16 @@ pub struct FileMetadata {
 
 /// Extract metadata for one upload, dispatching on the stored category.
 /// Never fails the upload: unparseable inputs produce empty metadata.
+///
+/// Video stores no duration/dimensions: no video-metadata crate is in
+/// the dependency tree, and no new dependency is justified for it — the
+/// frontend `<video>` element reads the duration itself at playback
+/// time, so `duration_secs`/`width`/`height` stay NULL for video.
 pub fn extract_metadata(bytes: &[u8], detection: &Detection) -> FileMetadata {
     match detection.category {
         FileCategory::Image => extract_image_metadata(bytes),
         FileCategory::Audio => extract_audio_metadata(bytes),
+        FileCategory::Video => FileMetadata::default(),
         FileCategory::Other => FileMetadata::default(),
     }
 }
@@ -339,6 +352,7 @@ pub fn to_classification(
         category: match detection.category {
             FileCategory::Image => super::files::Category::Image,
             FileCategory::Audio => super::files::Category::Audio,
+            FileCategory::Video => super::files::Category::Video,
             FileCategory::Other => super::files::Category::Other,
         },
         mime_mismatch: detection.mime_mismatch,
@@ -576,6 +590,17 @@ mod tests {
         bytes
     }
 
+    /// A minimal MP4: a 24-byte `ftyp` box with major brand `isom`,
+    /// then padding. `infer` 0.16's `is_mp4` needs bytes 4..8 to be
+    /// `ftyp` and bytes 8..12 to be a known brand (`isom` is one).
+    fn test_mp4_bytes() -> Vec<u8> {
+        let mut bytes = vec![0u8; 64];
+        bytes[0..4].copy_from_slice(&24u32.to_be_bytes());
+        bytes[4..8].copy_from_slice(b"ftyp");
+        bytes[8..12].copy_from_slice(b"isom");
+        bytes
+    }
+
     #[test]
     fn detection_is_magic_first_and_flags_mismatch() {
         // A PNG wearing a .jpg name: magic wins, mismatch flagged.
@@ -607,6 +632,36 @@ mod tests {
         // An MP3 name with no magic: audio by extension.
         let detection = detect(b"", "song.mp3");
         assert_eq!(detection.category, FileCategory::Audio);
+    }
+
+    #[test]
+    fn video_detection_is_magic_first_with_extension_fallback() {
+        // MP4 magic wearing an audio name: magic wins, mismatch flagged.
+        let mp4 = test_mp4_bytes();
+        let detection = detect(&mp4, "song.mp3");
+        assert_eq!(detection.detected_mime.as_deref(), Some("video/mp4"));
+        assert_eq!(detection.extension_mime.as_deref(), Some("audio/mpeg"));
+        assert_eq!(detection.category, FileCategory::Video);
+        assert!(detection.mime_mismatch);
+
+        // An MP4 honestly named: no mismatch, video category.
+        let detection = detect(&mp4, "clip.mp4");
+        assert_eq!(detection.detected_mime.as_deref(), Some("video/mp4"));
+        assert_eq!(detection.category, FileCategory::Video);
+        assert!(!detection.mime_mismatch);
+
+        // No recognised magic: a `.mp4` name classifies by extension.
+        let detection = detect(b"", "clip.mp4");
+        assert_eq!(detection.category, FileCategory::Video);
+        assert_eq!(detection.extension_mime.as_deref(), Some("video/mp4"));
+
+        // Video metadata stays empty: no video-metadata crate is in
+        // the tree, so duration/dimensions are NULL (see
+        // `extract_metadata`).
+        let metadata = extract_metadata(&mp4, &detect(&mp4, "clip.mp4"));
+        assert_eq!(metadata.duration_secs, None);
+        assert_eq!(metadata.width, None);
+        assert_eq!(metadata.height, None);
     }
 
     #[test]
@@ -747,6 +802,7 @@ mod tests {
         for (value, category) in [
             ("image", FileCategory::Image),
             ("audio", FileCategory::Audio),
+            ("video", FileCategory::Video),
             ("other", FileCategory::Other),
         ] {
             assert_eq!(
@@ -755,6 +811,6 @@ mod tests {
             );
             assert_eq!(category.as_str(), value);
         }
-        assert!(FileCategory::from_db_value("video").is_err());
+        assert!(FileCategory::from_db_value("document").is_err());
     }
 }

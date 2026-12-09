@@ -3,6 +3,25 @@
 All notable changes to Open Drive are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.0] - 2026-12-09
+
+### Added
+
+- UI feedback round: grid files view with folder icons and thumbnails,
+  hover-reveal file controls, floating collapsible uploads list with real
+  progress, Videos view, search as a tool on every files page and home,
+  7 new locales, settings gear menu, activity format (day, time, file
+  name once, activity, username), iPhone-standard polish, new logo and
+  app icon.
+
+### Fixed
+
+- Phase 5 §6 audit fixes V1–V3: cursor overfetch now uses the single
+  `PAGE_OVERFETCH_ROWS` constant everywhere (no bare `+ 1`, no local
+  duplicate); upload progress uses the named `PERCENT_SCALE` constant;
+  fallback content type defined once and shared between the files and
+  shares routes.
+
 ## [0.1.0] - Unreleased
 
 ### Added

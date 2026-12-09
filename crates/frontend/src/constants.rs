@@ -155,6 +155,10 @@ pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 /// Seconds per minute, used by track-duration formatting.
 pub const SECONDS_PER_MINUTE: u64 = 60;
 
+/// Scale factor converting a 0.0–1.0 fraction to a percentage
+/// (unit conversion, not a business value).
+pub const PERCENT_SCALE: f64 = 100.0;
+
 /// Milliseconds in one day (unit conversion, not a business value).
 pub const MILLIS_PER_DAY: i64 = 86_400_000;
 

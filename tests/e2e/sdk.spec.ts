@@ -55,7 +55,7 @@ test('sdk loads and refuses to build an uploader without a token', async ({ page
   await gotoDemo(page);
   const globalExists = await page.evaluate(() => typeof window.OpenDrive !== 'undefined');
   expect(globalExists).toBe(true);
-  expect(await page.evaluate(() => window.OpenDrive.version)).toBe('0.1.0');
+  expect(await page.evaluate(() => window.OpenDrive.version)).toBe('0.2.0');
   const code = await page.evaluate(() => {
     try {
       window.__openDriveTest.buildUploader();

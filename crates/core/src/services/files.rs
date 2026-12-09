@@ -24,6 +24,7 @@
 //!   flags the folder and all descendants; activity events survive
 //!   permanent deletion because `activity_events.file_id` has no FK.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize, Serializer};
@@ -42,7 +43,7 @@ use crate::db::{
 use crate::error::{AppError, AppResult};
 use crate::hash::BLAKE3_HEX_LEN;
 use crate::jobs::{JobKind, JobQueue};
-use crate::storage::BlobStore;
+use crate::storage::{BlobStore, LocalBlobStore};
 use crate::types::{Cursor, Id, Page, PageParams};
 
 use super::compression::find_report_for_version;
@@ -96,11 +97,15 @@ pub fn validate_name(name: &str) -> AppResult<()> {
 
 /// File category, as classified once at upload (FR-D2). The stored
 /// string is the contract; `files` is the default view (D1: all files).
+/// `Video` was added in v0.2.0 at Abdullah's request, overriding doc 02
+/// FR-D7 (which excluded video from the 0.1.0 MVP); the stored value is
+/// `"video"` (migration 0020 widens the `files.category` CHECK).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
     Image,
     Audio,
+    Video,
     #[default]
     Other,
 }
@@ -111,6 +116,7 @@ impl Category {
         match self {
             Self::Image => "image",
             Self::Audio => "audio",
+            Self::Video => "video",
             Self::Other => "other",
         }
     }
@@ -121,6 +127,7 @@ impl Category {
         match value {
             "image" => Ok(Self::Image),
             "audio" => Ok(Self::Audio),
+            "video" => Ok(Self::Video),
             "other" => Ok(Self::Other),
             _ => Err(AppError::validation_failed("file.invalid_category")),
         }
@@ -541,9 +548,14 @@ pub async fn create_folder(
 /// plus files, merged by `(created_at, id)` descending, so a concurrent
 /// mutation neither duplicates nor drops entries (AC8). `parent_id`
 /// `None` lists the root folder. `category` filters files only
-/// (D1: no filter means all files). When `trash` is true, only trashed
-/// items (`is_deleted != 0`) are listed, for the trash view; otherwise
-/// only live items. Offset/limit pagination is never used here.
+/// (D1: no filter means all files) — and when a category filter is
+/// present, folders are never returned at all: a filtered view (Music,
+/// Images, Videos) shows only files of that type, so a folder can never
+/// leak into it (2026-12-09: empty folders were appearing in the Music
+/// view because the folder query below ran unconditionally). When
+/// `trash` is true, only trashed items (`is_deleted != 0`) are listed,
+/// for the trash view; otherwise only live items. Offset/limit
+/// pagination is never used here.
 pub async fn list_children(
     db: &Db,
     actor: &Actor,
@@ -599,7 +611,16 @@ pub async fn list_children(
     }
     folder_builder.push(" ORDER BY created_at DESC, id DESC LIMIT ");
     folder_builder.push_bind(fetch);
-    let mut folders: Vec<FolderRow> = folder_builder.build_query_as().fetch_all(db.pool()).await?;
+    // A category filter is a file-type view (Music/Images/Videos):
+    // folders have no category, so they are never listed there. The
+    // folder query is skipped entirely instead of filtering its rows
+    // afterwards, so no client can ever receive a folder from a
+    // filtered listing.
+    let mut folders: Vec<FolderRow> = if category.is_some() {
+        Vec::new()
+    } else {
+        folder_builder.build_query_as().fetch_all(db.pool()).await?
+    };
     let mut file_builder = sqlx::QueryBuilder::new("SELECT ");
     file_builder.push(FILE_COLUMNS);
     file_builder.push(" ");
@@ -1406,6 +1427,170 @@ pub async fn load_download_variant(
         target.etag = format!("\"{compressed_hash}\"");
     }
     Ok(target)
+}
+
+/// One live file inside a folder download, with the path it takes
+/// inside the ZIP archive (relative to the downloaded folder).
+#[derive(Debug, Clone)]
+pub struct FolderZipEntry {
+    /// Archive path, e.g. `sub/note.txt` (forward slashes only).
+    pub path: String,
+    /// BLAKE3 hash of the file's current version.
+    pub blob_hash: String,
+    /// Size in bytes of the file's current version.
+    pub size_bytes: u64,
+}
+
+/// Collect the live files of a folder subtree for a ZIP download
+/// (FR-F10): the folder's name plus one entry per live file, recursive,
+/// current versions only. Returns `(folder_name, entries)` with entries
+/// sorted by archive path, so the archive is deterministic.
+///
+/// Access: the folder must belong to `actor` (another owner's id is
+/// `NotFound`, as everywhere else); every entry is that owner's live
+/// file in the subtree. Nothing live is skipped silently: trashed files
+/// (`is_deleted`) and files whose current version is a delete marker
+/// are not live content, so the query excludes them — a folder whose
+/// subtree holds no live file produces a valid empty archive.
+/// Subfolders that hold no live file contribute no entry (their
+/// structure survives through the paths of the files they contain).
+pub async fn collect_folder_zip_entries(
+    db: &Db,
+    actor: &Actor,
+    folder_id: &str,
+) -> AppResult<(String, Vec<FolderZipEntry>)> {
+    let folder = get_folder(db, actor, folder_id).await?;
+    if folder.is_deleted {
+        return Err(AppError::NotFound);
+    }
+    let ids = subtree_folder_ids(db.pool(), folder_id).await?;
+    // Folder names + parents for the whole subtree, in two bulk
+    // queries. Both `IN (...)` lists hold one bound parameter per id —
+    // no id is ever interpolated into the SQL text (same shape as the
+    // restore path's `IN` list).
+    let mut folder_builder =
+        sqlx::QueryBuilder::new("SELECT id, parent_id, name FROM folders WHERE owner_id = ");
+    folder_builder.push_bind(&actor.user_id);
+    folder_builder.push(" AND id IN (");
+    for (index, id) in ids.iter().enumerate() {
+        if index > 0 {
+            folder_builder.push(", ");
+        }
+        folder_builder.push_bind(id);
+    }
+    folder_builder.push(")");
+    let folder_rows: Vec<(String, Option<String>, String)> =
+        folder_builder.build_query_as().fetch_all(db.pool()).await?;
+    let mut folder_names: HashMap<&str, &str> = HashMap::new();
+    let mut folder_parents: HashMap<&str, Option<&str>> = HashMap::new();
+    for (id, parent_id, name) in &folder_rows {
+        folder_names.insert(id.as_str(), name.as_str());
+        folder_parents.insert(id.as_str(), parent_id.as_deref());
+    }
+    let mut file_builder = sqlx::QueryBuilder::new(
+        "SELECT f.folder_id, f.name, v.blob_hash, v.size_bytes \
+         FROM files f JOIN versions v ON v.id = f.current_version_id \
+         WHERE f.owner_id = ",
+    );
+    file_builder.push_bind(&actor.user_id);
+    file_builder.push(" AND f.is_deleted = 0 AND v.is_delete_marker = 0 AND f.folder_id IN (");
+    for (index, id) in ids.iter().enumerate() {
+        if index > 0 {
+            file_builder.push(", ");
+        }
+        file_builder.push_bind(id);
+    }
+    file_builder.push(") ORDER BY f.folder_id, f.name");
+    let file_rows: Vec<(String, String, String, i64)> =
+        file_builder.build_query_as().fetch_all(db.pool()).await?;
+    let mut entries = Vec::with_capacity(file_rows.len());
+    for (file_folder_id, file_name, blob_hash, size_bytes) in file_rows {
+        let relative_dir =
+            relative_folder_path(&folder_parents, &folder_names, &file_folder_id, folder_id)?;
+        let path = if relative_dir.is_empty() {
+            file_name
+        } else {
+            format!("{relative_dir}/{file_name}")
+        };
+        entries.push(FolderZipEntry {
+            path,
+            blob_hash,
+            size_bytes: u64::try_from(size_bytes).unwrap_or(0),
+        });
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((folder.name, entries))
+}
+
+/// Path of `folder_id` relative to `root_id`, as `/`-joined folder
+/// names (`""` for the root itself). Walks up through `parents`; a walk
+/// that never reaches the root (or exceeds `FILE_PATH_MAX_DEPTH`) is
+/// a corrupt tree and fails `Internal` rather than producing an archive
+/// path that escapes the downloaded folder.
+fn relative_folder_path(
+    parents: &HashMap<&str, Option<&str>>,
+    names: &HashMap<&str, &str>,
+    folder_id: &str,
+    root_id: &str,
+) -> AppResult<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut current = folder_id;
+    let mut depth: u32 = 0;
+    while current != root_id {
+        if depth >= crate::config::FILE_PATH_MAX_DEPTH {
+            return Err(AppError::Internal);
+        }
+        depth += 1;
+        let name = *names.get(current).ok_or(AppError::Internal)?;
+        parts.push(name);
+        current = parents
+            .get(current)
+            .copied()
+            .flatten()
+            .ok_or(AppError::Internal)?;
+    }
+    parts.reverse();
+    Ok(parts.join("/"))
+}
+
+/// Write a folder ZIP archive to `zip_path` (FR-F10, NFR-P2).
+///
+/// Synchronous and blocking: run it from `spawn_blocking`, never on the
+/// async runtime. The archive is written to a disk file — never
+/// buffered in RAM — so a multi-GB folder costs constant memory; the
+/// caller streams the finished file to the client and deletes it
+/// afterwards. Entries are stored (`Stored`, no re-compression: folder
+/// contents are usually already-compressed media, and re-encoding them
+/// would burn CPU for no saving). Blob bytes are copied straight from
+/// the content-addressed blob files (`LocalBlobStore::path_for`) with
+/// `std::io::copy`, one file at a time, so only one chunk is in memory
+/// at once. A blob that is missing from disk is `Internal` (a live
+/// version must always have its blob); the partial archive is left for
+/// the caller to delete.
+pub fn write_folder_zip(
+    zip_path: &Path,
+    blobs: &LocalBlobStore,
+    entries: &[FolderZipEntry],
+) -> AppResult<()> {
+    let file = std::fs::File::create(zip_path)?;
+    let mut zip = zip::ZipWriter::new(file);
+    for entry in entries {
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file(&entry.path, options)
+            .map_err(map_zip_error)?;
+        let mut blob = std::fs::File::open(blobs.path_for(&entry.blob_hash)?)?;
+        std::io::copy(&mut blob, &mut zip).map_err(map_zip_error)?;
+    }
+    zip.finish().map_err(map_zip_error)?;
+    Ok(())
+}
+
+/// Map a `zip`-crate error to [`AppError::Internal`], logging the cause
+/// server-side. The error text never reaches the client (NFR-S6).
+fn map_zip_error(err: zip::result::ZipError) -> AppError {
+    tracing::error!(error = %err, "folder zip write failed");
+    AppError::Internal
 }
 
 /// The outcome of parsing an HTTP `Range` header against a known size

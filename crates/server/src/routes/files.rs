@@ -2,7 +2,8 @@
 //!
 //! - `GET /v1/files` — cursor listing (`parent_id`, `category` filters)
 //! - `GET /v1/files/{id}` — file or folder metadata
-//! - `GET /v1/files/{id}/content` — streaming download with Range
+//! - `GET /v1/files/{id}/content` — streaming download with Range for
+//!   files; a ZIP archive of the folder's contents for folders (FR-F10)
 //! - `POST /v1/files` — small-file multipart upload, or folder creation
 //!   (JSON `{"kind": "folder", ...}`)
 //! - `PATCH /v1/files/{id}` — rename / move (optimistic concurrency)
@@ -16,16 +17,23 @@
 //! Handlers are thin adapters over `open_drive_core::services::files`
 //! and `versions`. No business rule lives here.
 
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, RANGE,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    IF_RANGE, RANGE,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures::Stream;
 use serde::Deserialize;
+use tokio_util::io::ReaderStream;
 
 use crate::state::AppState;
 use open_drive_core::BlobStore;
@@ -33,10 +41,11 @@ use open_drive_core::config::{MULTIPART_FORM_OVERHEAD_BYTES, SMALL_UPLOAD_MAX_BY
 use open_drive_core::error::{AppError, AppResult};
 use open_drive_core::services::Actor;
 use open_drive_core::services::files::{
-    DownloadTarget, FileDto, RangeOutcome, create_folder, finalize_upload, get_file,
-    get_file_including_deleted, get_folder, get_item, list_children, load_download_variant,
-    parse_range, permanently_delete_file, permanently_delete_folder, rename_or_move_file,
-    rename_or_move_folder, restore_file, restore_folder, trash_file, trash_folder,
+    DownloadTarget, FileDto, RangeOutcome, collect_folder_zip_entries, create_folder,
+    finalize_upload, get_file, get_file_including_deleted, get_folder, get_item, list_children,
+    load_download_variant, parse_range, permanently_delete_file, permanently_delete_folder,
+    rename_or_move_file, rename_or_move_folder, restore_file, restore_folder, trash_file,
+    trash_folder, write_folder_zip,
 };
 use open_drive_core::services::versions::{list_versions, restore_version};
 use open_drive_core::types::{Id, PageParams};
@@ -45,7 +54,10 @@ use super::auth::{CurrentUser, request_meta};
 
 /// Content-Type used when no detected MIME is stored yet (Stream 4's
 /// classification has not run). Never the extension (FR-F9).
-const FALLBACK_CONTENT_TYPE: &str = "application/octet-stream";
+pub(crate) const FALLBACK_CONTENT_TYPE: &str = "application/octet-stream";
+
+/// Content-Type of a folder download: a ZIP archive (FR-F10).
+const FOLDER_ZIP_CONTENT_TYPE: &str = "application/zip";
 
 /// Build the files router. Takes the shared state for the
 /// `Router<AppState>` type; handlers read state from the extractor.
@@ -141,22 +153,105 @@ async fn download_handler(
     headers: HeaderMap,
     Query(query): Query<DownloadQuery>,
 ) -> AppResult<Response> {
-    let target =
-        load_download_variant(&state.db, &user.as_actor(), &id, query.variant.as_deref()).await?;
-    let content_type = target
-        .detected_mime
-        .clone()
-        .unwrap_or_else(|| FALLBACK_CONTENT_TYPE.to_string());
-    let meta = request_meta(&headers);
-    // The download itself is the `file.downloaded` event (FR-L2); it is
-    // recorded best-effort AFTER the response is built, in its own
-    // transaction — a logging failure must never fail a download.
-    // (The activity service owns the read side; the write here uses the
-    // same audit::record API.)
-    let db = state.db.clone();
+    match load_download_variant(&state.db, &user.as_actor(), &id, query.variant.as_deref()).await {
+        Ok(target) => {
+            let content_type = target
+                .detected_mime
+                .clone()
+                .unwrap_or_else(|| FALLBACK_CONTENT_TYPE.to_string());
+            let meta = request_meta(&headers);
+            // The download itself is the `file.downloaded` event (FR-L2); it is
+            // recorded best-effort AFTER the response is built, in its own
+            // transaction — a logging failure must never fail a download.
+            // (The activity service owns the read side; the write here uses the
+            // same audit::record API.)
+            let db = state.db.clone();
+            let actor = user.as_actor();
+            let file_id = target.file_id.clone();
+            let file_name = target.name.clone();
+            tokio::spawn(async move {
+                let mut tx = match db.pool().begin().await {
+                    Ok(tx) => tx,
+                    Err(_) => return,
+                };
+                let mut event = open_drive_core::audit::ActivityEvent::file_action(
+                    &actor.user_id,
+                    "file.downloaded",
+                    &file_id,
+                    &file_name,
+                );
+                event.actor_ip = meta.actor_ip.clone();
+                event.user_agent = meta.user_agent.clone();
+                event.correlation_id = meta.correlation_id.clone();
+                if open_drive_core::audit::record(&mut tx, &event)
+                    .await
+                    .is_ok()
+                {
+                    let _ = tx.commit().await;
+                }
+            });
+            serve_download(&state, &target, &headers, &content_type).await
+        }
+        // Not a downloadable file: it may be a folder, whose download
+        // is a ZIP archive (FR-F10) — or nothing at all. A folder used
+        // to fall through here as a JSON 404, which a browser following
+        // a `download` link saved as a `.json` file (2026-12-09). Any
+        // other error propagates unchanged.
+        Err(AppError::NotFound) => serve_folder_zip(&state, &user, &id, &headers).await,
+        Err(err) => Err(err),
+    }
+}
+
+/// Serve a folder download as a ZIP archive (FR-F10).
+///
+/// The archive is built to a temp file under the staging directory in
+/// `spawn_blocking` (constant memory, NFR-P2 — see
+/// [`write_folder_zip`]), then streamed to the client; the temp file
+/// is deleted when the stream ends or is dropped ([`ZipFileStream`]).
+/// `?variant=` is ignored for folders (a ZIP always holds current
+/// originals, FR-F7). `Range` is ignored: a ZIP has no stable byte
+/// ranges across builds, so folders always get a full 200 with a
+/// `Content-Length`. An unknown id, another owner's folder, or a
+/// trashed folder is 404 — the same answer a missing file gets, so no
+/// existence oracle leaks.
+async fn serve_folder_zip(
+    state: &AppState,
+    user: &CurrentUser,
+    folder_id: &str,
+    headers: &HeaderMap,
+) -> AppResult<Response> {
     let actor = user.as_actor();
-    let file_id = target.file_id.clone();
-    let file_name = target.name.clone();
+    let (folder_name, entries) = collect_folder_zip_entries(&state.db, &actor, folder_id).await?;
+    let total_bytes: u64 = entries.iter().map(|entry| entry.size_bytes).sum();
+    let entry_count = entries.len();
+    let zip_path = state
+        .config
+        .staging_dir
+        .join(format!("zip-{}.zip", Id::new()));
+    if let Some(parent) = zip_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let blobs = state.blobs.clone();
+    let build_path = zip_path.clone();
+    tokio::task::spawn_blocking(move || write_folder_zip(&build_path, &blobs, &entries)).await??;
+    let zip_size = tokio::fs::metadata(&zip_path).await?.len();
+    let file = match tokio::fs::File::open(&zip_path).await {
+        Ok(file) => file,
+        Err(err) => {
+            let _ = std::fs::remove_file(&zip_path);
+            return Err(err.into());
+        }
+    };
+    // The download itself is the `system.bulk_download` event (FR-L2
+    // catalogue: bulk download is a system event, not a per-file one);
+    // recorded best-effort, in its own transaction, like the file
+    // download above — a logging failure must never fail a download.
+    // `details` carries entry count + total bytes only (FR-L8: no file
+    // contents, only names/IDs and metadata).
+    let db = state.db.clone();
+    let meta = request_meta(headers);
+    let folder_id_owned = folder_id.to_string();
+    let folder_name_owned = folder_name.clone();
     tokio::spawn(async move {
         let mut tx = match db.pool().begin().await {
             Ok(tx) => tx,
@@ -164,10 +259,17 @@ async fn download_handler(
         };
         let mut event = open_drive_core::audit::ActivityEvent::file_action(
             &actor.user_id,
-            "file.downloaded",
-            &file_id,
-            &file_name,
+            "system.bulk_download",
+            &folder_id_owned,
+            &folder_name_owned,
         );
+        event.target_type = Some("folder".to_string());
+        event.target_id = Some(folder_id_owned.clone());
+        event.file_id = None;
+        event.details = serde_json::json!({
+            "entry_count": entry_count,
+            "total_bytes": total_bytes,
+        });
         event.actor_ip = meta.actor_ip.clone();
         event.user_agent = meta.user_agent.clone();
         event.correlation_id = meta.correlation_id.clone();
@@ -178,7 +280,98 @@ async fn download_handler(
             let _ = tx.commit().await;
         }
     });
-    serve_download(&state, &target, &headers, &content_type).await
+    let stream = ZipFileStream::new(ReaderStream::new(file), zip_path);
+    let mut response_headers = HeaderMap::new();
+    set_header(&mut response_headers, CONTENT_TYPE, FOLDER_ZIP_CONTENT_TYPE);
+    set_header(&mut response_headers, CONTENT_LENGTH, &zip_size.to_string());
+    set_header(
+        &mut response_headers,
+        CONTENT_DISPOSITION,
+        &zip_content_disposition(&folder_name),
+    );
+    Ok((StatusCode::OK, response_headers, Body::from_stream(stream)).into_response())
+}
+
+/// `Content-Disposition` for a folder ZIP: `attachment` with the
+/// archive named `<folder-name>.zip`. The `filename` fallback is the
+/// name sanitised to printable ASCII; `filename*` carries the exact
+/// name percent-encoded per RFC 5987, so non-ASCII names survive.
+fn zip_content_disposition(folder_name: &str) -> String {
+    let archive_name = format!("{folder_name}.zip");
+    let fallback: String = archive_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut encoded = String::new();
+    for byte in archive_name.as_bytes() {
+        let byte = *byte;
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+        {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+/// A folder ZIP streamed from its temp file, deleting the temp file
+/// when the stream is exhausted or dropped (client disconnect, error).
+/// Deletion is synchronous `std::fs::remove_file` — a metadata-only
+/// call that never blocks on I/O.
+struct ZipFileStream {
+    inner: ReaderStream<tokio::fs::File>,
+    path: PathBuf,
+    cleaned: bool,
+}
+
+impl ZipFileStream {
+    fn new(inner: ReaderStream<tokio::fs::File>, path: PathBuf) -> Self {
+        Self {
+            inner,
+            path,
+            cleaned: false,
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if !self.cleaned {
+            self.cleaned = true;
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl Stream for ZipFileStream {
+    type Item = <ReaderStream<tokio::fs::File> as Stream>::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+        let next = Pin::new(&mut this.inner).poll_next(cx);
+        match next {
+            Poll::Ready(None) => {
+                this.cleanup();
+                Poll::Ready(None)
+            }
+            other => other,
+        }
+    }
+}
+
+impl Drop for ZipFileStream {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
 }
 
 /// Shared range-response builder (FR-F4): full (200), ranged (206) or

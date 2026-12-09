@@ -46,7 +46,7 @@ pub struct SearchHit {
     /// (`snippet()` over column 1), or the start of the content when the
     /// match was name-only.
     pub excerpt: String,
-    /// Stored category (`image` | `audio` | `other`).
+    /// Stored category (`image` | `audio` | `video` | `other`).
     pub category: String,
     /// Detected MIME type, when classification ran.
     pub mime: Option<String>,

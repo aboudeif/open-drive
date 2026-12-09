@@ -42,17 +42,14 @@ use crate::config::{
     API_KEY_BYTES, AUTH_RATE_LIMIT_MAX_ATTEMPTS, AUTH_RATE_LIMIT_WINDOW_SECS,
     COMPRESSION_PRESET_DEFAULT, Config, DISPLAY_NAME_FALLBACK, DISPLAY_NAME_MAX_CHARS,
     EMAIL_MAX_CHARS, FOLDER_MAX_DEPTH, JPEG_QUALITY_MAX, JPEG_QUALITY_MIN, MILLIS_PER_SECOND,
-    PASSWORD_MAX_CHARS, PASSWORD_MIN_CHARS, PNG_OPTIMIZATION_MAX, PNG_OPTIMIZATION_MIN,
-    SESSION_TOKEN_BYTES, UPLOAD_JWT_LIFETIME_SECS_MAX, UPLOAD_JWT_LIFETIME_SECS_MIN,
+    PAGE_OVERFETCH_ROWS, PASSWORD_MAX_CHARS, PASSWORD_MIN_CHARS, PNG_OPTIMIZATION_MAX,
+    PNG_OPTIMIZATION_MIN, SESSION_TOKEN_BYTES, UPLOAD_JWT_LIFETIME_SECS_MAX,
+    UPLOAD_JWT_LIFETIME_SECS_MIN,
 };
 use crate::db::{Db, SQLITE_UNIQUE_CONSTRAINT_CODE, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::hash::sha256_hex;
 use crate::types::{Cursor, Id, Page, PageParams};
-
-/// Extra rows fetched beyond the requested page size to detect whether
-/// a next page exists (cursor-pagination lookahead, FR-F8).
-const CURSOR_FETCH_EXTRA_ROWS: u32 = 1;
 
 /// The `kind` claim of an API (login) JWT.
 pub const TOKEN_KIND_API: &str = "api";
@@ -1289,7 +1286,7 @@ impl AuthService {
         params: &PageParams,
     ) -> AppResult<Page<ApiKeyInfo>> {
         let page_size = params.page_size();
-        let fetch_limit = page_size.saturating_add(CURSOR_FETCH_EXTRA_ROWS);
+        let fetch_limit = page_size.saturating_add(u32::try_from(PAGE_OVERFETCH_ROWS).unwrap_or(1));
         let cursor = params.cursor()?;
         let rows: Vec<ApiKeyRow> = match cursor {
             Some(cursor) => {

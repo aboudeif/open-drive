@@ -14,7 +14,7 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
 use crate::api::{ApiError, upload_small};
-use crate::constants::SMALL_UPLOAD_MAX_BYTES;
+use crate::constants::{PERCENT_SCALE, SMALL_UPLOAD_MAX_BYTES};
 use crate::i18n::{tr, tr_params};
 use crate::tus::{TusStatus, tus_upload};
 
@@ -187,7 +187,7 @@ pub fn UploadZone(
 /// One upload's progress row.
 #[component]
 fn UploadRow(entry: UploadEntry) -> impl IntoView {
-    let percent = (entry.progress * 100.0) as u64;
+    let percent = (entry.progress * PERCENT_SCALE) as u64;
     let name = entry.name.clone();
     // A separate clone for the aria-label closure, so the closure's
     // `move` does not take the name the row itself renders.

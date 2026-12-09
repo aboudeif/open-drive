@@ -34,6 +34,7 @@ use super::{Actor, RequestMeta, require_file_access};
 use crate::audit::{ActivityEvent, ActorKind, Outcome, is_known_action, record as audit_record};
 use crate::config::{
     ACTIVITY_ARCHIVE_MAX_ROWS_PER_RUN, ACTIVITY_EXPORT_MAX_ROWS, Config, MILLIS_PER_DAY,
+    PAGE_OVERFETCH_ROWS,
 };
 use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
@@ -384,7 +385,7 @@ pub async fn list_file_timeline(
     }
     apply_cursor(&mut query, &cursor);
     query.push(" ORDER BY occurred_at DESC, seq DESC LIMIT ");
-    query.push_bind(i64::from(page_size) + 1);
+    query.push_bind(i64::from(page_size) + PAGE_OVERFETCH_ROWS);
     let rows: Vec<LogRow> = query.build_query_as().fetch_all(db.pool()).await?;
     let (rows, next) = page_from_rows(rows, page_size);
     let timeline_rows: Vec<TimelineRow> = rows.into_iter().map(TimelineRow::from).collect();
@@ -446,7 +447,7 @@ pub async fn list_log(
     }
     apply_cursor(&mut query, &cursor);
     query.push(" ORDER BY occurred_at DESC, seq DESC LIMIT ");
-    query.push_bind(i64::from(page_size) + 1);
+    query.push_bind(i64::from(page_size) + PAGE_OVERFETCH_ROWS);
     let rows: Vec<LogRow> = query.build_query_as().fetch_all(db.pool()).await?;
     let (rows, next) = page_from_rows(rows, page_size);
     Ok(LogPage {

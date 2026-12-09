@@ -57,7 +57,7 @@ use open_drive_core::services::shares::{
 };
 
 use super::auth::{CurrentUser, request_meta};
-use super::files::{serve_download, upload_multipart_as};
+use super::files::{FALLBACK_CONTENT_TYPE, serve_download, upload_multipart_as};
 
 /// Build the shares router. Takes the shared state for the
 /// `Router<AppState>` type; handlers read state from the extractor.
@@ -353,7 +353,3 @@ async fn share_content_handler(
         .unwrap_or_else(|| FALLBACK_CONTENT_TYPE.to_string());
     serve_download(&state, &target, &headers, &content_type).await
 }
-
-/// Content-Type used when no detected MIME is stored yet. Never the
-/// extension (FR-F9).
-const FALLBACK_CONTENT_TYPE: &str = "application/octet-stream";
