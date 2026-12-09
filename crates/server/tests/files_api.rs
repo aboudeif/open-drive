@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
 use axum::body::Body;
@@ -34,6 +35,9 @@ const TRASH_AGE_DAYS: i64 = 40;
 /// Milliseconds in one day.
 const MILLIS_PER_DAY: i64 = 86_400_000;
 
+/// Disambiguates test directories started in the same clock tick.
+static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 pub struct TestApp {
     pub app: Router,
     pub db: Db,
@@ -46,7 +50,9 @@ async fn test_app() -> TestApp {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system time")
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("open-drive-stream3-files-test-{nanos}"));
+    let sequence = TEST_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("open-drive-stream3-files-test-{nanos}-{sequence}"));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let db_path = dir.join("test.db");
     let mut vars = HashMap::new();

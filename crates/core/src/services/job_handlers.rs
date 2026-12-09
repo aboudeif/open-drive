@@ -513,16 +513,11 @@ mod tests {
     /// Test-only version id.
     const TEST_VERSION_ID: &str = "version-1";
 
-    #[test]
-    fn dispatch_rejects_unknown_kind() {
-        // dispatch is async; the kind routing is what this test pins,
-        // so it runs the future to completion on a throwaway runtime.
+    #[tokio::test]
+    async fn dispatch_rejects_unknown_kind() {
+        // The kind routing is what this test pins.
         // (The `extract_text` path is covered by Stream 6's own tests
         // in `services/extraction.rs`, not by this routing test.)
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("test runtime");
         let config =
             Arc::new(Config::from_map(&std::collections::HashMap::new()).expect("test config"));
         let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:").expect("test pool");
@@ -531,15 +526,15 @@ mod tests {
             Db::from_pool(pool),
             LocalBlobStore::new(std::path::PathBuf::from("/tmp/open-drive-test-blobs")),
         );
-        let err = runtime
-            .block_on(dispatch("teleport", json!({}), &ctx))
+        let err = dispatch("teleport", json!({}), &ctx)
+            .await
             .expect_err("unknown kind must fail");
         assert_eq!(err.message_key(), "job.unknown_kind");
         let _ = (TEST_FILE_ID, TEST_VERSION_ID);
     }
 
-    #[test]
-    fn handler_kinds_match_the_queue_contract() {
+    #[tokio::test]
+    async fn handler_kinds_match_the_queue_contract() {
         let config =
             Arc::new(Config::from_map(&std::collections::HashMap::new()).expect("test config"));
         let pool = sqlx::SqlitePool::connect_lazy("sqlite::memory:").expect("test pool");

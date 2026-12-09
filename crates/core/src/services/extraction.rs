@@ -466,26 +466,35 @@ fn xml_text_nodes(xml: &str) -> Result<String, quick_xml::Error> {
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut out = String::new();
-    let mut open: Vec<Vec<u8>> = Vec::new();
+    let mut open: Vec<String> = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(event)) => {
-                open.push(event.name().into_inner().to_vec());
+                open.push(event.name().into_inner().to_owned());
             }
             Ok(Event::End(event)) => {
-                let name_bytes: &[u8] = event.name().into_inner();
+                let name = event.name().into_inner();
                 match open.pop() {
-                    Some(open_name) if open_name.as_slice() == name_bytes => {}
+                    Some(open_name) if open_name == name => {}
                     _ => {
-                        return Err(IllFormedError::UnmatchedEndTag(
-                            String::from_utf8_lossy(name_bytes).into_owned(),
-                        )
-                        .into());
+                        return Err(IllFormedError::UnmatchedEndTag(name.to_owned()).into());
                     }
                 }
             }
             Ok(Event::Text(event)) => {
-                let text = quick_xml::escape::unescape(&event.xml10_content())?;
+                let content = event.xml10_content();
+                let text = quick_xml::escape::unescape(&content)?;
+                if !text.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(&text);
+                }
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                let reference: &str = reference.as_ref();
+                let encoded = format!("&{reference};");
+                let text = quick_xml::escape::unescape(&encoded)?;
                 if !text.is_empty() {
                     if !out.is_empty() {
                         out.push(' ');
@@ -495,10 +504,7 @@ fn xml_text_nodes(xml: &str) -> Result<String, quick_xml::Error> {
             }
             Ok(Event::Eof) => {
                 if let Some(unclosed) = open.pop() {
-                    return Err(IllFormedError::MissingEndTag(
-                        String::from_utf8_lossy(&unclosed).into_owned(),
-                    )
-                    .into());
+                    return Err(IllFormedError::MissingEndTag(unclosed).into());
                 }
                 break;
             }
