@@ -84,9 +84,12 @@ pub fn routes(state: AppState) -> Router<AppState> {
 
 /// Build the `/api/v1` auth router (Batch 1.5 renames): the auth
 /// flows keep their paths, the profile moves from `/users/me` to
-/// `/me`, and `GET /auth/session` is new. `/users/me/quota` keeps its
-/// path for now — the storage-usage endpoint that replaces it is the
-/// next batch's job (Phase 1 item 1.3), not this one.
+/// `/me` (typed: locale/theme, no opaque `settings` blob — Phase 1,
+/// item 1.2), `GET /auth/session` is new, and the typed settings +
+/// storage-usage endpoints live here (Phase 1, items 1.2–1.3).
+/// `/users/me/quota` is NOT mounted here: it is replaced by
+/// `GET /storage/usage` (item 1.3) and the old path 404s under
+/// `/api/v1`; the legacy `/v1/users/me/quota` keeps working.
 pub fn routes_api_v1(state: AppState) -> Router<AppState> {
     let _ = state;
     Router::new()
@@ -95,8 +98,16 @@ pub fn routes_api_v1(state: AppState) -> Router<AppState> {
         .route("/auth/logout", post(logout))
         .route("/auth/change-password", post(change_password))
         .route("/auth/session", get(session))
-        .route("/me", get(get_me).patch(update_me))
-        .route("/users/me/quota", get(get_quota))
+        .route("/me", get(get_me_api_v1).patch(update_me_api_v1))
+        .route(
+            "/settings",
+            get(get_settings_api_v1).patch(patch_settings_api_v1),
+        )
+        .route(
+            "/settings/compression",
+            get(get_compression_settings_api_v1).put(put_compression_settings_api_v1),
+        )
+        .route("/storage/usage", get(get_storage_usage_api_v1))
         .route("/tokens/upload", post(mint_upload_token))
         .route("/api-keys", post(create_api_key).get(list_api_keys))
         .route("/api-keys/{id}", delete(revoke_api_key))
@@ -533,6 +544,207 @@ async fn get_quota(
     let context = authenticate(&state, &headers).await?;
     let quota = service(&state).quota(&context.user_id).await?;
     Ok(Json(json!({ "quota": quota })))
+}
+
+// ---------------------------------------------------------------------------
+// Typed settings + storage usage (Phase 1, items 1.2–1.3, `/api/v1` only)
+// ---------------------------------------------------------------------------
+
+/// Reject the removed `keep_original` setting on a typed endpoint
+/// (Phase 1, item 1.15): the setting is no longer accepted or stored
+/// by any `/api/v1` endpoint — the original is always kept, so the
+/// toggle carried no behaviour. A 422 names the field in
+/// `error.details.detail` (the envelope's field-detail slot).
+fn reject_keep_original(body: &Value) -> AppResult<()> {
+    if body.get("keep_original").is_some() {
+        return Err(AppError::validation_failed(
+            "settings.keep_original_removed",
+        ));
+    }
+    Ok(())
+}
+
+/// Read an optional string field from a typed-settings body. A present
+/// non-string value is a 422 naming the field (`invalid_key`), never a
+/// bare 400: the `/api/v1` contract is 422-with-field-details for every
+/// bad settings value. Explicit `null` counts as absent (PATCH
+/// semantics: leave the stored value alone).
+fn optional_string(
+    body: &Value,
+    key: &str,
+    invalid_key: &'static str,
+) -> AppResult<Option<String>> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(AppError::validation_failed(invalid_key)),
+    }
+}
+
+/// Read an optional unsigned field from a typed-compression body, with
+/// the same 422-with-field-details rule as [`optional_string`].
+fn optional_u64(body: &Value, key: &str, invalid_key: &'static str) -> AppResult<Option<u64>> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(value)) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| AppError::validation_failed(invalid_key)),
+        Some(_) => Err(AppError::validation_failed(invalid_key)),
+    }
+}
+
+/// Read an optional boolean field from a typed-compression body.
+fn optional_bool(body: &Value, key: &str, invalid_key: &'static str) -> AppResult<Option<bool>> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(AppError::validation_failed(invalid_key)),
+    }
+}
+
+/// `GET /api/v1/me` — the typed profile: locale/theme as typed fields,
+/// no opaque `settings` blob (Phase 1, item 1.2). The legacy
+/// `GET /v1/users/me` keeps returning the blob, byte-identical.
+async fn get_me_api_v1(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let context = authenticate(&state, &headers).await?;
+    let user = service(&state).get_typed_profile(&context.user_id).await?;
+    Ok(Json(json!({ "user": user })))
+}
+
+/// `PATCH /api/v1/me` — the typed profile update: display name,
+/// locale, theme, compression preset. Session or API JWT only (same
+/// rule as the legacy `PATCH /v1/users/me`). `keep_original` is
+/// rejected (item 1.15); an opaque `settings` object is not accepted
+/// here — typed fields are the only transport under `/api/v1`.
+async fn update_me_api_v1(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, AppError> {
+    let context = authenticate_account(&state, &headers).await?;
+    reject_keep_original(&body)?;
+    let display_name = optional_string(&body, "display_name", "auth.invalid_display_name")?;
+    let locale = optional_string(&body, "locale", "settings.invalid_locale")?;
+    let theme = optional_string(&body, "theme", "settings.invalid_theme")?;
+    let compression_preset = optional_string(
+        &body,
+        "compression_preset",
+        "settings.invalid_compression_preset",
+    )?;
+    let user = service(&state)
+        .update_typed_profile(
+            &context.user_id,
+            display_name,
+            locale,
+            theme,
+            compression_preset,
+        )
+        .await?;
+    Ok(Json(json!({ "user": user })))
+}
+
+/// `GET /api/v1/settings` — typed account settings (locale, theme,
+/// compression preset), stored server-side per user (decision D-05).
+async fn get_settings_api_v1(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let context = authenticate(&state, &headers).await?;
+    let settings = service(&state).get_settings(&context.user_id).await?;
+    Ok(Json(json!({ "settings": settings })))
+}
+
+/// `PATCH /api/v1/settings` — partial typed settings update. Session
+/// or API JWT only. Invalid values are 422 with a field detail
+/// (`settings.invalid_locale`, `settings.invalid_theme`,
+/// `settings.invalid_compression_preset`); `keep_original` is rejected
+/// (item 1.15). Unknown keys are ignored (forward compatibility, the
+/// same rule as the legacy profile patch).
+async fn patch_settings_api_v1(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, AppError> {
+    let context = authenticate_account(&state, &headers).await?;
+    reject_keep_original(&body)?;
+    let locale = optional_string(&body, "locale", "settings.invalid_locale")?;
+    let theme = optional_string(&body, "theme", "settings.invalid_theme")?;
+    let compression_preset = optional_string(
+        &body,
+        "compression_preset",
+        "settings.invalid_compression_preset",
+    )?;
+    let settings = service(&state)
+        .update_settings(&context.user_id, locale, theme, compression_preset)
+        .await?;
+    Ok(Json(json!({ "settings": settings })))
+}
+
+/// `GET /api/v1/settings/compression` — typed compression settings:
+/// the effective preset + per-format values. Compression applies to
+/// future uploads only (`future_uploads_only: true`, decision D-11).
+async fn get_compression_settings_api_v1(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let context = authenticate(&state, &headers).await?;
+    let settings = service(&state)
+        .get_compression_settings(&context.user_id)
+        .await?;
+    Ok(Json(json!({ "compression": settings })))
+}
+
+/// `PUT /api/v1/settings/compression` — typed compression update.
+/// Session or API JWT only. Any subset may be sent; omitted fields
+/// keep their stored value and the full resolved settings are
+/// returned. Invalid values are 422 with a field detail
+/// (`settings.invalid_jpeg_quality`, `settings.invalid_png_level`,
+/// `settings.invalid_strip_metadata`,
+/// `settings.invalid_compression_preset`); `keep_original` is rejected
+/// (item 1.15).
+async fn put_compression_settings_api_v1(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, AppError> {
+    let context = authenticate_account(&state, &headers).await?;
+    reject_keep_original(&body)?;
+    let preset = optional_string(&body, "preset", "settings.invalid_compression_preset")?;
+    let jpeg_quality = optional_u64(&body, "jpeg_quality", "settings.invalid_jpeg_quality")?
+        .map(u8::try_from)
+        .transpose()
+        .map_err(|_| AppError::validation_failed("settings.invalid_jpeg_quality"))?;
+    let png_level = optional_u64(&body, "png_level", "settings.invalid_png_level")?
+        .map(u8::try_from)
+        .transpose()
+        .map_err(|_| AppError::validation_failed("settings.invalid_png_level"))?;
+    let strip_metadata = optional_bool(&body, "strip_metadata", "settings.invalid_strip_metadata")?;
+    let settings = service(&state)
+        .update_compression_settings(
+            &context.user_id,
+            preset,
+            jpeg_quality,
+            png_level,
+            strip_metadata,
+        )
+        .await?;
+    Ok(Json(json!({ "compression": settings })))
+}
+
+/// `GET /api/v1/storage/usage` — used-only storage usage (Phase 1,
+/// item 1.3): live aggregates, no quota, no total, no plan. Replaces
+/// `GET /api/v1/users/me/quota`, which no longer exists.
+async fn get_storage_usage_api_v1(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let context = authenticate(&state, &headers).await?;
+    let usage = service(&state).storage_usage(&context.user_id).await?;
+    Ok(Json(json!({ "storage": usage })))
 }
 
 /// `POST /v1/tokens/upload` (FR-E4, AC25). API-key authentication ONLY:

@@ -5,7 +5,9 @@
 //! renames: `/nodes`, `/folders`, `/trash`, `/me`, `/auth/session`,
 //! the `/files/{id}/download` alias, and proof that the old
 //! `/api/v1/files…` / `/api/v1/users/me` paths no longer exist
-//! (while `/v1` keeps them byte-identical).
+//! (while `/v1` keeps them byte-identical) — plus the Batch 2 typed
+//! settings, typed compression settings, used-only storage usage,
+//! the `png_level` validation fix, and the `keep_original` removal.
 //!
 //! Unlike the other suites, which merge individual route modules,
 //! this suite drives the REAL production router
@@ -961,7 +963,8 @@ async fn api_v1_me_and_session() {
     seed_fixture(&app.db).await;
     let cookie = register_session_cookie(&app.app, "me@example.com").await;
 
-    // GET /me returns the profile with the opaque settings JSON kept.
+    // GET /me returns the typed profile: locale/theme as typed fields,
+    // no opaque settings blob (Phase 1, item 1.2).
     let (status, _headers, body) = call_raw(
         &app.app,
         Method::GET,
@@ -974,7 +977,10 @@ async fn api_v1_me_and_session() {
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let body: Value = serde_json::from_slice(&body).expect("me body must be JSON");
     assert_eq!(body["data"]["user"]["email"], "me@example.com");
-    assert!(body["data"]["user"]["settings"].is_object());
+    assert_eq!(body["data"]["user"]["locale"], "en");
+    assert_eq!(body["data"]["user"]["theme"], "light");
+    assert_eq!(body["data"]["user"]["compression_preset"], "balanced");
+    assert!(body["data"]["user"].get("settings").is_none());
     assert!(body["data"]["user"].get("avatar").is_none());
 
     // PATCH /me updates the display name.
@@ -1091,4 +1097,426 @@ async fn api_v1_download_alias_forces_attachment() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// One authenticated JSON call with a session cookie (the `call`
+/// helper only supports the test-user headers, which the account
+/// endpoints do not accept — they need a real session). Returns the
+/// status plus the parsed body.
+async fn call_cookie(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    cookie: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let (status, _headers, bytes) =
+        call_raw(app, method, uri, None, body, &[("cookie", cookie)]).await;
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).expect("response body must be JSON")
+    };
+    (status, value)
+}
+
+/// Register a fresh user through the real `/api/v1/auth/register`
+/// flow and return the session cookie pair plus the user's id (the
+/// multipart upload helper authenticates by test-user id, so storage
+/// tests need the real id to upload as the registered user).
+async fn register_user(app: &Router, email: &str) -> (String, String) {
+    let (status, headers, bytes) = call_raw(
+        app,
+        Method::POST,
+        "/api/v1/auth/register",
+        None,
+        Some(json!({
+            "email": email,
+            "password": "correct-horse-battery-staple",
+            "display_name": "Test User",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body: Value = serde_json::from_slice(&bytes).expect("register body must be JSON");
+    let user_id = body["data"]["user"]["id"]
+        .as_str()
+        .expect("register must return a user id")
+        .to_string();
+    let cookie = headers
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .expect("register must set a session cookie")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_string();
+    (cookie, user_id)
+}
+/// Assert a 422 whose enveloped `error.details.detail` names the field.
+fn assert_field_error(body: &Value, detail: &str) {
+    assert_eq!(body["error"]["code"], "validation_failed", "{body}");
+    assert_eq!(body["error"]["details"]["detail"], detail, "{body}");
+}
+
+#[tokio::test]
+async fn api_v1_settings_typed_get_patch_and_validation() {
+    let app = test_app().await;
+    seed_fixture(&app.db).await;
+    let cookie = register_session_cookie(&app.app, "settings@example.com").await;
+
+    // Defaults for a new user: English, light theme, balanced preset.
+    let (status, body) =
+        call_cookie(&app.app, Method::GET, "/api/v1/settings", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["settings"]["locale"], "en");
+    assert_eq!(body["data"]["settings"]["theme"], "light");
+    assert_eq!(body["data"]["settings"]["compression_preset"], "balanced");
+
+    // A partial patch persists; a re-GET shows the new values.
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::PATCH,
+        "/api/v1/settings",
+        &cookie,
+        Some(json!({ "locale": "ar", "theme": "dark" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["settings"]["locale"], "ar");
+    assert_eq!(body["data"]["settings"]["theme"], "dark");
+    assert_eq!(body["data"]["settings"]["compression_preset"], "balanced");
+    let (status, body) =
+        call_cookie(&app.app, Method::GET, "/api/v1/settings", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["settings"]["locale"], "ar");
+    assert_eq!(body["data"]["settings"]["theme"], "dark");
+
+    // Invalid values are 422 with a field detail — never stored.
+    for (patch, detail) in [
+        (json!({ "locale": "xx" }), "settings.invalid_locale"),
+        (json!({ "locale": "EN" }), "settings.invalid_locale"),
+        (json!({ "theme": "neon" }), "settings.invalid_theme"),
+        (
+            json!({ "compression_preset": "ultra" }),
+            "settings.invalid_compression_preset",
+        ),
+        (json!({ "locale": 5 }), "settings.invalid_locale"),
+    ] {
+        let (status, body) = call_cookie(
+            &app.app,
+            Method::PATCH,
+            "/api/v1/settings",
+            &cookie,
+            Some(patch),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_field_error(&body, detail);
+    }
+    let (status, body) =
+        call_cookie(&app.app, Method::GET, "/api/v1/settings", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["settings"]["locale"], "ar");
+    assert_eq!(body["data"]["settings"]["theme"], "dark");
+
+    // The removed keep_original setting is rejected, not stored.
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::PATCH,
+        "/api/v1/settings",
+        &cookie,
+        Some(json!({ "keep_original": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_field_error(&body, "settings.keep_original_removed");
+
+    // No credential at all is 401.
+    let (status, _) = call(&app.app, Method::GET, "/api/v1/settings", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn api_v1_me_typed_patch_and_keep_original_rejected() {
+    let app = test_app().await;
+    seed_fixture(&app.db).await;
+    let cookie = register_session_cookie(&app.app, "metyped@example.com").await;
+
+    // PATCH /me sets the typed locale/theme and returns no blob.
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::PATCH,
+        "/api/v1/me",
+        &cookie,
+        Some(json!({ "locale": "fr", "theme": "system" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["user"]["locale"], "fr");
+    assert_eq!(body["data"]["user"]["theme"], "system");
+    assert!(body["data"]["user"].get("settings").is_none());
+
+    // keep_original is rejected on the typed profile too.
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::PATCH,
+        "/api/v1/me",
+        &cookie,
+        Some(json!({ "keep_original": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_field_error(&body, "settings.keep_original_removed");
+
+    // The legacy profile still carries the opaque blob, byte-identical.
+    let (status, _headers, bytes) = call_raw(
+        &app.app,
+        Method::GET,
+        "/v1/users/me",
+        None,
+        None,
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body: Value = serde_json::from_slice(&bytes).expect("v1 me body must be JSON");
+    assert!(body["user"]["settings"].is_object(), "{body}");
+}
+
+#[tokio::test]
+async fn api_v1_compression_settings_get_put_and_png_level_regression() {
+    let app = test_app().await;
+    seed_fixture(&app.db).await;
+    let cookie = register_session_cookie(&app.app, "compression@example.com").await;
+
+    // Defaults are the balanced preset row: JPEG 85, PNG 2, strip on.
+    // Compression is future-uploads-only, stated on the wire.
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::GET,
+        "/api/v1/settings/compression",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["compression"]["preset"], "balanced");
+    assert_eq!(body["data"]["compression"]["jpeg_quality"], 85);
+    assert_eq!(body["data"]["compression"]["png_level"], 2);
+    assert_eq!(body["data"]["compression"]["strip_metadata"], true);
+    assert_eq!(body["data"]["compression"]["future_uploads_only"], true);
+
+    // A partial PUT stores the overrides and returns the full settings.
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::PUT,
+        "/api/v1/settings/compression",
+        &cookie,
+        Some(json!({ "jpeg_quality": 90, "png_level": 6, "strip_metadata": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["compression"]["preset"], "balanced");
+    assert_eq!(body["data"]["compression"]["jpeg_quality"], 90);
+    assert_eq!(body["data"]["compression"]["png_level"], 6);
+    assert_eq!(body["data"]["compression"]["strip_metadata"], false);
+
+    // Switching preset keeps the stored overrides (they win over the
+    // preset row — the same rule the compression jobs already apply).
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::PUT,
+        "/api/v1/settings/compression",
+        &cookie,
+        Some(json!({ "preset": "maximum" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["compression"]["preset"], "maximum");
+    assert_eq!(body["data"]["compression"]["jpeg_quality"], 90);
+    assert_eq!(body["data"]["compression"]["png_level"], 6);
+
+    // A fresh user switching to Maximum gets the preset-row values.
+    let cookie2 = register_session_cookie(&app.app, "compression2@example.com").await;
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::PUT,
+        "/api/v1/settings/compression",
+        &cookie2,
+        Some(json!({ "preset": "maximum" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["compression"]["jpeg_quality"], 75);
+    assert_eq!(body["data"]["compression"]["png_level"], 4);
+    assert_eq!(body["data"]["compression"]["strip_metadata"], true);
+
+    // Out-of-range / wrong-type values are 422 with a field detail.
+    for (patch, detail) in [
+        (json!({ "png_level": 99 }), "settings.invalid_png_level"),
+        (json!({ "png_level": 7 }), "settings.invalid_png_level"),
+        (
+            json!({ "jpeg_quality": 10 }),
+            "settings.invalid_jpeg_quality",
+        ),
+        (
+            json!({ "jpeg_quality": 100 }),
+            "settings.invalid_jpeg_quality",
+        ),
+        (
+            json!({ "strip_metadata": "yes" }),
+            "settings.invalid_strip_metadata",
+        ),
+        (
+            json!({ "preset": "ultra" }),
+            "settings.invalid_compression_preset",
+        ),
+    ] {
+        let (status, body) = call_cookie(
+            &app.app,
+            Method::PUT,
+            "/api/v1/settings/compression",
+            &cookie,
+            Some(patch),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_field_error(&body, detail);
+    }
+
+    // keep_original is rejected on the typed compression endpoint too.
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::PUT,
+        "/api/v1/settings/compression",
+        &cookie,
+        Some(json!({ "keep_original": false })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_field_error(&body, "settings.keep_original_removed");
+
+    // Item 1.11 regression: the legacy profile patch used to store a
+    // `png_level` of 99 without any validation (the validator checked
+    // only `png_optimization`). Both spellings are now rejected, while
+    // a valid level still stores.
+    for (patch, expected) in [
+        (
+            json!({ "settings": { "png_level": 99 } }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "settings": { "png_optimization": 99 } }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (json!({ "settings": { "png_level": 6 } }), StatusCode::OK),
+    ] {
+        let (status, body) = call_cookie(
+            &app.app,
+            Method::PATCH,
+            "/v1/users/me",
+            &cookie,
+            Some(patch),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn api_v1_storage_usage_is_used_only() {
+    let app = test_app().await;
+    seed_fixture(&app.db).await;
+    let (cookie, user_id) = register_user(&app.app, "storage@example.com").await;
+
+    // Empty drive: zero everywhere, a calculated_at timestamp, and no
+    // quota / total / plan field anywhere in the shape.
+    let before_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time")
+        .as_millis() as i64;
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::GET,
+        "/api/v1/storage/usage",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let storage = &body["data"]["storage"];
+    assert_eq!(storage["used_bytes"], 0);
+    assert_eq!(storage["versions_bytes"], 0);
+    assert_eq!(storage["by_category"]["image"], 0);
+    assert_eq!(storage["by_category"]["video"], 0);
+    assert_eq!(storage["by_category"]["audio"], 0);
+    assert_eq!(storage["by_category"]["other"], 0);
+    let calculated_at = storage["calculated_at"].as_i64().expect("calculated_at");
+    assert!(calculated_at >= before_ms, "{body}");
+    assert!(storage.get("quota_bytes").is_none(), "{body}");
+    assert!(storage.get("total_bytes").is_none(), "{body}");
+    assert!(storage.get("plan").is_none(), "{body}");
+    assert!(!body.to_string().contains("100 GB"), "{body}");
+
+    // One uploaded text file: live aggregate, categorised as other.
+    upload_file(&app.app, &user_id, "hello.txt", b"hello world").await;
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::GET,
+        "/api/v1/storage/usage",
+        &cookie,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let storage = &body["data"]["storage"];
+    assert_eq!(storage["used_bytes"], 11);
+    assert_eq!(storage["by_category"]["other"], 11);
+    assert_eq!(storage["by_category"]["image"], 0);
+    assert_eq!(storage["by_category"]["video"], 0);
+    assert_eq!(storage["by_category"]["audio"], 0);
+
+    // The replaced path is gone under /api/v1 — but /v1 keeps it.
+    let (status, _headers, bytes) = call_raw(
+        &app.app,
+        Method::GET,
+        "/api/v1/users/me/quota",
+        None,
+        None,
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let body: Value = serde_json::from_slice(&bytes).expect("fallback body must be JSON");
+    assert_eq!(body["error"]["code"], "not_found");
+    let (status, _headers, bytes) = call_raw(
+        &app.app,
+        Method::GET,
+        "/v1/users/me/quota",
+        None,
+        None,
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body: Value = serde_json::from_slice(&bytes).expect("v1 quota body must be JSON");
+    assert!(body.get("data").is_none(), "v1 must stay bare: {body}");
+    assert_eq!(body["quota"]["used_bytes"], 11);
 }

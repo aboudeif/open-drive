@@ -43,13 +43,15 @@ use crate::config::{
     COMPRESSION_PRESET_DEFAULT, Config, DISPLAY_NAME_FALLBACK, DISPLAY_NAME_MAX_CHARS,
     EMAIL_MAX_CHARS, FOLDER_MAX_DEPTH, JPEG_QUALITY_MAX, JPEG_QUALITY_MIN, MILLIS_PER_SECOND,
     PAGE_OVERFETCH_ROWS, PASSWORD_MAX_CHARS, PASSWORD_MIN_CHARS, PNG_OPTIMIZATION_MAX,
-    PNG_OPTIMIZATION_MIN, SESSION_TOKEN_BYTES, UPLOAD_JWT_LIFETIME_SECS_MAX,
-    UPLOAD_JWT_LIFETIME_SECS_MIN,
+    PNG_OPTIMIZATION_MIN, SESSION_TOKEN_BYTES, SUPPORTED_LOCALES, SUPPORTED_THEMES,
+    UPLOAD_JWT_LIFETIME_SECS_MAX, UPLOAD_JWT_LIFETIME_SECS_MIN,
 };
 use crate::db::{Db, SQLITE_UNIQUE_CONSTRAINT_CODE, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::hash::sha256_hex;
 use crate::types::{Cursor, Id, Page, PageParams, SortOrder};
+
+use super::compression::resolve_preset;
 
 /// The `kind` claim of an API (login) JWT.
 pub const TOKEN_KIND_API: &str = "api";
@@ -284,6 +286,73 @@ pub struct QuotaInfo {
     pub unlimited: bool,
 }
 
+/// A user profile as returned by the typed `/api/v1` endpoints (Phase
+/// 1, item 1.2): the same identity fields as [`UserProfile`], with
+/// `locale`/`theme` as typed fields — and no opaque `settings` blob.
+/// No avatar field: no avatar data exists anywhere in the user model,
+/// so none is invented.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TypedUserProfile {
+    pub id: String,
+    pub email: String,
+    pub display_name: String,
+    pub role: String,
+    pub quota_bytes: Option<u64>,
+    pub locale: String,
+    pub theme: String,
+    pub compression_preset: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Typed account settings for `GET/PATCH /api/v1/settings` (Phase 1,
+/// item 1.2): locale, theme and compression preset, all stored
+/// server-side in the `users` table (decision D-05).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSettings {
+    pub locale: String,
+    pub theme: String,
+    pub compression_preset: String,
+}
+
+/// Typed compression settings for `GET/PUT /api/v1/settings/compression`
+/// (Phase 1, item 1.2): the preset plus the effective per-format values
+/// (preset row + the user's overrides, resolved and clamped by
+/// [`resolve_preset`]). `future_uploads_only` is always `true`:
+/// compression settings apply to future uploads only — saving settings
+/// never re-encodes existing files (decision D-11).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompressionSettings {
+    pub preset: String,
+    pub jpeg_quality: u8,
+    pub png_level: u8,
+    pub strip_metadata: bool,
+    pub future_uploads_only: bool,
+}
+
+/// Used-only storage usage for `GET /api/v1/storage/usage` (Phase 1,
+/// item 1.3). There is no quota: no `quota_bytes`, no `total_bytes`,
+/// no plan/upsell fields anywhere in this shape. `used_bytes` and the
+/// per-category sums count current versions only (the same rule as
+/// [`QuotaInfo::used_bytes`]); `versions_bytes` counts older versions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageUsage {
+    pub used_bytes: u64,
+    pub versions_bytes: u64,
+    pub by_category: StorageByCategory,
+    pub calculated_at: i64,
+}
+
+/// Current-version bytes by file category. The keys are the stored
+/// `files.category` strings (`image` / `video` / `audio` / `other`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageByCategory {
+    pub image: u64,
+    pub video: u64,
+    pub audio: u64,
+    pub other: u64,
+}
+
 /// An API key as listed. Never contains the key itself (FR-E3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKeyInfo {
@@ -385,6 +454,8 @@ struct UserRow {
     role: String,
     quota_bytes: Option<i64>,
     compression_preset: String,
+    locale: String,
+    theme: String,
     settings: String,
     created_at: i64,
     updated_at: i64,
@@ -406,6 +477,25 @@ impl UserRow {
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
+    }
+
+    /// The typed `/api/v1` profile: typed `locale`/`theme`, no
+    /// `settings` blob (Phase 1, item 1.2).
+    fn into_typed_profile(self) -> TypedUserProfile {
+        TypedUserProfile {
+            id: self.id,
+            email: self.email,
+            display_name: self.display_name,
+            role: self.role,
+            quota_bytes: self
+                .quota_bytes
+                .map(|quota| u64::try_from(quota).unwrap_or(0)),
+            locale: self.locale,
+            theme: self.theme,
+            compression_preset: self.compression_preset,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
     }
 }
 
@@ -631,7 +721,7 @@ impl AuthService {
     pub async fn get_profile(&self, user_id: &str) -> AppResult<UserProfile> {
         let row: Option<UserRow> = sqlx::query_as(
             "SELECT id, email, password_hash, display_name, role, quota_bytes, \
-             compression_preset, settings, created_at, updated_at \
+             compression_preset, locale, theme, settings, created_at, updated_at \
              FROM users WHERE id = ?",
         )
         .bind(user_id)
@@ -757,7 +847,7 @@ impl AuthService {
         let email = validate_email(email)?;
         let row: Option<UserRow> = sqlx::query_as(
             "SELECT id, email, password_hash, display_name, role, quota_bytes, \
-             compression_preset, settings, created_at, updated_at \
+             compression_preset, locale, theme, settings, created_at, updated_at \
              FROM users WHERE email = ?",
         )
         .bind(&email)
@@ -883,7 +973,7 @@ impl AuthService {
         validate_password(new_password)?;
         let row: Option<UserRow> = sqlx::query_as(
             "SELECT id, email, password_hash, display_name, role, quota_bytes, \
-             compression_preset, settings, created_at, updated_at \
+             compression_preset, locale, theme, settings, created_at, updated_at \
              FROM users WHERE id = ?",
         )
         .bind(user_id)
@@ -1041,6 +1131,293 @@ impl AuthService {
             unlimited: profile.quota_bytes.is_none(),
         })
     }
+
+    // -- typed settings (Phase 1, item 1.2) ----------------------------------
+
+    /// Typed profile for `GET /api/v1/me`: typed `locale`/`theme`, no
+    /// opaque `settings` blob. `Err(NotFound)` when there is no user.
+    pub async fn get_typed_profile(&self, user_id: &str) -> AppResult<TypedUserProfile> {
+        let row: Option<UserRow> = sqlx::query_as(
+            "SELECT id, email, password_hash, display_name, role, quota_bytes, \
+             compression_preset, locale, theme, settings, created_at, updated_at \
+             FROM users WHERE id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        Ok(row.ok_or(AppError::NotFound)?.into_typed_profile())
+    }
+
+    /// Update the typed profile (`PATCH /api/v1/me`): display name,
+    /// locale, theme and compression preset. Each `Some` value is
+    /// validated; `None` leaves the stored value alone. The opaque
+    /// `settings` blob is never read or written here.
+    pub async fn update_typed_profile(
+        &self,
+        user_id: &str,
+        display_name: Option<String>,
+        locale: Option<String>,
+        theme: Option<String>,
+        compression_preset: Option<String>,
+    ) -> AppResult<TypedUserProfile> {
+        let current = self.get_typed_profile(user_id).await?;
+        let display_name = match display_name {
+            Some(name) => validate_display_name(&name)?,
+            None => current.display_name.clone(),
+        };
+        let locale = match locale {
+            Some(locale) => {
+                validate_locale(&locale)?;
+                locale
+            }
+            None => current.locale.clone(),
+        };
+        let theme = match theme {
+            Some(theme) => {
+                validate_theme(&theme)?;
+                theme
+            }
+            None => current.theme.clone(),
+        };
+        let compression_preset = match compression_preset {
+            Some(preset) => {
+                validate_compression_preset_name(&preset)?;
+                preset
+            }
+            None => current.compression_preset.clone(),
+        };
+        sqlx::query(
+            "UPDATE users SET display_name = ?, compression_preset = ?, \
+             locale = ?, theme = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&display_name)
+        .bind(&compression_preset)
+        .bind(&locale)
+        .bind(&theme)
+        .bind(now_epoch_ms())
+        .bind(user_id)
+        .execute(self.db.pool())
+        .await?;
+        self.get_typed_profile(user_id).await
+    }
+
+    /// Typed settings for `GET /api/v1/settings`.
+    pub async fn get_settings(&self, user_id: &str) -> AppResult<UserSettings> {
+        let row: Option<(String, String, String)> =
+            sqlx::query_as("SELECT locale, theme, compression_preset FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(self.db.pool())
+                .await?;
+        let (locale, theme, compression_preset) = row.ok_or(AppError::NotFound)?;
+        Ok(UserSettings {
+            locale,
+            theme,
+            compression_preset,
+        })
+    }
+
+    /// Update typed settings (`PATCH /api/v1/settings`). Each `Some`
+    /// value is validated against the named constants; `None` leaves
+    /// the stored value alone.
+    pub async fn update_settings(
+        &self,
+        user_id: &str,
+        locale: Option<String>,
+        theme: Option<String>,
+        compression_preset: Option<String>,
+    ) -> AppResult<UserSettings> {
+        let current = self.get_settings(user_id).await?;
+        let locale = match locale {
+            Some(locale) => {
+                validate_locale(&locale)?;
+                locale
+            }
+            None => current.locale.clone(),
+        };
+        let theme = match theme {
+            Some(theme) => {
+                validate_theme(&theme)?;
+                theme
+            }
+            None => current.theme.clone(),
+        };
+        let compression_preset = match compression_preset {
+            Some(preset) => {
+                validate_compression_preset_name(&preset)?;
+                preset
+            }
+            None => current.compression_preset.clone(),
+        };
+        sqlx::query(
+            "UPDATE users SET locale = ?, theme = ?, compression_preset = ?, \
+             updated_at = ? WHERE id = ?",
+        )
+        .bind(&locale)
+        .bind(&theme)
+        .bind(&compression_preset)
+        .bind(now_epoch_ms())
+        .bind(user_id)
+        .execute(self.db.pool())
+        .await?;
+        self.get_settings(user_id).await
+    }
+
+    /// Typed compression settings for `GET /api/v1/settings/compression`:
+    /// the preset row plus the user's overrides, resolved and clamped.
+    pub async fn get_compression_settings(&self, user_id: &str) -> AppResult<CompressionSettings> {
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT compression_preset, settings FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(self.db.pool())
+                .await?;
+        let (preset, settings_json) = row.ok_or(AppError::NotFound)?;
+        let resolved = resolve_preset(&preset, Some(&settings_json))?;
+        Ok(CompressionSettings {
+            preset: resolved.preset.as_str().to_string(),
+            jpeg_quality: resolved.jpeg_quality,
+            png_level: resolved.png_level,
+            strip_metadata: resolved.strip_metadata,
+            future_uploads_only: true,
+        })
+    }
+
+    /// Update typed compression settings (`PUT /api/v1/settings/compression`).
+    /// Each `Some` value is validated against the named config ranges;
+    /// `None` leaves the stored value alone, so a partial PUT returns
+    /// the full resolved settings. Overrides are stored as top-level
+    /// keys in `users.settings` JSON (the storage
+    /// [`resolve_preset`] already reads); a preset change updates the
+    /// `users.compression_preset` column. Any stored `keep_original`
+    /// key is dropped on write — the setting was removed in Phase 1
+    /// (item 1.15) and the original is always kept.
+    pub async fn update_compression_settings(
+        &self,
+        user_id: &str,
+        preset: Option<String>,
+        jpeg_quality: Option<u8>,
+        png_level: Option<u8>,
+        strip_metadata: Option<bool>,
+    ) -> AppResult<CompressionSettings> {
+        if let Some(preset) = &preset {
+            validate_compression_preset_name(preset)?;
+        }
+        if let Some(quality) = jpeg_quality
+            && !(JPEG_QUALITY_MIN..=JPEG_QUALITY_MAX).contains(&quality)
+        {
+            return Err(AppError::validation_failed("settings.invalid_jpeg_quality"));
+        }
+        if let Some(level) = png_level
+            && !(PNG_OPTIMIZATION_MIN..=PNG_OPTIMIZATION_MAX).contains(&level)
+        {
+            return Err(AppError::validation_failed("settings.invalid_png_level"));
+        }
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT compression_preset, settings FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(self.db.pool())
+                .await?;
+        let (current_preset, settings_json) = row.ok_or(AppError::NotFound)?;
+        let mut settings: Value =
+            serde_json::from_str(&settings_json).unwrap_or(Value::Object(Default::default()));
+        let merged = settings
+            .as_object_mut()
+            .ok_or_else(|| AppError::validation_failed("auth.settings_not_object"))?;
+        if let Some(quality) = jpeg_quality {
+            merged.insert("jpeg_quality".to_string(), Value::from(u64::from(quality)));
+        }
+        if let Some(level) = png_level {
+            merged.insert("png_level".to_string(), Value::from(u64::from(level)));
+        }
+        if let Some(strip) = strip_metadata {
+            merged.insert("strip_metadata".to_string(), Value::from(strip));
+        }
+        merged.remove("keep_original");
+        if let Some(nested) = merged.get_mut("compression").and_then(Value::as_object_mut) {
+            nested.remove("keep_original");
+        }
+        let new_preset = preset.unwrap_or(current_preset);
+        let settings_json = serde_json::to_string(&settings)?;
+        sqlx::query(
+            "UPDATE users SET compression_preset = ?, settings = ?, updated_at = ? \
+             WHERE id = ?",
+        )
+        .bind(&new_preset)
+        .bind(&settings_json)
+        .bind(now_epoch_ms())
+        .bind(user_id)
+        .execute(self.db.pool())
+        .await?;
+        self.get_compression_settings(user_id).await
+    }
+
+    /// Used-only storage usage for `GET /api/v1/storage/usage`
+    /// (Phase 1, item 1.3): live aggregates, no quota, no total, no
+    /// plan. `used_bytes` and the per-category sums count current
+    /// versions only (the [`AuthService::quota`] rule); the sums are
+    /// grouped by the stored `files.category` value.
+    pub async fn storage_usage(&self, user_id: &str) -> AppResult<StorageUsage> {
+        let quota = self.quota(user_id).await?;
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT f.category, COALESCE(SUM(v.size_bytes), 0) FROM files f \
+             JOIN versions v ON v.id = f.current_version_id \
+             WHERE f.owner_id = ? AND f.is_deleted = 0 GROUP BY f.category",
+        )
+        .bind(user_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut by_category = StorageByCategory::default();
+        for (category, bytes) in rows {
+            let bytes = u64::try_from(bytes).unwrap_or(0);
+            match category.as_str() {
+                "image" => by_category.image += bytes,
+                "video" => by_category.video += bytes,
+                "audio" => by_category.audio += bytes,
+                _ => by_category.other += bytes,
+            }
+        }
+        Ok(StorageUsage {
+            used_bytes: quota.used_bytes,
+            versions_bytes: quota.versions_bytes,
+            by_category,
+            calculated_at: now_epoch_ms(),
+        })
+    }
+}
+
+/// Validate a locale code against the supported list (`config.rs` —
+/// the single server-side list, mirroring the frontend picker).
+/// Anything else is a 422 naming the field.
+pub fn validate_locale(locale: &str) -> AppResult<()> {
+    if SUPPORTED_LOCALES.contains(&locale) {
+        Ok(())
+    } else {
+        Err(AppError::validation_failed("settings.invalid_locale"))
+    }
+}
+
+/// Validate an appearance theme (`light` / `dark` / `system`).
+pub fn validate_theme(theme: &str) -> AppResult<()> {
+    if SUPPORTED_THEMES.contains(&theme) {
+        Ok(())
+    } else {
+        Err(AppError::validation_failed("settings.invalid_theme"))
+    }
+}
+
+/// Validate a compression preset name against the data file
+/// (`data/compression-presets.json` — the single source of truth for
+/// preset names, never a re-listed literal array).
+fn validate_compression_preset_name(preset: &str) -> AppResult<()> {
+    if valid_compression_presets()?
+        .iter()
+        .any(|name| name == preset)
+    {
+        Ok(())
+    } else {
+        Err(AppError::validation_failed(
+            "settings.invalid_compression_preset",
+        ))
+    }
 }
 
 /// Validate one known settings key against the named config constants.
@@ -1055,7 +1432,15 @@ fn validate_setting_value(key: &str, value: &Value) -> AppResult<()> {
                 return Err(invalid());
             }
         }
-        "png_optimization" => {
+        // Phase 1, item 1.11: the wire key is `png_level` (the route
+        // merges the flat field as `png_level` and the compression
+        // service reads `png_level`), but this validator used to check
+        // only `png_optimization` — so a `png_level` value saved via
+        // `PATCH /v1/users/me` fell into the pass-through arm and
+        // bypassed range validation entirely. Both spellings are
+        // validated now; `png_optimization` stays accepted for any
+        // client that already sends it.
+        "png_level" | "png_optimization" => {
             let level = value.as_u64().ok_or_else(invalid)?;
             if level < u64::from(PNG_OPTIMIZATION_MIN) || level > u64::from(PNG_OPTIMIZATION_MAX) {
                 return Err(invalid());

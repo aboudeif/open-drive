@@ -254,6 +254,28 @@ pub const THUMBNAIL_DIR_NAME: &str = "thumbnails";
 pub const IMAGE_BYTES_PER_PIXEL_RGBA: u64 = 4;
 
 // ---------------------------------------------------------------------------
+// User settings (Phase 1, item 1.2; decision D-05)
+// ---------------------------------------------------------------------------
+
+/// Supported UI locale codes, in picker order. The single server-side
+/// list; it mirrors the frontend `available_locales()` picker (NFR-C4:
+/// one list per layer, not one per call site). The codes are identifiers,
+/// not user-facing strings, so they live here as a constant, not in a
+/// locale file.
+pub const SUPPORTED_LOCALES: &[&str] = &["en", "ar", "fr", "es", "de", "pt", "tr", "ru", "hi"];
+
+/// Default locale for new users (English, the product default).
+pub const LOCALE_DEFAULT: &str = "en";
+
+/// Supported appearance themes. The stored string is the contract with
+/// the `users.theme` column (migration 0022).
+pub const SUPPORTED_THEMES: &[&str] = &["light", "dark", "system"];
+
+/// Default theme for new users (light — mirrors the frontend
+/// `Theme::default`, which is `Light`).
+pub const THEME_DEFAULT: &str = "light";
+
+// ---------------------------------------------------------------------------
 // Thumbnails / media (FR-D4)
 // ---------------------------------------------------------------------------
 
@@ -894,6 +916,17 @@ mod tests {
 
     fn empty_map() -> HashMap<String, String> {
         HashMap::new()
+    }
+
+    #[test]
+    fn settings_defaults_are_supported_values() {
+        // The migration 0022 column defaults ('en' / 'light') must agree
+        // with these named constants; a drift here means new users get a
+        // locale/theme the typed settings endpoints would reject.
+        assert!(SUPPORTED_LOCALES.contains(&LOCALE_DEFAULT));
+        assert!(SUPPORTED_THEMES.contains(&THEME_DEFAULT));
+        assert_eq!(SUPPORTED_LOCALES.len(), 9);
+        assert_eq!(SUPPORTED_THEMES.len(), 3);
     }
 
     #[test]
