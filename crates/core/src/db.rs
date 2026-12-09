@@ -16,6 +16,21 @@ use crate::error::AppResult;
 /// is never inspected for anything else.
 pub const SQLITE_UNIQUE_CONSTRAINT_CODE: &str = "2067";
 
+/// SQLite error code for a locked database (`SQLITE_BUSY`, primary code
+/// 5): another connection holds the write lock. The busy handler waits
+/// for it, so surfacing this code means the handler gave up.
+pub const SQLITE_BUSY_CODE: &str = "5";
+
+/// SQLite extended error code when the busy handler times out
+/// (`SQLITE_BUSY_TIMEOUT`, 261).
+pub const SQLITE_BUSY_TIMEOUT_CODE: &str = "261";
+
+/// SQLite extended error code for a stale read snapshot
+/// (`SQLITE_BUSY_SNAPSHOT`, 517): a concurrent writer committed between
+/// this statement's read and its write upgrade. It is returned
+/// immediately — the busy handler does not wait for it.
+pub const SQLITE_BUSY_SNAPSHOT_CODE: &str = "517";
+
 /// Cloneable database handle. The pool is cheap to clone and is shared
 /// across the whole server (handlers, job worker, services).
 #[derive(Debug, Clone)]

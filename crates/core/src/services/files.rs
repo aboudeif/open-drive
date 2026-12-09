@@ -35,7 +35,10 @@ use crate::config::{
     MAX_NAME_CHARS, MEDIA_SNIFF_BYTES, MILLIS_PER_SECOND, PAGE_OVERFETCH_ROWS, ROOT_FOLDER_NAME,
     SECS_PER_DAY, TRASH_RETENTION_DAYS,
 };
-use crate::db::{Db, SQLITE_UNIQUE_CONSTRAINT_CODE, now_epoch_ms};
+use crate::db::{
+    Db, SQLITE_BUSY_CODE, SQLITE_BUSY_SNAPSHOT_CODE, SQLITE_BUSY_TIMEOUT_CODE,
+    SQLITE_UNIQUE_CONSTRAINT_CODE, now_epoch_ms,
+};
 use crate::error::{AppError, AppResult};
 use crate::hash::BLAKE3_HEX_LEN;
 use crate::jobs::{JobKind, JobQueue};
@@ -57,6 +60,22 @@ const TRASH_RETENTION_MS: i64 =
 /// budget `JOB_MAX_ATTEMPTS` in `config.rs`: the two share the value 3
 /// by coincidence, not by design — do not merge them.
 const VERSION_INSERT_MAX_ATTEMPTS: u32 = 3;
+
+/// Whether a sqlx error is SQLite lock contention: `SQLITE_BUSY` (5),
+/// `SQLITE_BUSY_TIMEOUT` (261) or `SQLITE_BUSY_SNAPSHOT` (517). In an
+/// optimistic-concurrency path this means a concurrent writer won the
+/// row, so the caller's `base_version` is stale and the right answer is
+/// a 409, not a 500. The message text is never inspected.
+fn is_lock_contention(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db_err) => db_err.code().is_some_and(|code| {
+            code == SQLITE_BUSY_CODE
+                || code == SQLITE_BUSY_TIMEOUT_CODE
+                || code == SQLITE_BUSY_SNAPSHOT_CODE
+        }),
+        _ => false,
+    }
+}
 
 /// Validate a file or folder name (FR-F1): non-empty, at most
 /// [`MAX_NAME_CHARS`] characters, no path separators, no NUL, and never
@@ -646,6 +665,9 @@ pub async fn list_children(
 /// so two concurrent writers cannot both win. Note the metadata version
 /// is separate from the content version: an overwrite does not change
 /// it, so a rename after an overwrite is not a false conflict.
+/// Lock contention on the UPDATE itself is also a 409: it means a
+/// concurrent writer committed first, so the caller's base_version is
+/// stale by the time the write lands.
 pub async fn rename_or_move_file(
     db: &Db,
     actor: &Actor,
@@ -699,7 +721,7 @@ pub async fn rename_or_move_file(
     // is what a pre-transaction snapshot returns.
     let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
     let mut tx = db.pool().begin().await?;
-    let changed = sqlx::query(
+    let changed = match sqlx::query(
         "UPDATE files SET name = ?, folder_id = ?, metadata_version = metadata_version + 1, updated_at = ? \
          WHERE id = ? AND metadata_version = ?",
     )
@@ -709,8 +731,18 @@ pub async fn rename_or_move_file(
     .bind(file_id)
     .bind(file.version)
     .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    .await
+    {
+        Ok(done) => done.rows_affected(),
+        Err(err) if is_lock_contention(&err) => {
+            // Lost the write race: a concurrent writer committed first.
+            // The caller's base_version is stale, so this is a 409,
+            // not a 500 (see `is_lock_contention`).
+            tx.rollback().await?;
+            return Err(AppError::Conflict);
+        }
+        Err(err) => return Err(err.into()),
+    };
     if changed == 0 {
         // Another writer moved the metadata version meanwhile; roll back.
         tx.rollback().await?;
@@ -805,7 +837,7 @@ pub async fn rename_or_move_folder(
     // name/path.
     let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
     let mut tx = db.pool().begin().await?;
-    let changed = sqlx::query(
+    let changed = match sqlx::query(
         "UPDATE folders SET name = ?, parent_id = ?, version = version + 1, updated_at = ? \
          WHERE id = ? AND version = ?",
     )
@@ -815,8 +847,18 @@ pub async fn rename_or_move_folder(
     .bind(folder_id)
     .bind(folder.version)
     .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    .await
+    {
+        Ok(done) => done.rows_affected(),
+        Err(err) if is_lock_contention(&err) => {
+            // Lost the write race: a concurrent writer committed first.
+            // The caller's base_version is stale, so this is a 409,
+            // not a 500 (see `is_lock_contention`).
+            tx.rollback().await?;
+            return Err(AppError::Conflict);
+        }
+        Err(err) => return Err(err.into()),
+    };
     if changed == 0 {
         tx.rollback().await?;
         return Err(AppError::Conflict);
