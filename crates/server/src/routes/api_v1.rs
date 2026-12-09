@@ -1,15 +1,26 @@
 //! `/api/v1`-only routes (Phase 1).
 //!
-//! The shared API routes (files, favorites, search, activity, …) are
-//! mounted under both `/v1` and `/api/v1` by `app::build_router` with
-//! the same resource paths; this module holds only the endpoints that
+//! The shared API routes (favorites, search, activity, …) are mounted
+//! under both `/v1` (via their legacy `routes`) and `/api/v1` (via
+//! their `routes_api_v1` where the paths differ, else `routes`) by
+//! `app::build_router`; this module holds only the endpoints that
 //! exist under `/api/v1` and have no `/v1` counterpart:
 //!
+//! - `GET /api/v1/nodes`, `GET /api/v1/nodes/{id}`,
+//!   `PATCH /api/v1/nodes/{id}`, `DELETE /api/v1/nodes/{id}` — the
+//!   file/folder resources, renamed from `/files…` (Batch 1.5).
 //! - `POST /api/v1/nodes/{id}/move` — move a file or folder (1.6).
 //! - `GET /api/v1/nodes/{id}/path` — breadcrumb path, root first (1.6).
+//! - `POST /api/v1/folders` — dedicated folder creation (Batch 1.5).
+//! - `GET /api/v1/trash`, `POST /api/v1/trash/{id}/restore`,
+//!   `DELETE /api/v1/trash/{id}` — trash routes (Batch 1.5); the
+//!   `?trash=true` / `?permanent=true` flag forms keep working under
+//!   `/v1/files`.
 //! - `GET /api/v1/activity/{id}` — one log event (1.7).
 //! - `GET /api/v1/shares` — the caller's own share links (1.8).
 //!
+//! The handlers themselves live in `routes::files` (nodes, folders,
+//! trash) and are shared with the legacy mount; only the paths differ.
 //! Responses here are bare JSON like everywhere else; the
 //! `{data, meta}` / `{error}` envelope is applied by the
 //! [`envelope::api_envelope`] middleware that layers over the
@@ -17,7 +28,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
@@ -31,13 +42,28 @@ use open_drive_core::services::shares::list_shares_for_user;
 use open_drive_core::types::{Cursor, PageParams, SortOrder};
 
 use super::auth::{CurrentUser, request_meta};
+use super::files::{
+    create_folder_handler, delete_handler, get_item_handler, list_files_handler,
+    list_trash_handler, patch_handler, permanent_delete_handler, restore_handler,
+};
 
 /// Build the `/api/v1`-only router. Paths are relative; the router
 /// is merged into the `/api/v1` nest by `app::build_router`.
 pub fn routes(_state: AppState) -> Router<AppState> {
     Router::new()
+        .route("/nodes", get(list_files_handler))
+        .route(
+            "/nodes/{id}",
+            get(get_item_handler)
+                .patch(patch_handler)
+                .delete(delete_handler),
+        )
         .route("/nodes/{id}/move", post(move_node_handler))
         .route("/nodes/{id}/path", get(node_path_handler))
+        .route("/folders", post(create_folder_handler))
+        .route("/trash", get(list_trash_handler))
+        .route("/trash/{id}/restore", post(restore_handler))
+        .route("/trash/{id}", delete(permanent_delete_handler))
         .route("/activity/{id}", get(activity_event_handler))
         .route("/shares", get(list_own_shares_handler))
 }

@@ -1,9 +1,19 @@
 //! File/folder HTTP routes (doc 03 §5; doc 02 FR-F1–F10, FR-E1–E2).
 //!
+//! `routes` is the legacy mount: every path below keeps its `/v1`
+//! shape and is mounted under `/v1` only. `routes_api_v1` is the
+//! renamed mount (Phase 1, Batch 1.5): under `/api/v1` the list /
+//! single-item / rename / delete resources live at `/nodes`, folder
+//! creation at `/folders`, and only the `/files/{id}/…` sub-resources
+//! that keep their path (content, download, versions) plus the
+//! multipart upload (`POST /files`) stay under `/files`.
+//!
 //! - `GET /v1/files` — cursor listing (`parent_id`, `category` filters)
 //! - `GET /v1/files/{id}` — file or folder metadata
 //! - `GET /v1/files/{id}/content` — streaming download with Range for
 //!   files; a ZIP archive of the folder's contents for folders (FR-F10)
+//! - `GET /v1/files/{id}/download` — same bytes, always `attachment`
+//!   (an `/api/v1`-only alias; see [`download_attachment_handler`])
 //! - `POST /v1/files` — small-file multipart upload, or folder creation
 //!   (JSON `{"kind": "folder", ...}`)
 //! - `PATCH /v1/files/{id}` — rename / move (optimistic concurrency)
@@ -62,6 +72,7 @@ const FOLDER_ZIP_CONTENT_TYPE: &str = "application/zip";
 
 /// Build the files router. Takes the shared state for the
 /// `Router<AppState>` type; handlers read state from the extractor.
+/// Legacy mount: mounted under `/v1` only, paths unchanged.
 pub fn routes(state: AppState) -> Router<AppState> {
     let multipart_limit = usize::try_from(state.config.small_upload_max_bytes)
         .unwrap_or(usize::MAX)
@@ -81,6 +92,31 @@ pub fn routes(state: AppState) -> Router<AppState> {
         )
         .route("/files/{id}/content", get(download_handler))
         .route("/files/{id}/restore", post(restore_handler))
+        .route("/files/{id}/versions", get(list_versions_handler))
+        .route(
+            "/files/{id}/versions/{version_id}/restore",
+            post(restore_version_handler),
+        )
+}
+
+/// Build the `/api/v1` files router (Batch 1.5 renames): only the
+/// routes that keep their `/files` path under `/api/v1` — the
+/// multipart small-file upload, the content/download sub-resources,
+/// and versions. List / single-item / rename / delete live at
+/// `/nodes`, folder creation at `/folders`, trash at `/trash` (all
+/// registered by `routes::api_v1`); the old `/files` list/item/
+/// restore paths do not exist on this mount.
+pub fn routes_api_v1(state: AppState) -> Router<AppState> {
+    let multipart_limit = usize::try_from(state.config.small_upload_max_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_add(MULTIPART_FORM_OVERHEAD_BYTES);
+    Router::new()
+        .route(
+            "/files",
+            post(upload_multipart_handler).layer(DefaultBodyLimit::max(multipart_limit)),
+        )
+        .route("/files/{id}/content", get(download_handler))
+        .route("/files/{id}/download", get(download_attachment_handler))
         .route("/files/{id}/versions", get(list_versions_handler))
         .route(
             "/files/{id}/versions/{version_id}/restore",
@@ -113,10 +149,35 @@ pub struct ListQuery {
     pub page_token: Option<String>,
 }
 
-async fn list_files_handler(
+pub(crate) async fn list_files_handler(
     State(state): State<AppState>,
     user: CurrentUser,
     Query(query): Query<ListQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    list_page(&state, &user, &query, query.trash.unwrap_or(false)).await
+}
+
+/// `GET /api/v1/trash` — the trashed items under one parent (root
+/// when `parent_id` is omitted), same sort / pagination as the node
+/// list. The `trash` query flag is ignored here: this route IS the
+/// trash view, so `trash=true` is forced. The `?trash=true` flag form
+/// keeps working under `/v1/files` (and under `/api/v1/files` it
+/// never existed — there is no `GET /api/v1/files`).
+pub(crate) async fn list_trash_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Query(query): Query<ListQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    list_page(&state, &user, &query, true).await
+}
+
+/// Shared list implementation for the node list and the trash view;
+/// `trash` selects live items (`false`) or trashed ones (`true`).
+async fn list_page(
+    state: &AppState,
+    user: &CurrentUser,
+    query: &ListQuery,
+    trash: bool,
 ) -> AppResult<Json<serde_json::Value>> {
     let page_size = PageParams {
         page_size: query.page_size,
@@ -141,7 +202,7 @@ async fn list_files_handler(
         ListChildrenParams {
             parent_id: query.parent_id.as_deref(),
             category: query.category.as_deref(),
-            trash: query.trash.unwrap_or(false),
+            trash,
             page_size,
             sort,
             order,
@@ -152,7 +213,7 @@ async fn list_files_handler(
     Ok(Json(serde_json::to_value(page)?))
 }
 
-async fn get_item_handler(
+pub(crate) async fn get_item_handler(
     State(state): State<AppState>,
     user: CurrentUser,
     Path(id): Path<String>,
@@ -203,20 +264,60 @@ where
     }
 }
 
-async fn download_handler(
+pub(crate) async fn download_handler(
     State(state): State<AppState>,
     user: CurrentUser,
     Path(id): Path<String>,
     headers: HeaderMap,
     Query(query): Query<DownloadQuery>,
 ) -> AppResult<Response> {
-    match load_download_variant(&state.db, &user.as_actor(), &id, query.variant.as_deref()).await {
+    download_inner(
+        &state,
+        &user,
+        &id,
+        &headers,
+        query.variant.as_deref(),
+        query.download.unwrap_or(false),
+    )
+    .await
+}
+
+/// `GET /api/v1/files/{id}/download` — thin alias for the content
+/// endpoint that always forces `Content-Disposition: attachment`
+/// (equivalent to `content?download=1`, spec rows #20/#21). The
+/// `?variant=` parameter still applies; a `?download=` flag, if
+/// given, is ignored because the answer is always a download.
+pub(crate) async fn download_attachment_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<DownloadQuery>,
+) -> AppResult<Response> {
+    download_inner(&state, &user, &id, &headers, query.variant.as_deref(), true).await
+}
+
+/// Shared download implementation for [`download_handler`] and
+/// [`download_attachment_handler`]: resolve the variant, record the
+/// `file.downloaded` event best-effort, then serve the bytes
+/// (or a folder ZIP for folders). `attachment` adds
+/// `Content-Disposition: attachment`; without it the response is
+/// inline (no `Content-Disposition` header).
+async fn download_inner(
+    state: &AppState,
+    user: &CurrentUser,
+    id: &str,
+    headers: &HeaderMap,
+    variant: Option<&str>,
+    attachment: bool,
+) -> AppResult<Response> {
+    match load_download_variant(&state.db, &user.as_actor(), id, variant).await {
         Ok(target) => {
             let content_type = target
                 .detected_mime
                 .clone()
                 .unwrap_or_else(|| FALLBACK_CONTENT_TYPE.to_string());
-            let meta = request_meta(&headers);
+            let meta = request_meta(headers);
             // The download itself is the `file.downloaded` event (FR-L2); it is
             // recorded best-effort AFTER the response is built, in its own
             // transaction — a logging failure must never fail a download.
@@ -247,21 +348,14 @@ async fn download_handler(
                     let _ = tx.commit().await;
                 }
             });
-            serve_download(
-                &state,
-                &target,
-                &headers,
-                &content_type,
-                query.download.unwrap_or(false),
-            )
-            .await
+            serve_download(state, &target, headers, &content_type, attachment).await
         }
         // Not a downloadable file: it may be a folder, whose download
         // is a ZIP archive (FR-F10) — or nothing at all. A folder used
         // to fall through here as a JSON 404, which a browser following
         // a `download` link saved as a `.json` file (2026-12-09). Any
         // other error propagates unchanged.
-        Err(AppError::NotFound) => serve_folder_zip(&state, &user, &id, &headers).await,
+        Err(AppError::NotFound) => serve_folder_zip(state, user, id, headers).await,
         Err(err) => Err(err),
     }
 }
@@ -589,6 +683,55 @@ async fn create_handler(
     let Json(req) = axum::Json::<CreateFolderRequest>::from_request(request, &state)
         .await
         .map_err(|_| AppError::validation_failed("file.invalid_create"))?;
+    create_folder_inner(&state, &user, &headers, req).await
+}
+
+/// `POST /api/v1/files` — multipart small-file upload ONLY. The folder
+/// payload that `POST /v1/files` also accepts moved to
+/// `POST /api/v1/folders`; a JSON body here is a validation failure,
+/// not a folder.
+pub(crate) async fn upload_multipart_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    headers: HeaderMap,
+    request: Request,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !content_type.starts_with("multipart/form-data") {
+        return Err(AppError::validation_failed("upload.invalid_multipart"));
+    }
+    let file = upload_multipart(&state, &user, headers, request).await?;
+    Ok((StatusCode::CREATED, Json(serde_json::to_value(file)?)))
+}
+
+/// `POST /api/v1/folders` — dedicated folder creation, split out from
+/// the folder payload of `POST /files` (doc 12 §2 row #9). JSON only;
+/// a non-folder payload is a validation failure.
+pub(crate) async fn create_folder_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    headers: HeaderMap,
+    request: Request,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    let Json(req) = axum::Json::<CreateFolderRequest>::from_request(request, &state)
+        .await
+        .map_err(|_| AppError::validation_failed("file.invalid_create"))?;
+    create_folder_inner(&state, &user, &headers, req).await
+}
+
+/// Shared folder-creation body for [`create_handler`] (legacy JSON
+/// branch) and [`create_folder_handler`]: the payload must describe a
+/// folder (`{"kind": "folder", ...}` or the Drive-style folder MIME
+/// type); anything else is a validation failure.
+async fn create_folder_inner(
+    state: &AppState,
+    user: &CurrentUser,
+    headers: &HeaderMap,
+    req: CreateFolderRequest,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
     let is_folder = req.kind.as_deref() == Some("folder")
         || req
             .mime_type
@@ -598,7 +741,7 @@ async fn create_handler(
     if !is_folder {
         return Err(AppError::validation_failed("file.invalid_create"));
     }
-    let meta = request_meta(&headers);
+    let meta = request_meta(headers);
     let folder = create_folder(
         &state.db,
         &user.as_actor(),
@@ -731,7 +874,7 @@ pub struct PatchRequest {
     pub base_version: i64,
 }
 
-async fn patch_handler(
+pub(crate) async fn patch_handler(
     State(state): State<AppState>,
     user: CurrentUser,
     headers: HeaderMap,
@@ -785,7 +928,7 @@ pub struct DeleteQuery {
     pub permanent: Option<bool>,
 }
 
-async fn delete_handler(
+pub(crate) async fn delete_handler(
     State(state): State<AppState>,
     user: CurrentUser,
     headers: HeaderMap,
@@ -818,7 +961,34 @@ async fn delete_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn restore_handler(
+/// `DELETE /api/v1/trash/{id}` — permanent deletion of a trashed
+/// item (doc 12 §2 row #29). Unlike `DELETE /nodes/{id}` there is no
+/// `?permanent=` flag to read: this route IS the permanent delete, so
+/// it always takes the permanent path. The service enforces the same
+/// rules as the `?permanent=true` flag form: a live (untrashed) item
+/// is a validation failure (`file.not_trashed`), and a freshly trashed
+/// item is a 409 until the trash-retention window
+/// ([`TRASH_RETENTION_DAYS`]) has passed.
+pub(crate) async fn permanent_delete_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> AppResult<StatusCode> {
+    let meta = request_meta(&headers);
+    let actor = user.as_actor();
+    if get_file_including_deleted(&state.db, &actor, &id)
+        .await
+        .is_ok()
+    {
+        permanently_delete_file(&state.db, &actor, &meta, &id).await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    permanently_delete_folder(&state.db, &actor, &meta, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn restore_handler(
     State(state): State<AppState>,
     user: CurrentUser,
     headers: HeaderMap,

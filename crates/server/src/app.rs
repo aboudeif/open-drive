@@ -1,18 +1,22 @@
 //! Router construction (doc 03 §5).
 //!
-//! Every route module registers RELATIVE paths (`/files`, `/search`,
-//! …) and the modules are merged into one API router, which is then
-//! mounted twice:
+//! Two API mounts share most route modules, with different paths for
+//! the renamed resources (Phase 1, Batch 1.5):
 //!
-//! - under `/v1` — the legacy mount, with the current bare-body
-//!   responses untouched (the frontend still calls it until the
+//! - under `/v1` — the legacy mount, with the current paths and bare
+//!   bodies untouched (the frontend still calls it until the
 //!   frontend-switch batch);
 //! - under `/api/v1` — the new mount, layered with the
 //!   [`envelope::api_envelope`] middleware, which re-wraps JSON bodies
-//!   in the `{data, meta}` / `{error}` envelope (Phase 1 item 1.1),
-//!   and merged with the `/api/v1`-only routes
+//!   in the `{data, meta}` / `{error}` envelope (Phase 1 item 1.1).
+//!   Its files/auth resources are the renamed ones
+//!   (`routes::files::routes_api_v1`, `routes::auth_api::routes_api_v1`:
+//!   `/nodes`, `/folders`, `/trash`, `/me`, `GET /auth/session`, the
+//!   `/files/{id}/download` alias) plus the `/api/v1`-only routes
 //!   (`routes::api_v1`: node move/path, single activity event, own
-//!   shares list).
+//!   shares list) and the unchanged resources at their existing paths
+//!   (favorites, tus, comments, activity, shares, compression, media,
+//!   search).
 //!
 //! The public share-embed routes (`/s/{token}/preview`,
 //! `/s/{token}/content`) live outside both prefixes and are
@@ -35,9 +39,10 @@ use crate::state::AppState;
 
 /// Build the application router from shared state.
 ///
-/// The API modules register relative paths and are merged into one
-/// router, mounted under both `/v1` (bare bodies) and `/api/v1`
-/// (enveloped bodies, plus the `/api/v1`-only routes).
+/// The legacy modules mount under `/v1` with their current paths and
+/// bare bodies; the `/api/v1` mount uses the renamed files/auth
+/// routers plus the unchanged modules, the `/api/v1`-only routes, and
+/// the envelope middleware.
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
         .merge(crate::routes::auth_api::routes(state.clone()))
@@ -50,9 +55,27 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::routes::compression::routes(state.clone()))
         .merge(crate::routes::media::routes(state.clone()))
         .merge(crate::routes::search::routes(state.clone()));
-    let api_v1 = api
-        .clone()
+    let api_v1 = Router::new()
+        .merge(crate::routes::auth_api::routes_api_v1(state.clone()))
+        .merge(crate::routes::files::routes_api_v1(state.clone()))
+        .merge(crate::routes::favorites::routes(state.clone()))
+        .merge(crate::routes::tus::routes(state.clone()))
+        .merge(crate::routes::comments::routes(state.clone()))
+        .merge(crate::routes::activity::routes(state.clone()))
+        .merge(crate::routes::shares::routes(state.clone()))
+        .merge(crate::routes::compression::routes(state.clone()))
+        .merge(crate::routes::media::routes(state.clone()))
+        .merge(crate::routes::search::routes(state.clone()))
         .merge(crate::routes::api_v1::routes(state.clone()))
+        // Unmatched `/api/v1/*` paths answer 404 with the standard
+        // error body (enveloped by the middleware below), never the
+        // SPA fallback: a removed or mistyped API path must not return
+        // the frontend's `index.html` or the `frontend_not_built`
+        // placeholder. This is what makes the Batch 1.5 renames
+        // provable — the old `/api/v1/files…` paths 404 instead of
+        // falling through. The fallback is registered BEFORE the layer
+        // so the envelope middleware wraps its response too.
+        .fallback(api_v1_not_found)
         .layer(from_fn(crate::routes::envelope::api_envelope));
     let mut router = Router::new()
         .route("/healthz", get(healthz))
@@ -94,6 +117,12 @@ pub fn build_router(state: AppState) -> Router {
             crate::middleware::dynamic_cors,
         ))
         .layer(from_fn(crate::middleware::security_headers))
+}
+
+/// Fallback for unmatched `/api/v1/*` paths: the standard 404 error
+/// (see [`build_router`]).
+async fn api_v1_not_found() -> open_drive_core::error::AppError {
+    open_drive_core::error::AppError::NotFound
 }
 
 /// Liveness endpoint: `{"status":"ok"}`. Used by the e2e smoke test and

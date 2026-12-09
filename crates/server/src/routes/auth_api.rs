@@ -67,6 +67,7 @@ const API_KEY_HEADER_NAME: &str = "x-api-key";
 /// Build the auth router. The `state` argument is required by the
 /// merge convention (`Router<AppState>`); handlers read state through
 /// the `State` extractor, so the value itself is not used here.
+/// Legacy mount: mounted under `/v1` only, paths unchanged.
 pub fn routes(state: AppState) -> Router<AppState> {
     let _ = state;
     Router::new()
@@ -75,6 +76,26 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/auth/logout", post(logout))
         .route("/auth/change-password", post(change_password))
         .route("/users/me", get(get_me).patch(update_me))
+        .route("/users/me/quota", get(get_quota))
+        .route("/tokens/upload", post(mint_upload_token))
+        .route("/api-keys", post(create_api_key).get(list_api_keys))
+        .route("/api-keys/{id}", delete(revoke_api_key))
+}
+
+/// Build the `/api/v1` auth router (Batch 1.5 renames): the auth
+/// flows keep their paths, the profile moves from `/users/me` to
+/// `/me`, and `GET /auth/session` is new. `/users/me/quota` keeps its
+/// path for now — the storage-usage endpoint that replaces it is the
+/// next batch's job (Phase 1 item 1.3), not this one.
+pub fn routes_api_v1(state: AppState) -> Router<AppState> {
+    let _ = state;
+    Router::new()
+        .route("/auth/register", post(register))
+        .route("/auth/login", post(login))
+        .route("/auth/logout", post(logout))
+        .route("/auth/change-password", post(change_password))
+        .route("/auth/session", get(session))
+        .route("/me", get(get_me).patch(update_me))
         .route("/users/me/quota", get(get_quota))
         .route("/tokens/upload", post(mint_upload_token))
         .route("/api-keys", post(create_api_key).get(list_api_keys))
@@ -421,7 +442,28 @@ async fn change_password(
     Ok(Json(json!({ "user": user })))
 }
 
-/// `GET /v1/users/me`.
+/// `GET /api/v1/auth/session` — session introspection (doc 12 §2.2
+/// #1). Returns the current caller summary: the profile (same DTO as
+/// `GET /me`), how the caller authenticated (`session` / `api_jwt` /
+/// `api_key`), and whether they are an admin. Any credential the auth
+/// layer accepts counts; with no (or an invalid) credential the answer
+/// is 401. No avatar field: no avatar data exists anywhere in the user
+/// model, so none is invented. No session expiry is reported: API-JWT
+/// and API-key callers have no session to expire.
+async fn session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, AppError> {
+    let context = authenticate(&state, &headers).await?;
+    let user = service(&state).get_profile(&context.user_id).await?;
+    Ok(Json(json!({
+        "user": user,
+        "method": context.method.as_str(),
+        "is_admin": context.is_admin,
+    })))
+}
+
+/// `GET /v1/users/me` / `GET /api/v1/me`.
 async fn get_me(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -431,7 +473,7 @@ async fn get_me(
     Ok(Json(json!({ "user": user })))
 }
 
-/// `PATCH /v1/users/me` (FR-C1 settings surface). Session or API JWT.
+/// `PATCH /v1/users/me` / `PATCH /api/v1/me` (FR-C1 settings surface). Session or API JWT.
 /// Flat settings fields (`jpeg_quality`, `png_level`,
 /// `strip_metadata`, `keep_original`, `language`) are merged into the
 /// `settings` object before the service call; an explicit `settings`

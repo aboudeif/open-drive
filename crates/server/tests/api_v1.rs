@@ -1,7 +1,11 @@
-//! Integration tests for the `/api/v1` mount (Phase 1, Batch 1):
-//! envelope, dual mount, node move/path, single activity event,
+//! Integration tests for the `/api/v1` mount (Phase 1, Batches 1 +
+//! 1.5): envelope, dual mount, node move/path, single activity event,
 //! own shares list, download attachment, favorites ordering,
-//! files sort, and search params.
+//! node sort, and search params — plus the Batch 1.5 resource
+//! renames: `/nodes`, `/folders`, `/trash`, `/me`, `/auth/session`,
+//! the `/files/{id}/download` alias, and proof that the old
+//! `/api/v1/files…` / `/api/v1/users/me` paths no longer exist
+//! (while `/v1` keeps them byte-identical).
 //!
 //! Unlike the other suites, which merge individual route modules,
 //! this suite drives the REAL production router
@@ -73,9 +77,17 @@ async fn test_app() -> ApiV1App {
     ApiV1App { app, db, dir }
 }
 
-/// One multipart upload call (single `file` field), against the real
-/// router. Returns the created file's id.
-async fn upload_file(app: &Router, user: &str, filename: &str, content: &[u8]) -> String {
+/// One multipart upload call (single `file` field) against the real
+/// router, to `uri` (`/v1/files` for the legacy mount,
+/// `/api/v1/files` for the renamed mount). Returns the created
+/// file's id.
+async fn upload_file_to(
+    app: &Router,
+    user: &str,
+    uri: &str,
+    filename: &str,
+    content: &[u8],
+) -> String {
     let boundary = "api-v1-test-boundary";
     let mut body: Vec<u8> = Vec::new();
     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -88,14 +100,14 @@ async fn upload_file(app: &Router, user: &str, filename: &str, content: &[u8]) -
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let request = Request::builder()
         .method(Method::POST)
-        .uri("/v1/files")
+        .uri(uri)
         .header("x-test-user-id", user)
         .header(
             "content-type",
             format!("multipart/form-data; boundary={boundary}"),
         )
         .body(Body::from(body))
-        .expect("build request");
+        .expect("upload request");
     let response = app
         .clone()
         .oneshot(request)
@@ -106,7 +118,16 @@ async fn upload_file(app: &Router, user: &str, filename: &str, content: &[u8]) -
         .await
         .expect("read body");
     let value: Value = serde_json::from_slice(&bytes).expect("upload body must be JSON");
-    value["id"].as_str().expect("uploaded file id").to_string()
+    // The legacy mount returns the bare file; the /api/v1 mount
+    // envelopes it under `data`.
+    let file = value.get("data").unwrap_or(&value);
+    file["id"].as_str().expect("uploaded file id").to_string()
+}
+
+/// Multipart upload to the legacy mount (the helper the Batch 1
+/// tests use).
+async fn upload_file(app: &Router, user: &str, filename: &str, content: &[u8]) -> String {
+    upload_file_to(app, user, "/v1/files", filename, content).await
 }
 
 #[tokio::test]
@@ -114,7 +135,7 @@ async fn api_v1_envelopes_success_and_v1_stays_bare() {
     let app = test_app().await;
     seed_fixture(&app.db).await;
 
-    let (status, body) = call(&app.app, Method::GET, "/api/v1/files", OWNER, None).await;
+    let (status, body) = call(&app.app, Method::GET, "/api/v1/nodes", OWNER, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
         body.get("data").is_some(),
@@ -139,7 +160,7 @@ async fn api_v1_envelopes_success_and_v1_stays_bare() {
     let (status, headers, _) = call_raw(
         &app.app,
         Method::GET,
-        "/api/v1/files",
+        "/api/v1/nodes",
         OWNER,
         None,
         &[("x-request-id", "test-request-1")],
@@ -162,7 +183,7 @@ async fn api_v1_envelopes_errors_with_details_for_validation() {
     let (status, body) = call(
         &app.app,
         Method::GET,
-        "/api/v1/files/does-not-exist",
+        "/api/v1/nodes/does-not-exist",
         OWNER,
         None,
     )
@@ -188,7 +209,7 @@ async fn api_v1_envelopes_errors_with_details_for_validation() {
     let (status, body) = call(
         &app.app,
         Method::GET,
-        "/api/v1/files?sort=bogus",
+        "/api/v1/nodes?sort=bogus",
         OWNER,
         None,
     )
@@ -432,14 +453,14 @@ async fn api_v1_favorites_order_is_newest_first() {
 }
 
 #[tokio::test]
-async fn api_v1_files_sort_and_dto_enrichment() {
+async fn api_v1_nodes_sort_and_dto_enrichment() {
     let app = test_app().await;
     seed_fixture(&app.db).await;
 
     let (status, body) = call(
         &app.app,
         Method::GET,
-        "/api/v1/files?sort=name&order=asc",
+        "/api/v1/nodes?sort=name&order=asc",
         OWNER,
         None,
     )
@@ -469,7 +490,7 @@ async fn api_v1_files_sort_and_dto_enrichment() {
     // The seeded folder-1 is the caller's root folder (the earliest
     // top-level folder), so it is not listed as its own child; its
     // enrichment is checked via the single-item endpoint instead.
-    let (status, body) = call(&app.app, Method::GET, "/api/v1/files/folder-1", OWNER, None).await;
+    let (status, body) = call(&app.app, Method::GET, "/api/v1/nodes/folder-1", OWNER, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let folder = &body["data"];
     assert_eq!(folder["kind"], "folder");
@@ -558,4 +579,516 @@ async fn api_v1_tus_location_uses_api_prefix() {
         location.contains("/api/v1/uploads/"),
         "Location must use the /api/v1 prefix: {location}"
     );
+}
+
+/// Register a fresh user through the real `/api/v1/auth/register`
+/// flow and return the session cookie pair
+/// (`open_drive_session=…`, without attributes) for later calls.
+async fn register_session_cookie(app: &Router, email: &str) -> String {
+    let (status, headers, bytes) = call_raw(
+        app,
+        Method::POST,
+        "/api/v1/auth/register",
+        None,
+        Some(json!({
+            "email": email,
+            "password": "correct-horse-battery-staple",
+            "display_name": "Test User",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let set_cookie = headers
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .expect("register must set a session cookie")
+        .to_string();
+    set_cookie
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_string()
+}
+
+#[tokio::test]
+async fn api_v1_nodes_rename_and_old_files_paths_are_gone() {
+    let app = test_app().await;
+    seed_fixture(&app.db).await;
+
+    // List + single item live at /nodes now.
+    let (status, body) = call(&app.app, Method::GET, "/api/v1/nodes", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["data"].as_array().expect("nodes");
+    assert!(items.iter().any(|item| item["id"] == "file-1"), "{body}");
+    let (status, body) = call(&app.app, Method::GET, "/api/v1/nodes/file-1", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["kind"], "file");
+
+    // Rename through /nodes (the seeded file's metadata version is 1,
+    // as in the Batch 1 move test).
+    let (status, body) = call(
+        &app.app,
+        Method::PATCH,
+        "/api/v1/nodes/file-1",
+        OWNER,
+        Some(json!({ "name": "renamed.pdf", "base_version": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["name"], "renamed.pdf");
+
+    // Trash through /nodes, then the node is gone from the live list.
+    // (A real uploaded file: the seeded rows have no version, so
+    // `trash_file` — which writes a delete-marker version — refuses
+    // them with 409. Uploaded files have a current version.)
+    let uploaded = upload_file_to(
+        &app.app,
+        "user-owner",
+        "/api/v1/files",
+        "trash-me.txt",
+        b"x",
+    )
+    .await;
+    let (status, _) = call(
+        &app.app,
+        Method::DELETE,
+        &format!("/api/v1/nodes/{uploaded}"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &app.app,
+        Method::GET,
+        &format!("/api/v1/nodes/{uploaded}"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The old /api/v1/files… paths no longer exist: the /api/v1
+    // fallback answers 404 with the enveloped error body. The one
+    // exception is `GET /api/v1/files` itself: `POST /files` still
+    // exists on that path (multipart upload), so a GET is 405
+    // (method not allowed), not 404.
+    for (method, uri, expected) in [
+        (
+            Method::GET,
+            "/api/v1/files".to_string(),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::GET,
+            "/api/v1/files/file-1".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::PATCH,
+            "/api/v1/files/file-1".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/files/file-1".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::POST,
+            "/api/v1/files/file-1/restore".to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, _, bytes) = call_raw(&app.app, method, &uri, OWNER, None, &[]).await;
+        assert_eq!(status, expected, "{uri}");
+        if expected == StatusCode::NOT_FOUND {
+            let body: Value = serde_json::from_slice(&bytes).expect("fallback body must be JSON");
+            assert_eq!(body["error"]["code"], "not_found", "{uri}: {body}");
+        }
+    }
+
+    // /v1 keeps the old paths, byte-identical (bare bodies).
+    let (status, bare) = call(&app.app, Method::GET, "/v1/files/file-1", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{bare}");
+    assert!(bare.get("data").is_none(), "v1 must stay bare: {bare}");
+    assert_eq!(bare["name"], "renamed.pdf");
+    let (status, bare) = call(&app.app, Method::GET, "/v1/files", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{bare}");
+    assert!(bare.get("items").is_some(), "v1 keeps items: {bare}");
+}
+
+#[tokio::test]
+async fn api_v1_folders_create_and_files_upload_split() {
+    let app = test_app().await;
+    seed_fixture(&app.db).await;
+
+    // Dedicated folder creation under /api/v1.
+    let (status, body) = call(
+        &app.app,
+        Method::POST,
+        "/api/v1/folders",
+        OWNER,
+        Some(json!({ "kind": "folder", "name": "Projects" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["kind"], "folder");
+    assert_eq!(body["data"]["name"], "Projects");
+    assert!(body["data"]["parent_id"].is_string());
+
+    // A duplicate name under the same parent is a conflict.
+    let (status, _) = call(
+        &app.app,
+        Method::POST,
+        "/api/v1/folders",
+        OWNER,
+        Some(json!({ "kind": "folder", "name": "Projects" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // A payload that does not describe a folder is rejected.
+    let (status, body) = call(
+        &app.app,
+        Method::POST,
+        "/api/v1/folders",
+        OWNER,
+        Some(json!({ "name": "NoKind" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_failed");
+
+    // The same folder JSON sent to POST /api/v1/files is rejected:
+    // that route is multipart upload only now.
+    let (status, body) = call(
+        &app.app,
+        Method::POST,
+        "/api/v1/files",
+        OWNER,
+        Some(json!({ "kind": "folder", "name": "NotHere" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation_failed");
+
+    // Multipart upload still works under /api/v1/files (enveloped).
+    let file_id = upload_file_to(
+        &app.app,
+        "user-owner",
+        "/api/v1/files",
+        "api-file.txt",
+        b"api",
+    )
+    .await;
+    let (status, body) = call(
+        &app.app,
+        Method::GET,
+        &format!("/api/v1/nodes/{file_id}"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["name"], "api-file.txt");
+
+    // The legacy folder payload still works under /v1 (bare body).
+    let (status, bare) = call(
+        &app.app,
+        Method::POST,
+        "/v1/files",
+        OWNER,
+        Some(json!({ "kind": "folder", "name": "Legacy" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{bare}");
+    assert!(bare.get("data").is_none(), "v1 must stay bare: {bare}");
+    assert_eq!(bare["kind"], "folder");
+}
+
+#[tokio::test]
+async fn api_v1_trash_routes_and_v1_flag_forms() {
+    let app = test_app().await;
+    seed_fixture(&app.db).await;
+    // A real uploaded file (root parent): the seeded rows have no
+    // version, so `trash_file` — which writes a delete-marker version
+    // — refuses them with 409. Uploaded files have a current version.
+    let file_id = upload_file_to(
+        &app.app,
+        "user-owner",
+        "/api/v1/files",
+        "trash-me.txt",
+        b"x",
+    )
+    .await;
+
+    // Trash it through /nodes.
+    let (status, _) = call(
+        &app.app,
+        Method::DELETE,
+        &format!("/api/v1/nodes/{file_id}"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // The trash view is per-parent: it shows at the root…
+    let (status, body) = call(&app.app, Method::GET, "/api/v1/trash", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["data"].as_array().expect("trash items");
+    assert!(items.iter().any(|item| item["id"] == file_id), "{body}");
+
+    // …but not under an unrelated folder. (folder-1 IS the owner's
+    // root folder — the earliest top-level folder — so it cannot serve
+    // as the "other parent" here; a fresh child folder can.)
+    let (status, body) = call(
+        &app.app,
+        Method::POST,
+        "/api/v1/folders",
+        OWNER,
+        Some(json!({ "kind": "folder", "name": "Elsewhere" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let elsewhere = body["data"]["id"].as_str().expect("folder id").to_string();
+    let (status, body) = call(
+        &app.app,
+        Method::GET,
+        &format!("/api/v1/trash?parent_id={elsewhere}"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["data"].as_array().expect("trash items");
+    assert!(!items.iter().any(|item| item["id"] == file_id), "{body}");
+
+    // The ?trash=true flag form still works under /v1.
+    let (status, bare) = call(&app.app, Method::GET, "/v1/files?trash=true", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{bare}");
+    let items = bare["items"].as_array().expect("v1 trash items");
+    assert!(items.iter().any(|item| item["id"] == file_id), "{bare}");
+
+    // The old restore path is gone (404 via the /api/v1 fallback).
+    let (status, _) = call(
+        &app.app,
+        Method::POST,
+        &format!("/api/v1/files/{file_id}/restore"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Restore through /trash; the node is live again.
+    let (status, body) = call(
+        &app.app,
+        Method::POST,
+        &format!("/api/v1/trash/{file_id}/restore"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["id"], file_id);
+    let (status, _) = call(
+        &app.app,
+        Method::GET,
+        &format!("/api/v1/nodes/{file_id}"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Re-trash, then permanent delete is refused by the 30-day
+    // retention gate (409), not by a missing route.
+    let (status, _) = call(
+        &app.app,
+        Method::DELETE,
+        &format!("/api/v1/nodes/{file_id}"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = call(
+        &app.app,
+        Method::DELETE,
+        &format!("/api/v1/trash/{file_id}"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // A live item cannot be permanently deleted through /trash.
+    let (status, body) = call(
+        &app.app,
+        Method::DELETE,
+        "/api/v1/trash/file-2",
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["details"]["detail"], "file.not_trashed");
+
+    // The same rule applies to the /v1 ?permanent=true flag form.
+    let (status, bare) = call(
+        &app.app,
+        Method::DELETE,
+        "/v1/files/file-2?permanent=true",
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bare}");
+    assert_eq!(bare["code"], "validation_failed");
+}
+
+#[tokio::test]
+async fn api_v1_me_and_session() {
+    let app = test_app().await;
+    seed_fixture(&app.db).await;
+    let cookie = register_session_cookie(&app.app, "me@example.com").await;
+
+    // GET /me returns the profile with the opaque settings JSON kept.
+    let (status, _headers, body) = call_raw(
+        &app.app,
+        Method::GET,
+        "/api/v1/me",
+        None,
+        None,
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).expect("me body must be JSON");
+    assert_eq!(body["data"]["user"]["email"], "me@example.com");
+    assert!(body["data"]["user"]["settings"].is_object());
+    assert!(body["data"]["user"].get("avatar").is_none());
+
+    // PATCH /me updates the display name.
+    let (status, _headers, body) = call_raw(
+        &app.app,
+        Method::PATCH,
+        "/api/v1/me",
+        None,
+        Some(json!({ "display_name": "Renamed Owner" })),
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).expect("me body must be JSON");
+    assert_eq!(body["data"]["user"]["display_name"], "Renamed Owner");
+
+    // Session introspection: same caller, method + admin flag.
+    let (status, _headers, body) = call_raw(
+        &app.app,
+        Method::GET,
+        "/api/v1/auth/session",
+        None,
+        None,
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).expect("session body must be JSON");
+    assert_eq!(body["data"]["method"], "session");
+    assert_eq!(body["data"]["is_admin"], false);
+    assert_eq!(body["data"]["user"]["email"], "me@example.com");
+
+    // No credential at all is 401.
+    let (status, _) = call(&app.app, Method::GET, "/api/v1/auth/session", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // The old profile path is gone under /api/v1 even authenticated.
+    let (status, _, bytes) = call_raw(
+        &app.app,
+        Method::GET,
+        "/api/v1/users/me",
+        None,
+        None,
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let body: Value = serde_json::from_slice(&bytes).expect("fallback body must be JSON");
+    assert_eq!(body["error"]["code"], "not_found");
+
+    // …but it still works under /v1 (bare body).
+    let (status, _headers, body) = call_raw(
+        &app.app,
+        Method::GET,
+        "/v1/users/me",
+        None,
+        None,
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let body: Value = serde_json::from_slice(&body).expect("v1 me body must be JSON");
+    assert!(body.get("data").is_none(), "v1 must stay bare: {body}");
+    assert_eq!(body["user"]["email"], "me@example.com");
+}
+
+#[tokio::test]
+async fn api_v1_download_alias_forces_attachment() {
+    let app = test_app().await;
+    seed_fixture(&app.db).await;
+    let file_id = upload_file(&app.app, "user-owner", "hello.txt", b"hello world").await;
+
+    // The alias always attaches, with no ?download flag needed.
+    let (status, headers, bytes) = call_raw(
+        &app.app,
+        Method::GET,
+        &format!("/api/v1/files/{file_id}/download"),
+        OWNER,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let disposition = headers
+        .get("content-disposition")
+        .and_then(|value| value.to_str().ok())
+        .expect("attachment disposition");
+    assert!(disposition.starts_with("attachment;"), "{disposition}");
+    assert!(disposition.contains("hello.txt"), "{disposition}");
+    assert_eq!(bytes, b"hello world");
+
+    // ?variant=original still applies on the alias.
+    let (status, headers, bytes) = call_raw(
+        &app.app,
+        Method::GET,
+        &format!("/api/v1/files/{file_id}/download?variant=original"),
+        OWNER,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get("content-disposition").is_some());
+    assert_eq!(bytes, b"hello world");
+
+    // Another owner's file is not found (no existence oracle).
+    let (status, _, _) = call_raw(
+        &app.app,
+        Method::GET,
+        &format!("/api/v1/files/{file_id}/download"),
+        OTHER,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
