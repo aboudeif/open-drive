@@ -2,10 +2,11 @@
 //!
 //! Thin translation layer: it extracts the authenticated caller (the
 //! [`CurrentUser`] extension Stream 2's auth layer inserts — these
-//! routes never parse credentials themselves), resolves pagination, and
-//! calls [`search_files`]. No business rule lives in this handler: the
-//! `MATCH` sanitiser, BM25 ranking, excerpts and SQL access scoping all
-//! live in `open-drive-core`'s search service.
+//! routes never parse credentials themselves), resolves pagination and
+//! the search options, and calls [`search_files_with_options`]. No
+//! business rule lives in this handler: the `MATCH` sanitiser, BM25
+//! ranking, excerpts and SQL access scoping all live in
+//! `open-drive-core`'s search service.
 //!
 //! Errors: `401` without the auth extension; `422` (`validation_failed`)
 //! for an empty/overlong query or an invalid page token — the client
@@ -19,9 +20,12 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde::Serialize;
 
-use open_drive_core::error::AppResult;
-use open_drive_core::services::search::{SearchCursor, SearchHit, search_files};
-use open_drive_core::types::PageParams;
+use open_drive_core::error::{AppError, AppResult};
+use open_drive_core::services::files::{Category, get_folder};
+use open_drive_core::services::search::{
+    SearchHit, SearchOptions, SearchScope, SearchSortKey, search_files_with_options,
+};
+use open_drive_core::types::{PageParams, SortOrder};
 
 use crate::state::AppState;
 
@@ -48,6 +52,20 @@ pub fn routes(_state: AppState) -> Router<AppState> {
 pub struct SearchQuery {
     /// Raw user query; sanitised by the search service before `MATCH`.
     pub q: String,
+    /// Search scope: `all` (default) or `folder` (requires
+    /// `parent_id`).
+    pub scope: Option<String>,
+    /// The folder id for `scope=folder`; alone it also implies folder
+    /// scope. `scope=all` with a `parent_id` is a validation error.
+    pub parent_id: Option<String>,
+    /// File category filter: `image` / `audio` / `video` / `other`.
+    pub kind: Option<String>,
+    /// Sort key: `relevance` (default) / `updated_at` / `name` /
+    /// `created_at`. `order` is ignored for relevance (rank order is
+    /// fixed: best match first).
+    pub sort: Option<String>,
+    /// Sort direction: `asc` / `desc` (default).
+    pub order: Option<String>,
     /// Requested page size; defaults and clamps per FR-F8.
     pub page_size: Option<u32>,
     /// Opaque cursor from a previous response's `next_page_token`.
@@ -73,21 +91,61 @@ async fn search_handler(
         page_size: params.page_size,
         page_token: params.page_token,
     };
-    let cursor = match &page.page_token {
-        Some(token) => Some(SearchCursor::decode(token)?),
+    // Resolve the scope: `parent_id` alone implies folder scope;
+    // `scope=all` with a `parent_id` is a contradiction.
+    let scope = match (params.scope.as_deref(), params.parent_id.as_deref()) {
+        (Some("folder"), Some(parent_id)) | (None, Some(parent_id)) => {
+            let folder = get_folder(&state.db, &user.as_actor(), parent_id).await?;
+            if folder.is_deleted {
+                return Err(AppError::NotFound);
+            }
+            SearchScope::Folder(parent_id.to_string())
+        }
+        (Some("folder"), None) => {
+            return Err(AppError::validation_failed(
+                "search.folder_scope_requires_parent",
+            ));
+        }
+        (Some("all"), Some(_)) => {
+            return Err(AppError::validation_failed(
+                "search.parent_id_requires_folder_scope",
+            ));
+        }
+        (Some("all"), None) | (None, None) => SearchScope::All,
+        (Some(_), _) => {
+            return Err(AppError::validation_failed("search.invalid_scope"));
+        }
+    };
+    let kind = match params.kind.as_deref() {
+        Some(value) => Some(Category::from_db_value(value)?),
         None => None,
     };
-    let (items, next) = search_files(
+    let sort = match params.sort.as_deref() {
+        Some(value) => SearchSortKey::parse(value)?,
+        None => SearchSortKey::Relevance,
+    };
+    let order = match params.order.as_deref() {
+        Some(value) => SortOrder::parse(value)?,
+        None => SortOrder::Desc,
+    };
+    let options = SearchOptions {
+        scope,
+        kind,
+        sort,
+        order,
+    };
+    let (items, next) = search_files_with_options(
         &state.db,
         &user.as_actor(),
         &params.q,
         page.page_size(),
-        cursor,
+        options,
+        page.page_token.as_deref(),
     )
     .await?;
     Ok(Json(SearchResponse {
         items,
-        next_page_token: next.map(|cursor| cursor.encode()),
+        next_page_token: next,
     }))
 }
 

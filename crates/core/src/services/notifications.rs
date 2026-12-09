@@ -16,7 +16,7 @@ use sqlx::{Sqlite, Transaction};
 
 use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
-use crate::types::{Cursor, Id, Page, PageParams};
+use crate::types::{Cursor, Id, Page, PageParams, SortOrder};
 
 /// Notification kinds (FR-M6). The stored strings are the contract and
 /// are data, not code: see [`NOTIFICATION_KINDS`].
@@ -126,6 +126,7 @@ pub async fn list_notifications(
     db: &Db,
     user_id: &str,
     params: &PageParams,
+    order: SortOrder,
 ) -> AppResult<Page<NotificationView>> {
     let page_size = params.page_size();
     let cursor = params.cursor()?;
@@ -135,15 +136,24 @@ pub async fn list_notifications(
     );
     query.push_bind(user_id);
     if let Some(cursor) = &cursor {
-        query.push(" AND (created_at < ");
+        let op = order.keyset_op();
+        query.push(" AND (created_at ");
+        query.push(op);
+        query.push(" ");
         query.push_bind(cursor.created_at_ms);
         query.push(" OR (created_at = ");
         query.push_bind(cursor.created_at_ms);
-        query.push(" AND id < ");
+        query.push(" AND id ");
+        query.push(op);
+        query.push(" ");
         query.push_bind(&cursor.id);
         query.push("))");
     }
-    query.push(" ORDER BY created_at DESC, id DESC LIMIT ");
+    query.push(" ORDER BY created_at ");
+    query.push(order.sql());
+    query.push(", id ");
+    query.push(order.sql());
+    query.push(" LIMIT ");
     query.push_bind(i64::from(page_size) + 1);
     let rows: Vec<NotificationRow> = query.build_query_as().fetch_all(db.pool()).await?;
     let has_more = rows.len() > page_size as usize;

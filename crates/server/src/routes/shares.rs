@@ -55,6 +55,7 @@ use open_drive_core::services::shares::{
     find_share_by_token, increment_download_count_tx, list_shares_for_file, preview_content,
     public_metadata, revoke_share, unlock_share, update_share, validate_share_session,
 };
+use open_drive_core::types::SortOrder;
 
 use super::auth::{CurrentUser, request_meta};
 use super::files::{FALLBACK_CONTENT_TYPE, serve_download, upload_multipart_as};
@@ -192,13 +193,31 @@ async fn preview_handler(
 }
 
 /// `GET /v1/files/{id}/shares` — the caller's own links on a file
-/// (owner only), newest first. No cursor: a file's link list is short.
+/// (owner only). No cursor: a file's link list is short. `sort` must
+/// be `created_at` (the only key) when given; `order` is `asc` /
+/// `desc` (default).
+#[derive(Debug, Deserialize)]
+pub struct FileSharesQuery {
+    pub sort: Option<String>,
+    pub order: Option<String>,
+}
+
 async fn list_file_shares_handler(
     State(state): State<AppState>,
     user: CurrentUser,
     Path(file_id): Path<String>,
+    Query(query): Query<FileSharesQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let items = list_shares_for_file(&state.db, &user.as_actor(), &file_id).await?;
+    if let Some(sort) = query.sort.as_deref()
+        && sort != "created_at"
+    {
+        return Err(AppError::validation_failed("list.invalid_sort"));
+    }
+    let order = match query.order.as_deref() {
+        Some(value) => SortOrder::parse(value)?,
+        None => SortOrder::Desc,
+    };
+    let items = list_shares_for_file(&state.db, &user.as_actor(), &file_id, order).await?;
     Ok(Json(json!({ "items": items, "next_page_token": null })))
 }
 

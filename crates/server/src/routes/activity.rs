@@ -19,9 +19,10 @@ use serde::Deserialize;
 use crate::state::AppState;
 use open_drive_core::error::AppResult;
 use open_drive_core::services::activity::{
-    ActivityCursor, ExportFormat, LogFilters, export_log, list_file_timeline, list_log,
+    ActivityCursor, ExportFormat, LogFilters, TimelineFilters, export_log, list_file_timeline,
+    list_log,
 };
-use open_drive_core::types::PageParams;
+use open_drive_core::types::{PageParams, SortOrder};
 
 use super::auth::{CurrentUser, error_response, request_meta};
 
@@ -41,6 +42,8 @@ pub fn routes(_state: AppState) -> Router<AppState> {
 pub struct TimelineQuery {
     pub category: Option<String>,
     pub actor_id: Option<String>,
+    /// Sort direction: `asc` / `desc` (default).
+    pub order: Option<String>,
     pub page_size: Option<u32>,
     pub page_token: Option<String>,
 }
@@ -60,12 +63,20 @@ async fn file_timeline_handler(
         Some(token) => Some(ActivityCursor::decode(token)?),
         None => None,
     };
+    let order = match query.order.as_deref() {
+        Some(value) => SortOrder::parse(value)?,
+        None => SortOrder::Desc,
+    };
+    let filters = TimelineFilters {
+        category: query.category.as_deref(),
+        actor_id: query.actor_id.as_deref(),
+        order,
+    };
     let page = list_file_timeline(
         &state.db,
         &user.as_actor(),
         &file_id,
-        query.category.as_deref(),
-        query.actor_id.as_deref(),
+        &filters,
         page_size,
         cursor,
     )
@@ -80,6 +91,10 @@ pub struct LogQuery {
     pub actor_id: Option<String>,
     pub action: Option<String>,
     pub resource_id: Option<String>,
+    pub category: Option<String>,
+    pub target_type: Option<String>,
+    /// Sort direction: `asc` / `desc` (default).
+    pub order: Option<String>,
     pub from: Option<i64>,
     pub to: Option<i64>,
     pub page_size: Option<u32>,
@@ -100,14 +115,28 @@ async fn log_handler(
         Some(token) => Some(ActivityCursor::decode(token)?),
         None => None,
     };
+    let order = match query.order.as_deref() {
+        Some(value) => SortOrder::parse(value)?,
+        None => SortOrder::Desc,
+    };
     let filters = LogFilters {
         actor_id: query.actor_id,
         action: query.action,
         resource_id: query.resource_id,
         from_ms: query.from,
         to_ms: query.to,
+        category: query.category,
+        target_type: query.target_type,
     };
-    let page = list_log(&state.db, &user.as_actor(), &filters, page_size, cursor).await?;
+    let page = list_log(
+        &state.db,
+        &user.as_actor(),
+        &filters,
+        page_size,
+        order,
+        cursor,
+    )
+    .await?;
     Ok(Json(serde_json::to_value(page)?))
 }
 
@@ -118,6 +147,8 @@ pub struct ExportQuery {
     pub actor_id: Option<String>,
     pub action: Option<String>,
     pub resource_id: Option<String>,
+    pub category: Option<String>,
+    pub target_type: Option<String>,
     pub from: Option<i64>,
     pub to: Option<i64>,
 }
@@ -141,6 +172,8 @@ async fn export_handler(
         resource_id: query.resource_id,
         from_ms: query.from,
         to_ms: query.to,
+        category: query.category,
+        target_type: query.target_type,
     };
     match export_log(&state.db, &user.as_actor(), &filters, format, &meta).await {
         Ok(exported) => {

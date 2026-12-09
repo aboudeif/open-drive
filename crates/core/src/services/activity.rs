@@ -39,6 +39,7 @@ use crate::config::{
 use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::jobs::{Job, JobHandler, JobKind};
+use crate::types::SortOrder;
 
 /// Columns of the activity export (FR-L7). Data, not code (NFR-C5):
 /// the CSV header and the JSON objects both use this order.
@@ -218,8 +219,9 @@ pub struct LogPage {
 }
 
 /// Filters for the comprehensive log (FR-L6): actor, action, resource,
-/// date range. All optional; non-admin callers are additionally scoped
-/// to their own rows in SQL (see [`list_log`]).
+/// date range, event category, target type. All optional; non-admin
+/// callers are additionally scoped to their own rows in SQL (see
+/// [`list_log`]).
 #[derive(Debug, Clone, Default)]
 pub struct LogFilters {
     pub actor_id: Option<String>,
@@ -227,6 +229,23 @@ pub struct LogFilters {
     pub resource_id: Option<String>,
     pub from_ms: Option<i64>,
     pub to_ms: Option<i64>,
+    /// Event category (a catalogue key, e.g. `files`); the filter is
+    /// the category's event types, resolved through
+    /// [`category_actions`]. An unknown category is a validation
+    /// error; a category with no event types matches nothing.
+    pub category: Option<String>,
+    /// Target type (`file` / `folder` / `share` / …); matches the
+    /// stored `target_type` column exactly.
+    pub target_type: Option<String>,
+}
+
+/// Filters for the per-file timeline (FR-L1): event category, actor,
+/// and sort direction.
+#[derive(Debug, Clone, Default)]
+pub struct TimelineFilters<'a> {
+    pub category: Option<&'a str>,
+    pub actor_id: Option<&'a str>,
+    pub order: SortOrder,
 }
 
 /// Opaque pagination cursor for activity queries: `(occurred_at, seq)`
@@ -322,13 +341,22 @@ pub fn category_actions(category: &str) -> AppResult<Vec<String>> {
     Ok(actions)
 }
 
-fn apply_cursor(query: &mut sqlx::QueryBuilder<sqlx::Sqlite>, cursor: &Option<ActivityCursor>) {
+fn apply_cursor(
+    query: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    cursor: &Option<ActivityCursor>,
+    order: SortOrder,
+) {
     if let Some(cursor) = cursor {
-        query.push(" AND (occurred_at < ");
+        let op = order.keyset_op();
+        query.push(" AND (occurred_at ");
+        query.push(op);
+        query.push(" ");
         query.push_bind(cursor.occurred_at_ms);
         query.push(" OR (occurred_at = ");
         query.push_bind(cursor.occurred_at_ms);
-        query.push(" AND seq < ");
+        query.push(" AND seq ");
+        query.push(op);
+        query.push(" ");
         query.push_bind(cursor.seq);
         query.push("))");
     }
@@ -349,21 +377,21 @@ fn page_from_rows(rows: Vec<LogRow>, page_size: u32) -> (Vec<LogRow>, Option<Act
 }
 
 /// Per-file timeline (FR-L1, FR-L5): a filtered view of the same table
-/// (`file_id = ?`), reverse-chronological, cursor-paginated on
-/// `(occurred_at, seq)`, filterable by event category and actor.
+/// (`file_id = ?`), cursor-paginated on `(occurred_at, seq)`,
+/// filterable by event category and actor, in the requested `order`
+/// (default: newest first).
 pub async fn list_file_timeline(
     db: &Db,
     actor: &Actor,
     file_id: &str,
-    category: Option<&str>,
-    actor_filter: Option<&str>,
+    filters: &TimelineFilters<'_>,
     page_size: u32,
     cursor: Option<ActivityCursor>,
 ) -> AppResult<TimelinePage> {
     require_file_access(db, actor, file_id).await?;
     let mut query = sqlx::QueryBuilder::new("SELECT * FROM activity_events WHERE file_id = ");
     query.push_bind(file_id);
-    if let Some(category) = category {
+    if let Some(category) = filters.category {
         let actions = category_actions(category)?;
         if actions.is_empty() {
             return Ok(TimelinePage {
@@ -379,12 +407,16 @@ pub async fn list_file_timeline(
         }
         query.push(")");
     }
-    if let Some(actor_id) = actor_filter {
+    if let Some(actor_id) = filters.actor_id {
         query.push(" AND actor_id = ");
         query.push_bind(actor_id);
     }
-    apply_cursor(&mut query, &cursor);
-    query.push(" ORDER BY occurred_at DESC, seq DESC LIMIT ");
+    apply_cursor(&mut query, &cursor, filters.order);
+    query.push(" ORDER BY occurred_at ");
+    query.push(filters.order.sql());
+    query.push(", seq ");
+    query.push(filters.order.sql());
+    query.push(" LIMIT ");
     query.push_bind(i64::from(page_size) + PAGE_OVERFETCH_ROWS);
     let rows: Vec<LogRow> = query.build_query_as().fetch_all(db.pool()).await?;
     let (rows, next) = page_from_rows(rows, page_size);
@@ -403,14 +435,19 @@ pub async fn list_file_timeline(
 }
 
 /// Comprehensive log (FR-L6): filters by actor / action / resource /
-/// date range, cursor-paginated. Users see only their own rows; admins
-/// see all — enforced in SQL, never in the UI (NFR-S3). A non-admin
-/// caller's `actor_id` filter is ignored and replaced by their own id.
+/// date range / category / target type, cursor-paginated, in the
+/// requested `order` (default: newest first). Users see only their own
+/// rows; admins see all — enforced in SQL, never in the UI (NFR-S3).
+/// A non-admin caller's `actor_id` filter is ignored and replaced by
+/// their own id. A category with no event types matches nothing (an
+/// empty page, not an error); an unknown category is a validation
+/// error.
 pub async fn list_log(
     db: &Db,
     actor: &Actor,
     filters: &LogFilters,
     page_size: u32,
+    order: SortOrder,
     cursor: Option<ActivityCursor>,
 ) -> AppResult<LogPage> {
     let mut query = sqlx::QueryBuilder::new("SELECT * FROM activity_events WHERE 1 = 1");
@@ -430,6 +467,25 @@ pub async fn list_log(
         query.push(" AND event_type = ");
         query.push_bind(action);
     }
+    if let Some(category) = &filters.category {
+        let actions = category_actions(category)?;
+        if actions.is_empty() {
+            return Ok(LogPage {
+                rows: Vec::new(),
+                next_page_token: None,
+            });
+        }
+        query.push(" AND event_type IN (");
+        let mut separated = query.separated(", ");
+        for action in &actions {
+            separated.push_bind(action);
+        }
+        query.push(")");
+    }
+    if let Some(target_type) = &filters.target_type {
+        query.push(" AND target_type = ");
+        query.push_bind(target_type);
+    }
     if let Some(resource_id) = &filters.resource_id {
         query.push(" AND (target_id = ");
         query.push_bind(resource_id);
@@ -445,8 +501,12 @@ pub async fn list_log(
         query.push(" AND occurred_at <= ");
         query.push_bind(to_ms);
     }
-    apply_cursor(&mut query, &cursor);
-    query.push(" ORDER BY occurred_at DESC, seq DESC LIMIT ");
+    apply_cursor(&mut query, &cursor, order);
+    query.push(" ORDER BY occurred_at ");
+    query.push(order.sql());
+    query.push(", seq ");
+    query.push(order.sql());
+    query.push(" LIMIT ");
     query.push_bind(i64::from(page_size) + PAGE_OVERFETCH_ROWS);
     let rows: Vec<LogRow> = query.build_query_as().fetch_all(db.pool()).await?;
     let (rows, next) = page_from_rows(rows, page_size);
@@ -454,6 +514,20 @@ pub async fn list_log(
         rows: rows.into_iter().map(LogRowView::from).collect(),
         next_page_token: next.map(|cursor| cursor.encode()),
     })
+}
+
+/// One log event by id (Phase 1 item 1.7, `GET /api/v1/activity/{id}`).
+/// Non-admin callers see only their own rows; any other id is
+/// `NotFound` (no existence oracle).
+pub async fn get_log_event(db: &Db, actor: &Actor, id: &str) -> AppResult<LogRowView> {
+    let mut query = sqlx::QueryBuilder::new("SELECT * FROM activity_events WHERE id = ");
+    query.push_bind(id);
+    if !actor.is_admin {
+        query.push(" AND actor_id = ");
+        query.push_bind(&actor.user_id);
+    }
+    let row: Option<LogRow> = query.build_query_as().fetch_optional(db.pool()).await?;
+    row.map(LogRowView::from).ok_or(AppError::NotFound)
 }
 
 /// Export format for the log (FR-L7).
@@ -559,6 +633,22 @@ async fn fetch_log_rows_for_export(db: &Db, filters: &LogFilters) -> AppResult<V
     if let Some(action) = &filters.action {
         query.push(" AND event_type = ");
         query.push_bind(action);
+    }
+    if let Some(category) = &filters.category {
+        let actions = category_actions(category)?;
+        if actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        query.push(" AND event_type IN (");
+        let mut separated = query.separated(", ");
+        for action in &actions {
+            separated.push_bind(action);
+        }
+        query.push(")");
+    }
+    if let Some(target_type) = &filters.target_type {
+        query.push(" AND target_type = ");
+        query.push_bind(target_type);
     }
     if let Some(resource_id) = &filters.resource_id {
         query.push(" AND (target_id = ");

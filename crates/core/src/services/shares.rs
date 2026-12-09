@@ -27,19 +27,19 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::{Sqlite, Transaction};
+use sqlx::{FromRow, Row, Sqlite, Transaction};
 
 use crate::audit::{ActivityEvent, ActorKind, Outcome, record as audit_record};
 use crate::auth::{generate_token_hex, hash_password, verify_password};
 #[cfg(test)]
 use crate::config::SHARE_ROLE_DEFAULT;
 use crate::config::{
-    Config, MILLIS_PER_DAY, MILLIS_PER_SECOND, PAGE_SIZE_DEFAULT, PASSWORD_MAX_CHARS,
-    PASSWORD_MIN_CHARS, SHARE_LABEL_MAX_CHARS, SHARE_TOKEN_BYTES,
+    Config, MILLIS_PER_DAY, MILLIS_PER_SECOND, PAGE_OVERFETCH_ROWS, PAGE_SIZE_DEFAULT,
+    PASSWORD_MAX_CHARS, PASSWORD_MIN_CHARS, SHARE_LABEL_MAX_CHARS, SHARE_TOKEN_BYTES,
 };
 use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
-use crate::types::Id;
+use crate::types::{Cursor, Id, Page, SortOrder};
 
 use super::{Actor, RequestMeta, file_snapshot, folder_snapshot, require_file_access};
 
@@ -516,24 +516,136 @@ pub struct FileShareItem {
     pub created_at: i64,
 }
 
+/// One of the caller's own share links (`GET /api/v1/shares`, Phase 1
+/// item 1.8): the share's fields with the token included (the caller
+/// created it, so the token is theirs to see), plus the shared item's
+/// name and kind. `item_name` is `None` when the shared file or folder
+/// has been permanently deleted since the link was created.
+#[derive(Debug, Clone, Serialize)]
+pub struct OwnShareItem {
+    pub id: String,
+    pub token: String,
+    pub file_id: Option<String>,
+    pub folder_id: Option<String>,
+    pub item_name: Option<String>,
+    /// `"file"` or `"folder"`.
+    pub item_kind: String,
+    pub role: ShareRole,
+    pub has_password: bool,
+    pub expires_at: Option<i64>,
+    pub download_limit: Option<i64>,
+    pub download_count: i64,
+    pub hide_download: bool,
+    pub label: Option<String>,
+    pub created_at: i64,
+}
+
+/// List the caller's own share links (Phase 1 item 1.8,
+/// `GET /api/v1/shares`), newest first by default. The list is the
+/// caller's own links only — even an admin sees only the links they
+/// created. Cursor-paginated on `(created_at, id)`.
+pub async fn list_shares_for_user(
+    db: &Db,
+    actor: &Actor,
+    page_size: u32,
+    order: SortOrder,
+    cursor: Option<Cursor>,
+) -> AppResult<Page<OwnShareItem>> {
+    let fetch = i64::from(page_size) + PAGE_OVERFETCH_ROWS;
+    let mut query = sqlx::QueryBuilder::new(
+        "SELECT s.*, COALESCE(f.name, fo.name) AS item_name, \
+         CASE WHEN s.file_id IS NOT NULL THEN 'file' ELSE 'folder' END AS item_kind \
+         FROM shares s \
+         LEFT JOIN files f ON f.id = s.file_id \
+         LEFT JOIN folders fo ON fo.id = s.folder_id \
+         WHERE s.created_by = ",
+    );
+    query.push_bind(&actor.user_id);
+    if let Some(cursor) = &cursor {
+        let op = order.keyset_op();
+        query.push(" AND (s.created_at ");
+        query.push(op);
+        query.push(" ");
+        query.push_bind(cursor.created_at_ms);
+        query.push(" OR (s.created_at = ");
+        query.push_bind(cursor.created_at_ms);
+        query.push(" AND s.id ");
+        query.push(op);
+        query.push(" ");
+        query.push_bind(&cursor.id);
+        query.push("))");
+    }
+    query.push(" ORDER BY s.created_at ");
+    query.push(order.sql());
+    query.push(", s.id ");
+    query.push(order.sql());
+    query.push(" LIMIT ");
+    query.push_bind(fetch);
+    // Decoded by hand (`FromRow::from_row` for the share columns,
+    // `try_get` for the joined name/kind) rather than a flattened
+    // struct.
+    let raw_rows = query.build().fetch_all(db.pool()).await?;
+    let mut items: Vec<OwnShareItem> = Vec::with_capacity(raw_rows.len());
+    for row in &raw_rows {
+        let share = ShareRow::from_row(row)?.into_share(true)?;
+        let item_name: Option<String> = row.try_get("item_name")?;
+        let item_kind: String = row.try_get("item_kind")?;
+        items.push(OwnShareItem {
+            id: share.id,
+            token: share.token.unwrap_or_default(),
+            file_id: share.file_id,
+            folder_id: share.folder_id,
+            item_name,
+            item_kind,
+            role: share.role,
+            has_password: share.has_password,
+            expires_at: share.expires_at,
+            download_limit: share.download_limit,
+            download_count: share.download_count,
+            hide_download: share.hide_download,
+            label: share.label,
+            created_at: share.created_at,
+        });
+    }
+    let has_more = items.len() > page_size as usize;
+    items.truncate(page_size as usize);
+    let next_page_token = if has_more {
+        items.last().map(|item| {
+            Cursor {
+                created_at_ms: item.created_at,
+                id: item.id.clone(),
+            }
+            .encode()
+        })
+    } else {
+        None
+    };
+    Ok(Page {
+        items,
+        next_page_token,
+    })
+}
+
 /// List the shares on one file that the caller created (owner only).
 /// The file must exist and belong to the caller (or the caller is an
 /// admin); a share created by someone else is never listed here.
-/// Newest first.
+/// Ordered by `created_at` in the requested direction.
 pub async fn list_shares_for_file(
     db: &Db,
     actor: &Actor,
     file_id: &str,
+    order: SortOrder,
 ) -> AppResult<Vec<FileShareItem>> {
     require_file_access(db, actor, file_id).await?;
-    let rows: Vec<ShareRow> = sqlx::query_as(
-        "SELECT * FROM shares WHERE file_id = ? AND created_by = ? \
-         ORDER BY created_at DESC, id DESC",
-    )
-    .bind(file_id)
-    .bind(&actor.user_id)
-    .fetch_all(db.pool())
-    .await?;
+    let mut query = sqlx::QueryBuilder::new("SELECT * FROM shares WHERE file_id = ");
+    query.push_bind(file_id);
+    query.push(" AND created_by = ");
+    query.push_bind(&actor.user_id);
+    query.push(" ORDER BY created_at ");
+    query.push(order.sql());
+    query.push(", id ");
+    query.push(order.sql());
+    let rows: Vec<ShareRow> = query.build_query_as().fetch_all(db.pool()).await?;
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let share = row.into_share(true)?;

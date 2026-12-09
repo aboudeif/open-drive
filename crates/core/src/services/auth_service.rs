@@ -49,7 +49,7 @@ use crate::config::{
 use crate::db::{Db, SQLITE_UNIQUE_CONSTRAINT_CODE, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::hash::sha256_hex;
-use crate::types::{Cursor, Id, Page, PageParams};
+use crate::types::{Cursor, Id, Page, PageParams, SortOrder};
 
 /// The `kind` claim of an API (login) JWT.
 pub const TOKEN_KIND_API: &str = "api";
@@ -1284,38 +1284,37 @@ impl AuthService {
         &self,
         owner_id: &str,
         params: &PageParams,
+        order: SortOrder,
     ) -> AppResult<Page<ApiKeyInfo>> {
         let page_size = params.page_size();
         let fetch_limit = page_size.saturating_add(u32::try_from(PAGE_OVERFETCH_ROWS).unwrap_or(1));
         let cursor = params.cursor()?;
-        let rows: Vec<ApiKeyRow> = match cursor {
-            Some(cursor) => {
-                sqlx::query_as(
-                    "SELECT id, name, scopes, root_folder_id, origins, created_at, \
-                 last_used_at, revoked_at FROM api_keys \
-                 WHERE owner_id = ? AND (created_at < ? OR (created_at = ? AND id < ?)) \
-                 ORDER BY created_at DESC, id DESC LIMIT ?",
-                )
-                .bind(owner_id)
-                .bind(cursor.created_at_ms)
-                .bind(cursor.created_at_ms)
-                .bind(&cursor.id)
-                .bind(i64::from(fetch_limit))
-                .fetch_all(self.db.pool())
-                .await?
-            }
-            None => {
-                sqlx::query_as(
-                    "SELECT id, name, scopes, root_folder_id, origins, created_at, \
-                 last_used_at, revoked_at FROM api_keys \
-                 WHERE owner_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
-                )
-                .bind(owner_id)
-                .bind(i64::from(fetch_limit))
-                .fetch_all(self.db.pool())
-                .await?
-            }
-        };
+        let mut query = sqlx::QueryBuilder::new(
+            "SELECT id, name, scopes, root_folder_id, origins, created_at, \
+             last_used_at, revoked_at FROM api_keys WHERE owner_id = ",
+        );
+        query.push_bind(owner_id);
+        if let Some(cursor) = &cursor {
+            let op = order.keyset_op();
+            query.push(" AND (created_at ");
+            query.push(op);
+            query.push(" ");
+            query.push_bind(cursor.created_at_ms);
+            query.push(" OR (created_at = ");
+            query.push_bind(cursor.created_at_ms);
+            query.push(" AND id ");
+            query.push(op);
+            query.push(" ");
+            query.push_bind(&cursor.id);
+            query.push("))");
+        }
+        query.push(" ORDER BY created_at ");
+        query.push(order.sql());
+        query.push(", id ");
+        query.push(order.sql());
+        query.push(" LIMIT ");
+        query.push_bind(i64::from(fetch_limit));
+        let rows: Vec<ApiKeyRow> = query.build_query_as().fetch_all(self.db.pool()).await?;
         let has_next = rows.len() > page_size as usize;
         let items: Vec<ApiKeyInfo> = rows
             .into_iter()
@@ -2053,7 +2052,7 @@ mod tests {
         assert_eq!(err.code(), "validation_failed");
         // Listing never reveals the key.
         let page = service
-            .list_api_keys(&profile.id, &PageParams::default())
+            .list_api_keys(&profile.id, &PageParams::default(), SortOrder::Desc)
             .await
             .expect("list must work");
         assert_eq!(page.items.len(), 1);
@@ -2067,7 +2066,7 @@ mod tests {
             .expect("revoke must work");
         assert!(service.verify_api_key(&created.raw_key).await.is_err());
         let page = service
-            .list_api_keys(&profile.id, &PageParams::default())
+            .list_api_keys(&profile.id, &PageParams::default(), SortOrder::Desc)
             .await
             .expect("list must work");
         assert!(page.items[0].revoked_at.is_some());

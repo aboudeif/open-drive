@@ -44,7 +44,7 @@ use open_drive_core::error::{AppError, AppResult};
 use open_drive_core::services::auth_service::{
     ApiKeyCreated, AuthContext, AuthMethod, AuthService, CreateApiKeyParams, UpdateProfilePatch,
 };
-use open_drive_core::types::PageParams;
+use open_drive_core::types::{PageParams, SortOrder};
 
 use super::auth::CurrentUser;
 use crate::state::AppState;
@@ -542,14 +542,37 @@ async fn create_api_key(
 }
 
 /// `GET /v1/api-keys` (FR-E3). Cursor-paginated; never reveals a key.
+/// `sort` must be `created_at` (the only key) when given; `order` is
+/// `asc` / `desc` (default).
+#[derive(Debug, Deserialize)]
+pub struct ListApiKeysQuery {
+    pub sort: Option<String>,
+    pub order: Option<String>,
+    pub page_size: Option<u32>,
+    pub page_token: Option<String>,
+}
+
 async fn list_api_keys(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(params): Query<PageParams>,
+    Query(query): Query<ListApiKeysQuery>,
 ) -> Result<Json<Value>, AppError> {
+    if let Some(sort) = query.sort.as_deref()
+        && sort != "created_at"
+    {
+        return Err(AppError::validation_failed("list.invalid_sort"));
+    }
+    let order = match query.order.as_deref() {
+        Some(value) => SortOrder::parse(value)?,
+        None => SortOrder::Desc,
+    };
+    let params = PageParams {
+        page_size: query.page_size,
+        page_token: query.page_token,
+    };
     let context = authenticate_account(&state, &headers).await?;
     let page = service(&state)
-        .list_api_keys(&context.user_id, &params)
+        .list_api_keys(&context.user_id, &params, order)
         .await?;
     Ok(Json(json!({
         "items": page.items,

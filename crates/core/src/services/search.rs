@@ -52,12 +52,69 @@ pub struct SearchHit {
     pub mime: Option<String>,
     /// File `updated_at` (epoch milliseconds, UTC).
     pub updated_at_ms: i64,
+    /// File `created_at` (epoch milliseconds, UTC) — the sort key of
+    /// the `created_at` sort.
+    pub created_at_ms: i64,
     /// Whether the file's extracted content is indexed (`false` means
     /// name-searchable only — extraction pending, failed, or the format
     /// is not extractable; FR-Q2).
     pub indexed: bool,
     /// BM25 score (negative; more negative is a better match).
     pub score: f64,
+}
+
+/// Search scope (`scope` query parameter, Phase 1 item 1.5): the whole
+/// drive, or one folder's subtree (including the folder itself).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchScope {
+    All,
+    Folder(String),
+}
+
+/// Sort key for search results (`sort` query parameter, Phase 1 item
+/// 1.5). The default is `relevance` (BM25 rank, then recency); the
+/// other keys sort by the named column, in the requested `order`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchSortKey {
+    Relevance,
+    UpdatedAt,
+    Name,
+    CreatedAt,
+}
+
+impl SearchSortKey {
+    /// Parse the `sort` query parameter.
+    pub fn parse(value: &str) -> AppResult<Self> {
+        match value {
+            "relevance" => Ok(Self::Relevance),
+            "updated_at" => Ok(Self::UpdatedAt),
+            "name" => Ok(Self::Name),
+            "created_at" => Ok(Self::CreatedAt),
+            _ => Err(AppError::validation_failed("list.invalid_sort")),
+        }
+    }
+}
+
+/// The search options beyond the query text (Phase 1 item 1.5).
+/// `Default` is the historical behaviour: whole drive, any kind,
+/// relevance order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub scope: SearchScope,
+    pub kind: Option<crate::services::files::Category>,
+    pub sort: SearchSortKey,
+    pub order: crate::types::SortOrder,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            scope: SearchScope::All,
+            kind: None,
+            sort: SearchSortKey::Relevance,
+            order: crate::types::SortOrder::Desc,
+        }
+    }
 }
 
 /// Opaque cursor for search pagination: the sort key of the last item
@@ -185,66 +242,6 @@ fn push_term(terms: &mut Vec<String>, current: &mut str) {
     terms.push(truncated);
 }
 
-/// First page of the search. The CTE computes rank, highlights and
-/// excerpts once per matching row; the outer query only pages over it.
-/// Bind order below must match the `?` order in this SQL exactly:
-/// snippet marks, snippet tokens, excerpt fallback length, BM25 weights,
-/// `MATCH` expression, admin flag, owner id, limit.
-///
-/// The `0`/`1` arguments to `highlight()`/`snippet()` are the FTS column
-/// indexes (0 = `name`, 1 = `content`); the `1` in `substr(..., 1, ?)` is
-/// SQLite's 1-based string position. All three are structural positions
-/// in the schema, not business values.
-const SEARCH_SQL: &str = "WITH ranked AS ( \
-    SELECT f.id AS id, \
-        f.name AS name, \
-        highlight(files_fts, 0, ?, ?) AS name_highlight, \
-        COALESCE(NULLIF(snippet(files_fts, 1, ?, ?, ?, ?), ''), substr(f.search_content, 1, ?)) AS excerpt, \
-        f.category AS category, \
-        f.detected_mime AS mime, \
-        f.updated_at AS updated_at_ms, \
-        f.search_indexed AS indexed, \
-        bm25(files_fts, ?, ?) AS rank \
-    FROM files_fts \
-    JOIN files f ON f.rowid = files_fts.rowid \
-    WHERE files_fts MATCH ? \
-      AND f.is_deleted = 0 \
-      AND (? = 1 OR f.owner_id = ?) \
-) \
-SELECT id, name, name_highlight, excerpt, category, mime, updated_at_ms, indexed, rank \
-FROM ranked \
-ORDER BY rank ASC, updated_at_ms DESC, id DESC \
-LIMIT ?";
-
-/// Later pages: the same CTE, plus a keyset predicate on the previous
-/// page's last sort key. `rank` sorts ascending (more negative is
-/// better, so "after" means a larger rank); `updated_at_ms` and `id`
-/// sort descending (so "after" means smaller). Bind order: the CTE binds
-/// first (same as [`SEARCH_SQL`]), then cursor rank (twice), cursor
-/// `updated_at_ms` (twice), cursor id, limit.
-const SEARCH_SQL_AFTER_CURSOR: &str = "WITH ranked AS ( \
-    SELECT f.id AS id, \
-        f.name AS name, \
-        highlight(files_fts, 0, ?, ?) AS name_highlight, \
-        COALESCE(NULLIF(snippet(files_fts, 1, ?, ?, ?, ?), ''), substr(f.search_content, 1, ?)) AS excerpt, \
-        f.category AS category, \
-        f.detected_mime AS mime, \
-        f.updated_at AS updated_at_ms, \
-        f.search_indexed AS indexed, \
-        bm25(files_fts, ?, ?) AS rank \
-    FROM files_fts \
-    JOIN files f ON f.rowid = files_fts.rowid \
-    WHERE files_fts MATCH ? \
-      AND f.is_deleted = 0 \
-      AND (? = 1 OR f.owner_id = ?) \
-) \
-SELECT id, name, name_highlight, excerpt, category, mime, updated_at_ms, indexed, rank \
-FROM ranked \
-WHERE rank > ? \
-   OR (rank = ? AND (updated_at_ms < ? OR (updated_at_ms = ? AND id < ?))) \
-ORDER BY rank ASC, updated_at_ms DESC, id DESC \
-LIMIT ?";
-
 /// A row of the search query, before mapping to [`SearchHit`].
 #[derive(Debug, sqlx::FromRow)]
 struct SearchHitRow {
@@ -255,72 +252,211 @@ struct SearchHitRow {
     category: String,
     mime: Option<String>,
     updated_at_ms: i64,
+    created_at_ms: i64,
     indexed: i64,
     rank: f64,
 }
 
-/// The partially-bound form of the ranked query: the CTE binds are
-/// shared by both page shapes, so they live in one helper.
-type RankedQuery<'q> =
-    sqlx::query::QueryAs<'q, sqlx::Sqlite, SearchHitRow, sqlx::sqlite::SqliteArguments>;
-
-/// Bind the CTE parameters (snippet marks/tokens, excerpt fallback,
-/// BM25 weights, `MATCH` expression, access scope) in SQL order.
-/// `sql` is `&'static str` because sqlx 0.9's `query_as` takes
-/// `impl SqlSafeStr`, which is only implemented for `&'static str`
-/// (and `AssertSqlSafe`); a borrowed `&str` would require `'static`.
-/// Both callers pass the `SEARCH_SQL*` constants, so this costs nothing.
-fn ranked_query<'q>(sql: &'static str, actor: &'q Actor, match_expr: &'q str) -> RankedQuery<'q> {
-    sqlx::query_as(sql)
-        .bind(SEARCH_SNIPPET_START_MARK)
-        .bind(SEARCH_SNIPPET_END_MARK)
-        .bind(SEARCH_SNIPPET_START_MARK)
-        .bind(SEARCH_SNIPPET_END_MARK)
-        .bind(SEARCH_SNIPPET_ELLIPSIS)
-        .bind(SEARCH_SNIPPET_TOKENS)
-        .bind(SEARCH_EXCERPT_FALLBACK_CHARS)
-        .bind(SEARCH_NAME_WEIGHT)
-        .bind(SEARCH_CONTENT_WEIGHT)
-        .bind(match_expr)
-        .bind(i64::from(actor.is_admin))
-        .bind(&actor.user_id)
+/// The sort-key column of the ranked CTE for a non-relevance sort
+/// (a static fragment; the caller picks it, never the client).
+fn sort_column(sort: SearchSortKey) -> &'static str {
+    match sort {
+        SearchSortKey::Relevance => "rank",
+        SearchSortKey::UpdatedAt => "updated_at_ms",
+        SearchSortKey::Name => "name",
+        SearchSortKey::CreatedAt => "created_at_ms",
+    }
 }
 
-/// Search the caller's accessible files (FR-Q1–Q4).
+/// Search the caller's accessible files (FR-Q1–Q4) with the Phase 1
+/// search options (scope / kind / sort / order, item 1.5).
 ///
 /// `page_size` is the caller's requested size, already resolved through
 /// [`crate::types::PageParams::page_size`] (default 100, clamped to
-/// 1000, FR-F8). Returns the page of hits and the cursor for the next
-/// page (`None` when the end is reached). One extra row is fetched
+/// 1000, FR-F8). Returns the page of hits and the opaque cursor for the
+/// next page (`None` when the end is reached). One extra row is fetched
 /// internally to detect a next page; it is never returned.
-pub async fn search_files(
+///
+/// The cursor is opaque to the caller but typed by sort: relevance
+/// pages use [`SearchCursor`] (`rank`, `updated_at_ms`, `id`), other
+/// sorts use [`crate::types::SortedCursor`] (the sort key + `id`).
+/// A token minted for one sort cannot be replayed under another — the
+/// type check rejects it as an invalid token, and the caller restarts
+/// from the first page.
+///
+/// `scope=folder` restricts the search to one folder's subtree
+/// (including the folder itself); the folder must exist and belong to
+/// the caller (the route validates it before calling here). `kind`
+/// restricts to one file category. Folders are never returned as
+/// results (that is Phase 3).
+pub async fn search_files_with_options(
     db: &Db,
     actor: &Actor,
     raw_query: &str,
     page_size: u32,
-    cursor: Option<SearchCursor>,
-) -> AppResult<(Vec<SearchHit>, Option<SearchCursor>)> {
+    options: SearchOptions,
+    page_token: Option<&str>,
+) -> AppResult<(Vec<SearchHit>, Option<String>)> {
+    use crate::types::SortedCursor;
     let match_expr = sanitize_match_query(raw_query)?;
     let limit = i64::from(page_size) + PAGE_OVERFETCH_ROWS;
-    let rows: Vec<SearchHitRow> = match &cursor {
-        None => {
-            ranked_query(SEARCH_SQL, actor, &match_expr)
-                .bind(limit)
-                .fetch_all(db.pool())
-                .await?
-        }
-        Some(cursor) => {
-            ranked_query(SEARCH_SQL_AFTER_CURSOR, actor, &match_expr)
-                .bind(cursor.rank)
-                .bind(cursor.rank)
-                .bind(cursor.updated_at_ms)
-                .bind(cursor.updated_at_ms)
-                .bind(&cursor.id)
-                .bind(limit)
-                .fetch_all(db.pool())
-                .await?
-        }
+    // Decode the cursor: its type follows the sort.
+    let relevance_cursor: Option<SearchCursor> = match (options.sort, page_token) {
+        (SearchSortKey::Relevance, Some(token)) => Some(SearchCursor::decode(token)?),
+        _ => None,
     };
+    let sorted_cursor: Option<SortedCursor> = match (options.sort, page_token) {
+        (SearchSortKey::Relevance, _) => None,
+        (_, Some(token)) => Some(SortedCursor::decode(token)?),
+        (_, None) => None,
+    };
+    let mut builder = sqlx::QueryBuilder::new("WITH ");
+    // Folder scope: a recursive CTE over the folder tree, bound first
+    // because it precedes the ranked CTE in the SQL text.
+    if let SearchScope::Folder(parent_id) = &options.scope {
+        builder.push(
+            "RECURSIVE subtree(id) AS ( \
+             SELECT id FROM folders WHERE id = ",
+        );
+        builder.push_bind(parent_id);
+        builder.push(
+            " UNION ALL SELECT f.id FROM folders f \
+             JOIN subtree s ON f.parent_id = s.id), ",
+        );
+    }
+    // The ranked CTE computes rank, highlights and excerpts once per
+    // matching row; the outer query only pages over it. Every
+    // placeholder is a `push_bind` in SQL order (never a literal `?`
+    // in a pushed fragment), so the bind order is the push order.
+    // The `0`/`1` arguments to `highlight()`/`snippet()` are the FTS
+    // column indexes (0 = `name`, 1 = `content`); the `1` in
+    // `substr(..., 1, ?)` is SQLite's 1-based string position.
+    builder.push(
+        "ranked AS ( \
+         SELECT f.id AS id, f.name AS name, \
+         highlight(files_fts, 0, ",
+    );
+    builder.push_bind(SEARCH_SNIPPET_START_MARK);
+    builder.push(", ");
+    builder.push_bind(SEARCH_SNIPPET_END_MARK);
+    builder.push(
+        ") AS name_highlight, \
+         COALESCE(NULLIF(snippet(files_fts, 1, ",
+    );
+    builder.push_bind(SEARCH_SNIPPET_START_MARK);
+    builder.push(", ");
+    builder.push_bind(SEARCH_SNIPPET_END_MARK);
+    builder.push(", ");
+    builder.push_bind(SEARCH_SNIPPET_ELLIPSIS);
+    builder.push(", ");
+    builder.push_bind(SEARCH_SNIPPET_TOKENS);
+    builder.push("), ''), substr(f.search_content, 1, ");
+    builder.push_bind(SEARCH_EXCERPT_FALLBACK_CHARS);
+    builder.push(
+        ")) AS excerpt, \
+         f.category AS category, \
+         f.detected_mime AS mime, \
+         f.updated_at AS updated_at_ms, \
+         f.created_at AS created_at_ms, \
+         f.search_indexed AS indexed, \
+         bm25(files_fts, ",
+    );
+    builder.push_bind(SEARCH_NAME_WEIGHT);
+    builder.push(", ");
+    builder.push_bind(SEARCH_CONTENT_WEIGHT);
+    builder.push(
+        ") AS rank \
+         FROM files_fts \
+         JOIN files f ON f.rowid = files_fts.rowid \
+         WHERE files_fts MATCH ",
+    );
+    builder.push_bind(&match_expr);
+    builder.push(" AND f.is_deleted = 0 AND (");
+    builder.push_bind(i64::from(actor.is_admin));
+    builder.push(" = 1 OR f.owner_id = ");
+    builder.push_bind(&actor.user_id);
+    builder.push(")");
+    if let Some(kind) = &options.kind {
+        builder.push(" AND f.category = ");
+        builder.push_bind(kind.as_str());
+    }
+    if matches!(options.scope, SearchScope::Folder(_)) {
+        builder.push(" AND f.folder_id IN (SELECT id FROM subtree)");
+    }
+    builder.push(
+        ") SELECT id, name, name_highlight, excerpt, category, mime, \
+         updated_at_ms, created_at_ms, indexed, rank FROM ranked",
+    );
+    // Keyset predicate on the previous page's last sort key.
+    // Relevance: rank ascending (more negative is better, so "after"
+    // means a larger rank), `updated_at_ms` and `id` descending.
+    // Other sorts: the sort column in the requested direction, `id`
+    // as the tiebreak in the same direction.
+    let order = options.order;
+    match options.sort {
+        SearchSortKey::Relevance => {
+            if let Some(cursor) = &relevance_cursor {
+                builder.push(" WHERE rank > ");
+                builder.push_bind(cursor.rank);
+                builder.push(" OR (rank = ");
+                builder.push_bind(cursor.rank);
+                builder.push(" AND (updated_at_ms < ");
+                builder.push_bind(cursor.updated_at_ms);
+                builder.push(" OR (updated_at_ms = ");
+                builder.push_bind(cursor.updated_at_ms);
+                builder.push(" AND id < ");
+                builder.push_bind(&cursor.id);
+                builder.push(")))");
+            }
+            builder.push(" ORDER BY rank ASC, updated_at_ms DESC, id DESC LIMIT ");
+        }
+        _ => {
+            if let Some(cursor) = &sorted_cursor {
+                let column = sort_column(options.sort);
+                let op = order.keyset_op();
+                builder.push(" WHERE (");
+                builder.push(column);
+                builder.push(" ");
+                builder.push(op);
+                builder.push(" ");
+                match options.sort {
+                    SearchSortKey::Name => {
+                        builder.push_bind(cursor.key_str()?);
+                    }
+                    _ => {
+                        builder.push_bind(cursor.key_i64()?);
+                    }
+                }
+                builder.push(" OR (");
+                builder.push(column);
+                builder.push(" = ");
+                match options.sort {
+                    SearchSortKey::Name => {
+                        builder.push_bind(cursor.key_str()?);
+                    }
+                    _ => {
+                        builder.push_bind(cursor.key_i64()?);
+                    }
+                }
+                builder.push(" AND id ");
+                builder.push(op);
+                builder.push(" ");
+                builder.push_bind(&cursor.id);
+                builder.push("))");
+            }
+            let column = sort_column(options.sort);
+            let dir = order.sql();
+            builder.push(" ORDER BY ");
+            builder.push(column);
+            builder.push(" ");
+            builder.push(dir);
+            builder.push(", id ");
+            builder.push(dir);
+            builder.push(" LIMIT ");
+        }
+    }
+    builder.push_bind(limit);
+    let rows: Vec<SearchHitRow> = builder.build_query_as().fetch_all(db.pool()).await?;
     let mut hits: Vec<SearchHit> = rows
         .into_iter()
         .map(|row| SearchHit {
@@ -333,9 +469,10 @@ pub async fn search_files(
             category: row.category,
             mime: row.mime,
             updated_at_ms: row.updated_at_ms,
+            created_at_ms: row.created_at_ms,
         })
         .collect();
-    let next_cursor = if hits.len() > page_size as usize {
+    let next_token = if hits.len() > page_size as usize {
         // Drop the overfetch probe row, then cursor from the last row
         // of the page actually returned: the keyset predicate resumes
         // strictly AFTER the cursor, so cursoring from the probe row
@@ -343,15 +480,61 @@ pub async fn search_files(
         // other paginated service cursors from `last()` of the
         // returned page; search was the only one using the probe row).
         hits.pop();
-        hits.last().map(|last| SearchCursor {
-            rank: last.score,
-            updated_at_ms: last.updated_at_ms,
-            id: last.id.clone(),
+        hits.last().map(|last| match options.sort {
+            SearchSortKey::Relevance => SearchCursor {
+                rank: last.score,
+                updated_at_ms: last.updated_at_ms,
+                id: last.id.clone(),
+            }
+            .encode(),
+            SearchSortKey::UpdatedAt => SortedCursor {
+                key: serde_json::json!(last.updated_at_ms),
+                id: last.id.clone(),
+            }
+            .encode(),
+            SearchSortKey::Name => SortedCursor {
+                key: serde_json::json!(last.name),
+                id: last.id.clone(),
+            }
+            .encode(),
+            SearchSortKey::CreatedAt => SortedCursor {
+                key: serde_json::json!(last.created_at_ms),
+                id: last.id.clone(),
+            }
+            .encode(),
         })
     } else {
         None
     };
-    Ok((hits, next_cursor))
+    Ok((hits, next_token))
+}
+
+/// Search the caller's accessible files (FR-Q1–Q4), with the
+/// historical defaults (whole drive, any kind, relevance order).
+/// Thin adapter over [`search_files_with_options`]; kept so existing
+/// callers (tests, extraction) keep their signature.
+pub async fn search_files(
+    db: &Db,
+    actor: &Actor,
+    raw_query: &str,
+    page_size: u32,
+    cursor: Option<SearchCursor>,
+) -> AppResult<(Vec<SearchHit>, Option<SearchCursor>)> {
+    let token = cursor.map(|cursor| cursor.encode());
+    let (hits, next_token) = search_files_with_options(
+        db,
+        actor,
+        raw_query,
+        page_size,
+        SearchOptions::default(),
+        token.as_deref(),
+    )
+    .await?;
+    let next = match next_token {
+        Some(token) => Some(SearchCursor::decode(&token)?),
+        None => None,
+    };
+    Ok((hits, next))
 }
 
 #[cfg(test)]
@@ -515,5 +698,27 @@ mod tests {
         assert_eq!(SearchCursor::decode(&token).expect("decode"), cursor);
         assert!(SearchCursor::decode("!!!not-base64!!!").is_err());
         assert!(SearchCursor::decode("aGVsbG8=").is_err());
+    }
+
+    #[test]
+    fn search_sort_key_parses_known_keys_only() {
+        assert_eq!(
+            SearchSortKey::parse("relevance").expect("relevance"),
+            SearchSortKey::Relevance
+        );
+        assert_eq!(
+            SearchSortKey::parse("updated_at").expect("updated_at"),
+            SearchSortKey::UpdatedAt
+        );
+        assert_eq!(
+            SearchSortKey::parse("name").expect("name"),
+            SearchSortKey::Name
+        );
+        assert_eq!(
+            SearchSortKey::parse("created_at").expect("created_at"),
+            SearchSortKey::CreatedAt
+        );
+        assert!(SearchSortKey::parse("rank").is_err());
+        assert!(SearchSortKey::parse("").is_err());
     }
 }

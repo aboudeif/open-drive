@@ -791,13 +791,37 @@ async fn restore_handler(
     Ok(Json(serde_json::to_value(folder)?))
 }
 
+/// Versions listing query: cursor pagination + sort. `sort` must be
+/// `version` (the only key) when given; `order` is `asc` / `desc`
+/// (default).
+#[derive(Debug, Deserialize)]
+pub struct ListVersionsQuery {
+    pub sort: Option<String>,
+    pub order: Option<String>,
+    pub page_size: Option<u32>,
+    pub page_token: Option<String>,
+}
+
 async fn list_versions_handler(
     State(state): State<AppState>,
     user: CurrentUser,
     Path(id): Path<String>,
-    Query(page): Query<PageParams>,
+    Query(query): Query<ListVersionsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let page = list_versions(&state.db, &user.as_actor(), &id, &page).await?;
+    if let Some(sort) = query.sort.as_deref()
+        && sort != "version"
+    {
+        return Err(AppError::validation_failed("list.invalid_sort"));
+    }
+    let order = match query.order.as_deref() {
+        Some(value) => SortOrder::parse(value)?,
+        None => SortOrder::Desc,
+    };
+    let page = PageParams {
+        page_size: query.page_size,
+        page_token: query.page_token,
+    };
+    let page = list_versions(&state.db, &user.as_actor(), &id, &page, order).await?;
     Ok(Json(serde_json::to_value(page)?))
 }
 

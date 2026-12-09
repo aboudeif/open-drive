@@ -43,7 +43,7 @@ use crate::audit::{ActivityEvent, ActorKind, Outcome, record as audit_record};
 use crate::config::COMMENT_MAX_CHARS;
 use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
-use crate::types::{Cursor, Id, PageParams};
+use crate::types::{Cursor, Id, PageParams, SortOrder};
 
 use super::notifications::{NotificationKind, notify as notify_user};
 use super::{Actor, RequestMeta, file_snapshot, require_file_access};
@@ -738,6 +738,7 @@ pub async fn list_comments(
     file_id: &str,
     params: &PageParams,
     include_deleted: bool,
+    order: SortOrder,
 ) -> AppResult<CommentsPage> {
     require_file_access(db, actor, file_id).await?;
     let page_size = params.page_size();
@@ -780,15 +781,24 @@ pub async fn list_comments(
         query.push(" AND deleted_at IS NULL");
     }
     if let Some(cursor) = &cursor {
-        query.push(" AND (created_at < ");
+        let op = order.keyset_op();
+        query.push(" AND (created_at ");
+        query.push(op);
+        query.push(" ");
         query.push_bind(cursor.created_at_ms);
         query.push(" OR (created_at = ");
         query.push_bind(cursor.created_at_ms);
-        query.push(" AND id < ");
+        query.push(" AND id ");
+        query.push(op);
+        query.push(" ");
         query.push_bind(&cursor.id);
         query.push("))");
     }
-    query.push(" ORDER BY created_at DESC, id DESC LIMIT ");
+    query.push(" ORDER BY created_at ");
+    query.push(order.sql());
+    query.push(", id ");
+    query.push(order.sql());
+    query.push(" LIMIT ");
     query.push_bind(i64::from(page_size) + 1);
     let top_rows: Vec<CommentRow> = query.build_query_as().fetch_all(db.pool()).await?;
     let has_more = top_rows.len() > page_size as usize;

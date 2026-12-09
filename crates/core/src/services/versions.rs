@@ -20,7 +20,7 @@ use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::jobs::{Job, JobHandler, JobKind};
 use crate::storage::BlobStore;
-use crate::types::{Cursor, Id, Page, PageParams};
+use crate::types::{Cursor, Id, Page, PageParams, SortOrder};
 
 use super::{Actor, RequestMeta, file_snapshot};
 
@@ -65,16 +65,19 @@ impl From<VersionRow> for VersionDto {
     }
 }
 
-/// List a file's versions, newest first (FR-V1). Cursor pagination over
-/// the version number: the opaque token reuses the foundation [`Cursor`]
-/// with its `t` field carrying the version number (versions are created
-/// strictly in version order, so `version DESC` is the stable order;
-/// `created_at` ties would make a timestamp cursor unreliable here).
+/// List a file's versions (FR-V1), in the requested `order` (default:
+/// newest first). Cursor pagination over the version number: the opaque
+/// token reuses the foundation [`Cursor`] with its `t` field carrying
+/// the version number (versions are created strictly in version order,
+/// so `version` is the stable order; `created_at` ties would make a
+/// timestamp cursor unreliable here). The sort key is always `version`
+/// (the route rejects any other `sort` value).
 pub async fn list_versions(
     db: &Db,
     actor: &Actor,
     file_id: &str,
     page: &PageParams,
+    order: SortOrder,
 ) -> AppResult<Page<VersionDto>> {
     // The file must exist and belong to the actor — including trashed
     // files, whose history stays readable (FR-L5).
@@ -88,29 +91,19 @@ pub async fn list_versions(
         Some(cursor) => Some(cursor.created_at_ms),
         None => None,
     };
-    let rows: Vec<VersionRow> = match after_version {
-        Some(after) => {
-            sqlx::query_as(
-                "SELECT * FROM versions WHERE file_id = ? AND version < ? \
-                 ORDER BY version DESC LIMIT ?",
-            )
-            .bind(file_id)
-            .bind(after)
-            .bind(fetch)
-            .fetch_all(db.pool())
-            .await?
-        }
-        None => {
-            sqlx::query_as(
-                "SELECT * FROM versions WHERE file_id = ? \
-                 ORDER BY version DESC LIMIT ?",
-            )
-            .bind(file_id)
-            .bind(fetch)
-            .fetch_all(db.pool())
-            .await?
-        }
-    };
+    let mut query = sqlx::QueryBuilder::new("SELECT * FROM versions WHERE file_id = ");
+    query.push_bind(file_id);
+    if let Some(after) = after_version {
+        query.push(" AND version ");
+        query.push(order.keyset_op());
+        query.push(" ");
+        query.push_bind(after);
+    }
+    query.push(" ORDER BY version ");
+    query.push(order.sql());
+    query.push(" LIMIT ");
+    query.push_bind(fetch);
+    let rows: Vec<VersionRow> = query.build_query_as().fetch_all(db.pool()).await?;
     let has_more = rows.len() > page_size as usize;
     let items: Vec<VersionDto> = rows
         .into_iter()

@@ -20,7 +20,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 
 use crate::state::AppState;
-use open_drive_core::error::AppResult;
+use open_drive_core::error::{AppError, AppResult};
 use open_drive_core::services::comments::{
     CreateCommentRequest, EditCommentRequest, ReplyRequest, create_comment, create_reply,
     delete_comment, edit_comment, list_comments, mark_comments_read,
@@ -28,7 +28,7 @@ use open_drive_core::services::comments::{
 use open_drive_core::services::notifications::{
     list_notifications, mark_all_read, mark_notification_read, unread_count,
 };
-use open_drive_core::types::PageParams;
+use open_drive_core::types::{PageParams, SortOrder};
 
 use super::auth::{CurrentUser, request_meta};
 
@@ -59,6 +59,8 @@ pub fn routes(_state: AppState) -> Router<AppState> {
 /// Listing query: cursor pagination plus the tombstone flag.
 #[derive(Debug, Deserialize)]
 pub struct ListCommentsQuery {
+    pub sort: Option<String>,
+    pub order: Option<String>,
     pub page_size: Option<u32>,
     pub page_token: Option<String>,
     #[serde(default)]
@@ -71,6 +73,15 @@ async fn list_comments_handler(
     Path(file_id): Path<String>,
     Query(query): Query<ListCommentsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if let Some(sort) = query.sort.as_deref()
+        && sort != "created_at"
+    {
+        return Err(AppError::validation_failed("list.invalid_sort"));
+    }
+    let order = match query.order.as_deref() {
+        Some(value) => SortOrder::parse(value)?,
+        None => SortOrder::Desc,
+    };
     let params = PageParams {
         page_size: query.page_size,
         page_token: query.page_token,
@@ -81,6 +92,7 @@ async fn list_comments_handler(
         &file_id,
         &params,
         query.include_deleted,
+        order,
     )
     .await?;
     Ok(Json(serde_json::to_value(page)?))
@@ -172,12 +184,34 @@ async fn delete_comment_handler(
     Ok(Json(serde_json::to_value(comment)?))
 }
 
+/// Notifications listing query: cursor pagination + sort.
+#[derive(Debug, Deserialize)]
+pub struct ListNotificationsQuery {
+    pub sort: Option<String>,
+    pub order: Option<String>,
+    pub page_size: Option<u32>,
+    pub page_token: Option<String>,
+}
+
 async fn list_notifications_handler(
     State(state): State<AppState>,
     user: CurrentUser,
-    Query(params): Query<PageParams>,
+    Query(query): Query<ListNotificationsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let page = list_notifications(&state.db, &user.id, &params).await?;
+    if let Some(sort) = query.sort.as_deref()
+        && sort != "created_at"
+    {
+        return Err(AppError::validation_failed("list.invalid_sort"));
+    }
+    let order = match query.order.as_deref() {
+        Some(value) => SortOrder::parse(value)?,
+        None => SortOrder::Desc,
+    };
+    let params = PageParams {
+        page_size: query.page_size,
+        page_token: query.page_token,
+    };
+    let page = list_notifications(&state.db, &user.id, &params, order).await?;
     let unread = unread_count(&state.db, &user.id).await?;
     Ok(Json(serde_json::json!({
         "items": page.items,
