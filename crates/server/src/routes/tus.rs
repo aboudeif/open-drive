@@ -28,7 +28,7 @@
 //! `AppError` already maps it).
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, OriginalUri, Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, LOCATION};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -230,6 +230,7 @@ async fn create_handler(
     user: Option<CurrentUser>,
     headers: HeaderMap,
     Query(query): Query<CreateQuery>,
+    OriginalUri(original_uri): OriginalUri,
     request: Request,
 ) -> Response {
     if require_tus_resumable(header_str(&headers, "tus-resumable")).is_err() {
@@ -255,7 +256,7 @@ async fn create_handler(
         &caller,
         &headers,
         folder_id,
-        request.uri().path().to_string(),
+        original_uri.path().to_string(),
         request,
     )
     .await;
@@ -333,8 +334,9 @@ async fn create_inner(
     // The `Location` is built from the configured public URL, but the
     // API prefix must match the one the client used: a creation under
     // `/api/v1/uploads` must point at `/api/v1/uploads/{id}`, not
-    // `/v1/uploads/{id}` (the nested router strips the prefix, so the
-    // handler reads it from the request path before it is consumed).
+    // `/v1/uploads/{id}`. The nested router strips the prefix from
+    // the request URI, so the prefix is read from `OriginalUri`
+    // (the full pre-nest URI) instead.
     let api_prefix = if request_path.starts_with("/api/v1/") {
         "/api/v1"
     } else {

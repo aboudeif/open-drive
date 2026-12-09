@@ -176,11 +176,31 @@ async fn get_item_handler(
 /// the request as a download: the response carries
 /// `Content-Disposition: attachment`; without it the response is inline
 /// (no `Content-Disposition` header), so media preview and playback
-/// keep working on the same endpoint.
+/// keep working on the same endpoint. The flag accepts `1`/`true`
+/// (and `0`/`false`) because a query string carries no JSON booleans.
 #[derive(Debug, Deserialize)]
 pub struct DownloadQuery {
     pub variant: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_bool_flag")]
     pub download: Option<bool>,
+}
+
+/// Deserialize a boolean query flag that accepts `1`/`true` as true
+/// and `0`/`false` as false (a query string carries no JSON booleans,
+/// so plain `bool` would reject `?download=1`).
+pub(crate) fn deserialize_bool_flag<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    match value.as_deref() {
+        None => Ok(None),
+        Some("1") | Some("true") | Some("TRUE") | Some("True") => Ok(Some(true)),
+        Some("0") | Some("false") | Some("FALSE") | Some("False") => Ok(Some(false)),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "invalid boolean flag: {other}"
+        ))),
+    }
 }
 
 async fn download_handler(

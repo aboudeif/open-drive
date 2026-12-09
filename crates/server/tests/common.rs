@@ -21,8 +21,8 @@ use open_drive::routes::activity::routes as activity_routes;
 use open_drive::routes::auth::test_auth_middleware;
 use open_drive::routes::comments::routes as comments_routes;
 use open_drive::routes::favorites::routes as favorites_routes;
-use open_drive::routes::shares::routes as shares_routes;
 use open_drive::routes::shares::public_routes as shares_public_routes;
+use open_drive::routes::shares::routes as shares_routes;
 use open_drive::state::AppState;
 use open_drive_core::config::Config;
 use open_drive_core::db::{Db, now_epoch_ms};
@@ -31,6 +31,10 @@ use serde_json::Value;
 use tower::ServiceExt;
 
 /// A test app plus its database and temp dir (kept alive by the test).
+/// Shared by the suites; some suites (e.g. `api_v1`) build their own
+/// app from the production router and only use the `call`/`seed`
+/// helpers, so the unused items are allowed here.
+#[allow(dead_code)]
 pub struct TestApp {
     pub app: Router,
     pub db: Db,
@@ -39,6 +43,7 @@ pub struct TestApp {
 }
 
 /// Build a fresh app + database in a unique temp directory.
+#[allow(dead_code)]
 pub async fn test_app() -> TestApp {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -211,6 +216,7 @@ pub async fn call_raw(
 }
 
 /// Count activity events of one type (optionally for one target id).
+#[allow(dead_code)]
 pub async fn count_events(db: &Db, event_type: &str, target_id: Option<&str>) -> i64 {
     match target_id {
         Some(target_id) => sqlx::query_scalar(

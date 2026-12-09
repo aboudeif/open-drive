@@ -48,8 +48,31 @@ pub fn routes(_state: AppState) -> Router<AppState> {
 /// same value `PATCH /files/{id}` takes).
 #[derive(Debug, Deserialize)]
 pub struct MoveRequest {
+    /// `None` = key absent; `Some(None)` = `null` (root folder);
+    /// `Some(Some(id))` = target folder. The custom deserializer is
+    /// needed because serde maps JSON `null` to `None` for any
+    /// `Option` field, which would erase the null-vs-absent
+    /// distinction this endpoint relies on.
+    #[serde(default, deserialize_with = "deserialize_parent_id")]
     pub parent_id: Option<Option<String>>,
     pub base_version: i64,
+}
+
+/// Deserialize `parent_id`: `null` → `Some(None)` (root), a string →
+/// `Some(Some(id))`, anything else → error. A missing key never
+/// reaches this function (`#[serde(default)]` supplies `None`).
+fn deserialize_parent_id<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(Some(None)),
+        serde_json::Value::String(id) => Ok(Some(Some(id))),
+        _ => Err(serde::de::Error::custom(
+            "parent_id must be a folder id or null",
+        )),
+    }
 }
 
 /// `POST /api/v1/nodes/{id}/move` — move a file or folder to another

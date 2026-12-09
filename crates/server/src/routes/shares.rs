@@ -58,7 +58,9 @@ use open_drive_core::services::shares::{
 use open_drive_core::types::SortOrder;
 
 use super::auth::{CurrentUser, request_meta};
-use super::files::{FALLBACK_CONTENT_TYPE, serve_download, upload_multipart_as};
+use super::files::{
+    FALLBACK_CONTENT_TYPE, deserialize_bool_flag, serve_download, upload_multipart_as,
+};
 
 /// Build the shares router. Takes the shared state for the
 /// `Router<AppState>` type; handlers read state from the extractor.
@@ -324,6 +326,7 @@ async fn share_upload_handler(
 pub struct ShareContentQuery {
     pub file_id: String,
     pub session: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_bool_flag")]
     pub download: Option<bool>,
 }
 
