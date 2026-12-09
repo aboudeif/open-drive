@@ -28,8 +28,8 @@ pub fn SettingsPage() -> impl IntoView {
     let preset: RwSignal<String> = RwSignal::new(COMPRESSION_PRESET_DEFAULT.to_string());
     let jpeg_quality: RwSignal<u8> = RwSignal::new(JPEG_QUALITY_DEFAULT);
     let png_level: RwSignal<u8> = RwSignal::new(PNG_LEVEL_DEFAULT);
-    let strip_metadata: RwSignal<bool> = RwSignal::new(true);
-    let keep_original: RwSignal<bool> = RwSignal::new(true);
+    let strip_metadata: RwSignal<bool> = RwSignal::new(STRIP_METADATA_DEFAULT);
+    let keep_original: RwSignal<bool> = RwSignal::new(KEEP_ORIGINAL_DEFAULT);
     let quota_used: RwSignal<u64> = RwSignal::new(0);
     let quota_total: RwSignal<Option<u64>> = RwSignal::new(None);
     let version_storage: RwSignal<u64> = RwSignal::new(0);
