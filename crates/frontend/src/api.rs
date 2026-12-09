@@ -481,13 +481,16 @@ pub struct UserProfile {
     pub jpeg_quality: Option<u8>,
     pub png_level: Option<u8>,
     pub strip_metadata: Option<bool>,
+    /// Legacy only: the `keep_original` setting was removed in Phase 1
+    /// (the original is always kept). The field stays so a legacy blob
+    /// still deserialises, but nothing reads it and nothing sends it.
     pub keep_original: Option<bool>,
     pub language: Option<String>,
     /// The nested `settings` object the server returns (`users.settings`
     /// JSON). The per-format keys (`jpeg_quality`, `png_level`,
-    /// `strip_metadata`, `keep_original`, `language`) live here; the
-    /// flat fields above are forward-compat only and stay `None` for
-    /// now — read through `setting_u8` / `setting_bool`.
+    /// `strip_metadata`, `language`) live here; the flat fields above
+    /// are forward-compat only and stay `None` for now — read through
+    /// `setting_u8` / `setting_bool`.
     pub settings: Option<serde_json::Value>,
 }
 
@@ -517,6 +520,8 @@ struct UserResponse {
 }
 
 /// Settings patch for `PATCH /v1/users/me`. Only set fields are sent.
+/// (`keep_original` is deliberately absent: the setting was removed in
+/// Phase 1 — the original is always kept — so the page never sends it.)
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(default)]
 pub struct SettingsPatch {
@@ -528,8 +533,6 @@ pub struct SettingsPatch {
     pub png_level: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_metadata: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keep_original: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

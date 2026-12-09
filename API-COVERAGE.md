@@ -329,11 +329,60 @@ Kept as-is under `/api/v1` (no rename): `POST /api/v1/files`
 `/files/{id}/favorite` (PUT/DELETE), favorites, shares (the
 `{token}` segment still holds the share id), uploads (tus), search,
 activity, notifications, auth flows, API keys, tokens.
-`GET /api/v1/users/me/quota` also keeps its path for now — the
-storage-usage endpoint that replaces it is the next batch's job
-(Phase 1 item 1.3). Not built in this batch, per doc 12 §2/§4.5:
+Not built in this batch, per doc 12 §2/§4.5:
 `/nodes/{id}/children`, PUT-parts upload, `POST …/complete`,
 `/api/v1/shared-with-me` (Phase 3), settings endpoints (next batch).
+
+## Phase 1 Batch 2 — typed settings, storage usage, `keep_original` removal (2026-12-09)
+
+Typed settings endpoints (Phase 1 items 1.2, 1.3, 1.11, 1.15).
+`GET/PATCH /api/v1/me` now return the typed profile — `locale` /
+`theme` as typed fields, no opaque `settings` blob (the Batch 1.5
+row above is superseded for `/me`); `GET /v1/users/me` keeps the
+blob, byte-identical.
+
+| Endpoint | Notes |
+|---|---|
+| `GET /api/v1/settings` | `{settings: {locale, theme, compression_preset}}`. Stored server-side in the `users` table (migration 0022 adds `locale` / `theme` columns with CHECK constraints; decision D-05 — one database per deployment, settings follow the user on any device on the same deployment). Defaults `en` / `light` / `balanced`; the migration backfills `locale` from the legacy `settings.language` key where it holds a supported code. |
+| `PATCH /api/v1/settings` | Partial update (omitted fields keep their value). Invalid values are 422 with a field detail in `error.details.detail`: `settings.invalid_locale` (not one of `en ar fr es de pt tr ru hi`), `settings.invalid_theme` (not `light` / `dark` / `system`), `settings.invalid_compression_preset`. Session or API JWT only (same rule as the profile patch); API keys may not change account settings. Unknown keys are ignored (forward compatibility). |
+| `GET /api/v1/settings/compression` | `{compression: {preset, jpeg_quality, png_level, strip_metadata, future_uploads_only}}`: the preset row plus the user's overrides, resolved and clamped by `resolve_preset` (defaults: balanced → JPEG 85, PNG 2, strip on). `future_uploads_only` is always `true` — settings apply to future uploads only (decision D-11); saving settings never re-encodes existing files. |
+| `PUT /api/v1/settings/compression` | Any subset may be sent; omitted fields keep their stored value and the full resolved settings are returned. Invalid values are 422 with a field detail: `settings.invalid_jpeg_quality` (60–95), `settings.invalid_png_level` (0–6), `settings.invalid_strip_metadata`, `settings.invalid_compression_preset`. Overrides stay in `users.settings` JSON (top-level keys, the storage `resolve_preset` already reads); a preset change updates the `users.compression_preset` column. Session or API JWT only. |
+| `GET /api/v1/storage/usage` | `{storage: {used_bytes, versions_bytes, by_category, calculated_at}}` — live aggregates, used-only: no `quota_bytes`, no `total_bytes`, no plan/upsell fields (no "100 GB" anywhere). `used_bytes` and `by_category` count current versions only (the quota rule); `by_category` keys are the stored `files.category` strings (`image` / `video` / `audio` / `other`); `calculated_at` is epoch-ms at query time. |
+| `GET /api/v1/users/me/quota` | **Removed** — 404 under `/api/v1` (nothing consumed `/api/v1` yet). `GET /v1/users/me/quota` keeps working, byte-identical. |
+
+Item 1.11 — the `png_level` validation bypass is fixed:
+`validate_setting_value` checked a key named `png_optimization`
+while the route merges the flat field as `png_level` and the
+compression service reads `png_level`, so a `png_level` of 99 saved
+via `PATCH /v1/users/me` bypassed range validation entirely (it fell
+into the validator's pass-through for unknown keys). Both spellings
+are validated now (0–6). `resolve_preset` also clamps on read, so a
+value stored before the fix can never reach a job out of range.
+
+Item 1.15 — `keep_original` is removed/hidden (decision D-11: the
+`false` branch is a no-op, so the dead toggle goes; no replacement
+flow is built in this batch): no `/api/v1` endpoint accepts or
+stores it — `PATCH /api/v1/settings`, `PUT
+/api/v1/settings/compression` and `PATCH /api/v1/me` reject it with
+422 `settings.keep_original_removed`; a stored key is dropped when
+compression settings are next written. The behaviour stays: the
+original is always kept. The legacy `PATCH /v1/users/me` still
+accepts the key (byte-identical `/v1`); the frontend Settings page
+no longer shows the toggle and states that the original is always
+kept. The `keep_original` column default / preset rows are untouched
+— they describe the always-kept behaviour, not a user choice.
+
+Covered by `crates/server/tests/api_v1.rs` (15 → 19 tests): typed
+settings get/patch incl. every validation error and the
+`keep_original` rejection, typed `/me` patch + blob absence (the
+Batch 1.5 `/me` test was updated to assert the typed shape),
+compression get/put incl. preset-row vs override precedence and the
+1.11 regression through the legacy `PATCH /v1/users/me` path, and
+storage usage shape + live aggregation after a real upload +
+`/api/v1/users/me/quota` 404 vs `/v1` 200. Not built in this batch:
+frontend startup-load of the server locale/theme (the
+frontend-switch batch's job), CSRF (1.9), rate limits (1.10), dedup
+(1.14).
 
 Unmatched `/api/v1/*` paths now answer 404
 `{error: {code: "not_found", …}}` (enveloped) from a fallback on

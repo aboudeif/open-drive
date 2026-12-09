@@ -13,9 +13,8 @@ use crate::api::{
 };
 use crate::constants::{
     COMPRESSION_PRESET_DEFAULT, COMPRESSION_PRESETS, JPEG_QUALITY_DEFAULT, JPEG_QUALITY_MAX,
-    JPEG_QUALITY_MAXIMUM_MAX, JPEG_QUALITY_MAXIMUM_MIN, JPEG_QUALITY_MIN, KEEP_ORIGINAL_DEFAULT,
-    PASSWORD_MIN_CHARS, PNG_LEVEL_DEFAULT, PNG_LEVEL_MAX, PNG_LEVEL_MAXIMUM, PNG_LEVEL_MIN,
-    STRIP_METADATA_DEFAULT,
+    JPEG_QUALITY_MAXIMUM_MAX, JPEG_QUALITY_MAXIMUM_MIN, JPEG_QUALITY_MIN, PASSWORD_MIN_CHARS,
+    PNG_LEVEL_DEFAULT, PNG_LEVEL_MAX, PNG_LEVEL_MAXIMUM, PNG_LEVEL_MIN, STRIP_METADATA_DEFAULT,
 };
 use crate::format::format_size;
 use crate::i18n::{available_locales, set_locale, tr, tr_params, use_locale};
@@ -31,7 +30,6 @@ pub fn SettingsPage() -> impl IntoView {
     let jpeg_quality: RwSignal<u8> = RwSignal::new(JPEG_QUALITY_DEFAULT);
     let png_level: RwSignal<u8> = RwSignal::new(PNG_LEVEL_DEFAULT);
     let strip_metadata: RwSignal<bool> = RwSignal::new(STRIP_METADATA_DEFAULT);
-    let keep_original: RwSignal<bool> = RwSignal::new(KEEP_ORIGINAL_DEFAULT);
     let quota_used: RwSignal<u64> = RwSignal::new(0);
     let quota_total: RwSignal<Option<u64>> = RwSignal::new(None);
     let version_storage: RwSignal<u64> = RwSignal::new(0);
@@ -66,11 +64,6 @@ pub fn SettingsPage() -> impl IntoView {
                         .or_else(|| me.setting_bool("strip_metadata"))
                         .unwrap_or(STRIP_METADATA_DEFAULT),
                 );
-                keep_original.set(
-                    me.keep_original
-                        .or_else(|| me.setting_bool("keep_original"))
-                        .unwrap_or(KEEP_ORIGINAL_DEFAULT),
-                );
             }
             if let Ok(quota) = get_quota().await {
                 quota_used.set(quota.used_bytes);
@@ -86,7 +79,6 @@ pub fn SettingsPage() -> impl IntoView {
             jpeg_quality: Some(jpeg_quality.get().clamp(JPEG_QUALITY_MIN, JPEG_QUALITY_MAX)),
             png_level: Some(png_level.get().clamp(PNG_LEVEL_MIN, PNG_LEVEL_MAX)),
             strip_metadata: Some(strip_metadata.get()),
-            keep_original: Some(keep_original.get()),
             language: Some(locale.get().code().to_string()),
             display_name: None,
         };
@@ -156,6 +148,7 @@ pub fn SettingsPage() -> impl IntoView {
             <p class="hint">
                 {move || tr(&format!("settings.preset_{}_hint", preset.get()))}
             </p>
+            <p class="hint">{move || tr("settings.compression_future_only")}</p>
             <label class="form-field">
                 <span>
                     {move || tr("settings.jpeg_quality")} " " {move || jpeg_quality.get().to_string()}
@@ -214,15 +207,7 @@ pub fn SettingsPage() -> impl IntoView {
                 />
                 <span>{move || tr("settings.strip_metadata")}</span>
             </label>
-            <label class="form-field checkbox-field">
-                <input
-                    type="checkbox"
-                    data-testid="keep-original"
-                    prop:checked=move || keep_original.get()
-                    on:change=move |ev| keep_original.set(event_target_checked(&ev))
-                />
-                <span>{move || tr("settings.keep_original")}</span>
-            </label>
+            <p class="hint">{move || tr("settings.original_always_kept")}</p>
             <button type="button" class="btn btn-primary" data-testid="settings-save" on:click=save>
                 {move || tr("settings.save")}
             </button>

@@ -211,7 +211,3 @@ pub const SHARE_ROLE_DEFAULT: &str = "viewer";
 /// Whether to strip metadata on re-encode by default (MIRROR of core
 /// `STRIP_METADATA_DEFAULT`, doc 02 FR-C2).
 pub const STRIP_METADATA_DEFAULT: bool = true;
-
-/// Whether to keep the original file alongside the compressed copy by
-/// default (MIRROR of core `KEEP_ORIGINAL_DEFAULT`, doc 02 FR-C2).
-pub const KEEP_ORIGINAL_DEFAULT: bool = true;
