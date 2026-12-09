@@ -428,7 +428,14 @@ E2E: `tests/e2e/helpers/api.ts` gained `csrfHeaders(request)`
 (reads the cookie from the Playwright storage state), used by
 `uploadViaApi` and `createShareViaApi`; `sdk.spec.ts` and
 `upload.spec.ts` pass it on their cookie-authenticated mutations
-(the SDK's upload-JWT calls are exempt, unchanged).
+(the SDK's upload-JWT calls are exempt, unchanged). `loginViaApi`
+and `registerViaApi` send it too: after `registerViaApi` the
+context already holds a session cookie, so a bare login POST would
+be a cookie-authenticated mutation without a token — that was the
+one e2e failure on the first CI run for this batch (run
+48411600066: `upload.spec.ts:32` tus resume, `login failed: 403
+csrf_failed`); the frontend fetch layer sends the token on login
+the same way, so the helpers now do as well.
 
 Item 1.10 — upload-create and search rate limits, enforced
 per user. Upload creation: the already-defined constants

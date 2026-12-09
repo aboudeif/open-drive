@@ -20,7 +20,10 @@ export interface TestUser {
   password: string;
 }
 
-/** Register a fresh user via the API. Returns the credentials. */
+/** Register a fresh user via the API. Returns the credentials.
+ * Sends the CSRF token when this context already holds one (a
+ * second register in one context would otherwise be a
+ * cookie-authenticated mutation without a token). */
 export async function registerViaApi(
   request: APIRequestContext,
   prefix = 'e2e',
@@ -28,18 +31,25 @@ export async function registerViaApi(
   const email = uniqueEmail(prefix);
   const password = TEST_PASSWORD;
   const response = await request.post('/v1/auth/register', {
+    headers: await csrfHeaders(request),
     data: { email, password, display_name: 'E2E User' },
   });
   expect(response.ok(), `register failed: ${response.status()} ${await response.text()}`).toBeTruthy();
   return { email, password };
 }
 
-/** Log in via the API (sets the session cookie on this context). */
+/** Log in via the API (sets the session cookie on this context).
+ * Sends the CSRF token when this context already holds one — e.g.
+ * right after `registerViaApi`, the register response set a session
+ * cookie, so a bare login would be a cookie-authenticated mutation
+ * without a token (403 `csrf_failed`); the frontend fetch layer
+ * sends the token on login the same way. */
 export async function loginViaApi(
   request: APIRequestContext,
   user: TestUser,
 ): Promise<void> {
   const response = await request.post('/v1/auth/login', {
+    headers: await csrfHeaders(request),
     data: { email: user.email, password: user.password },
   });
   expect(response.ok(), `login failed: ${response.status()} ${await response.text()}`).toBeTruthy();
