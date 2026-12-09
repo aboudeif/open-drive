@@ -20,7 +20,11 @@ pub enum Theme {
 }
 
 impl Theme {
-    /// The `data-theme` attribute value.
+    /// The `data-theme` attribute value. Its only non-test uses are
+    /// wasm-only (`apply_theme_to_document`, `set_theme`), so — like
+    /// `from_str` — it is gated to wasm + test: on a host clippy run
+    /// the method would otherwise look dead (`-D warnings`).
+    #[cfg(any(target_arch = "wasm32", test))]
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Light => "light",

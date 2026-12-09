@@ -119,10 +119,21 @@ test('music seeks; unplayable format shows a download button', async ({ page }) 
 
 test('video view: unplayable format shows a download button', async ({ page }) => {
   await loginAsNewUser(page);
-  await uploadViaApi(page.request, 'unplayable.mp4', tinyMp4(), 'video/mp4');
+  // AVI: Chromium's `canPlayType('video/x-msvideo')` is empty, so the
+  // row must show the download fallback. The bytes are deliberately
+  // not a real video — `infer` finds no magic, so the server classifies
+  // from the extension (`video/x-msvideo` -> Video) and the frontend
+  // probes that MIME. (An `.mp4` would NOT work here: `video/mp4`
+  // probes as playable in Chromium even for minimal bytes.)
+  await uploadViaApi(
+    page.request,
+    'unplayable.avi',
+    Buffer.from('not a real video'),
+    'video/x-msvideo',
+  );
   await page.goto('/videos');
 
-  const clip = page.getByTestId('video-row').filter({ hasText: 'unplayable.mp4' });
+  const clip = page.getByTestId('video-row').filter({ hasText: 'unplayable.avi' });
   await expect(clip).toBeVisible();
   await expect(clip.getByTestId('video-download-fallback')).toBeVisible();
   await expect(clip.getByTestId('video-element')).toHaveCount(0);
