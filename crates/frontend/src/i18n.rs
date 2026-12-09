@@ -1,10 +1,12 @@
 //! i18n (NFR-C2, NFR-I2).
 //!
 //! All user-facing strings live in the locale files under
-//! `crates/frontend/locales/` (English + Arabic from day one); no string
-//! literal in a component is user-facing copy. Lookup is a plain key
-//! lookup with the key itself as the fallback, so a missing translation
-//! is visible (the raw key) instead of silent.
+//! `crates/frontend/locales/` (English + Arabic from day one, French,
+//! Spanish, German, Portuguese, Turkish, Russian and Hindi since the
+//! 2026-12-09 language round); no string literal in a component is
+//! user-facing copy. Lookup is a plain key lookup with the key itself
+//! as the fallback, so a missing translation is visible (the raw key)
+//! instead of silent.
 //!
 //! Pattern (foundation, kept and extended by Stream 7): the locale files
 //! are compiled in with `include_str!`; the active locale is a
@@ -34,6 +36,20 @@ pub enum Locale {
     En,
     /// Arabic (RTL).
     Ar,
+    /// French.
+    Fr,
+    /// Spanish.
+    Es,
+    /// German.
+    De,
+    /// Portuguese.
+    Pt,
+    /// Turkish.
+    Tr,
+    /// Russian.
+    Ru,
+    /// Hindi.
+    Hi,
 }
 
 impl Locale {
@@ -42,6 +58,13 @@ impl Locale {
         match self {
             Self::En => "en",
             Self::Ar => "ar",
+            Self::Fr => "fr",
+            Self::Es => "es",
+            Self::De => "de",
+            Self::Pt => "pt",
+            Self::Tr => "tr",
+            Self::Ru => "ru",
+            Self::Hi => "hi",
         }
     }
 
@@ -59,8 +82,8 @@ impl Locale {
     #[cfg(any(target_arch = "wasm32", test))]
     pub fn dir(&self) -> &'static str {
         match self {
-            Self::En => "ltr",
             Self::Ar => "rtl",
+            _ => "ltr",
         }
     }
 
@@ -71,6 +94,13 @@ impl Locale {
     pub fn from_code(code: &str) -> Self {
         match code {
             "ar" => Self::Ar,
+            "fr" => Self::Fr,
+            "es" => Self::Es,
+            "de" => Self::De,
+            "pt" => Self::Pt,
+            "tr" => Self::Tr,
+            "ru" => Self::Ru,
+            "hi" => Self::Hi,
             _ => Self::En,
         }
     }
@@ -83,6 +113,13 @@ fn tables() -> &'static HashMap<&'static str, HashMap<String, String>> {
         for (code, raw) in [
             ("en", include_str!("../locales/en.json")),
             ("ar", include_str!("../locales/ar.json")),
+            ("fr", include_str!("../locales/fr.json")),
+            ("es", include_str!("../locales/es.json")),
+            ("de", include_str!("../locales/de.json")),
+            ("pt", include_str!("../locales/pt.json")),
+            ("tr", include_str!("../locales/tr.json")),
+            ("ru", include_str!("../locales/ru.json")),
+            ("hi", include_str!("../locales/hi.json")),
         ] {
             let parsed: HashMap<String, String> =
                 serde_json::from_str(raw).expect("locale file must be valid JSON");
@@ -120,7 +157,17 @@ pub fn t_params(key: &str, locale: Locale, params: &[(&str, &str)]) -> String {
 /// (and one entry here) is enough — no second hardcoded list exists
 /// (doc 02 NFR-C4).
 pub fn available_locales() -> &'static [Locale] {
-    &[Locale::En, Locale::Ar]
+    &[
+        Locale::En,
+        Locale::Ar,
+        Locale::Fr,
+        Locale::Es,
+        Locale::De,
+        Locale::Pt,
+        Locale::Tr,
+        Locale::Ru,
+        Locale::Hi,
+    ]
 }
 
 /// Read the persisted locale from localStorage (wasm only). Native test
@@ -225,6 +272,18 @@ mod tests {
         assert_eq!(Locale::En.dir(), "ltr");
         assert_eq!(Locale::from_code("ar"), Locale::Ar);
         assert_eq!(Locale::from_code("xx"), Locale::En);
+    }
+
+    #[test]
+    fn all_locales_round_trip_through_codes_and_are_ltr_except_arabic() {
+        for locale in available_locales() {
+            assert_eq!(Locale::from_code(locale.code()), *locale);
+            assert_eq!(
+                locale.dir(),
+                if *locale == Locale::Ar { "rtl" } else { "ltr" }
+            );
+        }
+        assert_eq!(available_locales().len(), 9);
     }
 
     #[test]

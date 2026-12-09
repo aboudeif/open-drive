@@ -18,7 +18,7 @@ use leptos_router::components::A;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{logout, use_session};
-use crate::components::icons::Icon;
+use crate::components::icons::{Icon, Logo};
 use crate::i18n::{Locale, available_locales, set_locale, tr, use_locale};
 use crate::theme::{Theme, set_theme, use_theme};
 
@@ -58,7 +58,7 @@ pub fn Nav() -> impl IntoView {
     view! {
         <header class="app-header">
             <nav class="nav" aria-label=move || tr("nav.label")>
-                <A href="/" attr:class="brand">{move || tr("app.title")}</A>
+                <A href="/" attr:class="brand"><Logo /><span>{move || tr("app.title")}</span></A>
                 <ul class="nav-links">
                     <li><A href="/files">{move || tr("nav.files")}</A></li>
                     <li><A href="/images">{move || tr("nav.images")}</A></li>

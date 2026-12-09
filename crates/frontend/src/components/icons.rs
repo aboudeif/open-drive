@@ -90,3 +90,33 @@ pub fn Icon(kind: &'static str) -> impl IntoView {
         </svg>
     }
 }
+
+/// Brand mark: a white cloud on a rounded blue tile (drive/cloud
+/// motif). The same geometry as `assets/favicon.svg`, inlined so the
+/// header brand matches the favicon. No text inside the SVG (NFR-C2):
+/// the brand name next to it comes from the locale file. The blue tile
+/// reads on both the light and the dark header.
+#[component]
+pub fn Logo() -> impl IntoView {
+    view! {
+        <svg
+            class="brand-logo"
+            viewBox="0 0 48 48"
+            width="28"
+            height="28"
+            aria-hidden="true"
+        >
+            <defs>
+                <linearGradient id="od-logo-gradient" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0" stop-color="#2f7de1" />
+                    <stop offset="1" stop-color="#1a5fb4" />
+                </linearGradient>
+            </defs>
+            <rect width="48" height="48" rx="11" fill="url(#od-logo-gradient)" />
+            <path
+                d="M36 20h-2.52A16 16 0 1 0 18 40h18a10 10 0 0 0 0-20z"
+                fill="#ffffff"
+            />
+        </svg>
+    }
+}

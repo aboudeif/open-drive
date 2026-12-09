@@ -22,8 +22,9 @@ over credentials (cookies), tus headers and multipart bodies.
 
 ## i18n approach
 
-- Every user-facing string lives in `locales/en.json` + `locales/ar.json`
-  (257 keys each, verified equal key sets and equal `{placeholder}`
+- Every user-facing string lives in `locales/*.json` (9 locales since
+  the 2026-12-09 language round: en, ar, fr, es, de, pt, tr, ru, hi —
+  264 keys each, verified equal key sets and equal `{placeholder}`
   sets by `/tmp/check_locales.py` — re-run it after any locale change).
 - Components call `tr("key")` / `tr_params("key", &[("name", value)])`
   inside `move ||` closures so a language switch re-renders.
@@ -158,6 +159,17 @@ assembled server and the frontend matches it:
   (`render_activity_event` aliases the server's `file_name` /
   `actor_label` params to the templates' `{file}` / `{actor}`); the
   old separate actor/file spans are removed.
+- Language round (batch 3, 2026-12-09): 7 more locales (fr, es, de,
+  pt, tr, ru, hi) — 9 total, 264 keys each, wired through
+  `i18n::available_locales()` (header cycle, gear-menu picker and
+  settings page all read the one list). Polish: spacing/type scales
+  and a 44px touch-target token in `styles.css`, consistent alignment
+  and hover/focus states, dark-mode shadow override. Logo: a white
+  cloud on a rounded blue tile — `assets/favicon.svg` (copied by
+  trunk, `<link rel="icon">` + theme-color meta in `index.html`)
+  and the same geometry as the `Logo` component in `components/icons.rs`
+  next to the brand name in the header. The cloud path is already
+  centred in its 48×48 viewBox, so it carries no transform.
 
 ## Compliance notes (doc 02 §3)
 
