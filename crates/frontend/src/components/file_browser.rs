@@ -124,8 +124,8 @@ pub fn FileBrowser(
         });
         match sort_value.as_str() {
             "name" => visible.sort_by_cached_key(|item| item.name.to_lowercase()),
-            "size" => visible.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
-            _ => visible.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)),
+            "size" => visible.sort_by_key(|a| std::cmp::Reverse(a.size_bytes)),
+            _ => visible.sort_by_key(|a| std::cmp::Reverse(a.updated_at)),
         }
         display_items.set(visible);
     });

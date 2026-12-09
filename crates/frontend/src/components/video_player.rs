@@ -51,8 +51,8 @@ pub fn VideoPlayer(videos: RwSignal<Vec<FileItem>>) -> impl IntoView {
         let mut entries = videos.get();
         match sort.get().as_str() {
             "name" => entries.sort_by_cached_key(|video| video.name.to_lowercase()),
-            "size" => entries.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
-            _ => entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)),
+            "size" => entries.sort_by_key(|a| std::cmp::Reverse(a.size_bytes)),
+            _ => entries.sort_by_key(|a| std::cmp::Reverse(a.updated_at)),
         }
         display_videos.set(entries);
     });
