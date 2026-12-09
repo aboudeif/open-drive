@@ -1124,8 +1124,13 @@ pub async fn find_report_for_version(
 
 /// Store (or replace, on re-run) a report inside the caller's
 /// transaction, so it commits atomically with the audit event (FR-L2).
+/// `owner_id` is the file owner's id: the report's derived-blob
+/// reference is the composite foreign key (owner_id,
+/// compressed_blob_hash) to `blobs` (migration 0023), so the owner
+/// must be stored with the report or the reference points nowhere.
 pub async fn store_report_tx(
     tx: &mut Transaction<'_, Sqlite>,
+    owner_id: &str,
     report: &CompressionReport,
 ) -> AppResult<()> {
     let now_ms = now_epoch_ms();
@@ -1133,15 +1138,16 @@ pub async fn store_report_tx(
     sqlx::query(
         "INSERT INTO compression_reports \
          (file_id, version_id, preset, quality, png_level, \
-          original_size_bytes, compressed_size_bytes, compressed_blob_hash, \
+          original_size_bytes, compressed_size_bytes, owner_id, compressed_blob_hash, \
           mode, metadata_stripped, icc_preserved, summary_key, details, \
           created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(file_id, version_id) DO UPDATE SET \
           preset = excluded.preset, quality = excluded.quality, \
           png_level = excluded.png_level, \
           original_size_bytes = excluded.original_size_bytes, \
           compressed_size_bytes = excluded.compressed_size_bytes, \
+          owner_id = excluded.owner_id, \
           compressed_blob_hash = excluded.compressed_blob_hash, \
           mode = excluded.mode, \
           metadata_stripped = excluded.metadata_stripped, \
@@ -1156,6 +1162,7 @@ pub async fn store_report_tx(
     .bind(report.png_level.map(i64::from))
     .bind(i64::try_from(report.original_size_bytes).unwrap_or(i64::MAX))
     .bind(i64::try_from(report.compressed_size_bytes).unwrap_or(i64::MAX))
+    .bind(owner_id)
     .bind(&report.compressed_blob_hash)
     .bind(report.mode.as_str())
     .bind(i64::from(report.metadata_stripped))
@@ -1170,9 +1177,13 @@ pub async fn store_report_tx(
 }
 
 /// Store a report in its own transaction (no audit event attached).
-pub async fn store_report(pool: &SqlitePool, report: &CompressionReport) -> AppResult<()> {
+pub async fn store_report(
+    pool: &SqlitePool,
+    owner_id: &str,
+    report: &CompressionReport,
+) -> AppResult<()> {
     let mut tx = pool.begin().await?;
-    store_report_tx(&mut tx, report).await?;
+    store_report_tx(&mut tx, owner_id, report).await?;
     tx.commit().await?;
     Ok(())
 }

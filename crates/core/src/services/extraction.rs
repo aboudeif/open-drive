@@ -1002,7 +1002,7 @@ mod tests {
             .await
             .expect("seed folder");
         sqlx::query(
-            "INSERT INTO blobs (hash, size_bytes, ref_count, created_at) VALUES (?, ?, 1, 0)",
+            "INSERT INTO blobs (owner_id, hash, size_bytes, ref_count, created_at) VALUES ('user-1', ?, ?, 1, 0)",
         )
         .bind(&hash)
         .bind(bytes.len() as i64)
@@ -1022,7 +1022,7 @@ mod tests {
             .execute(db.pool())
             .await
             .expect("seed file");
-        sqlx::query("INSERT INTO versions (id, file_id, version, blob_hash, size_bytes, created_by, created_at) VALUES (?, ?, 1, ?, ?, 'user-1', 1000)")
+        sqlx::query("INSERT INTO versions (id, file_id, version, owner_id, blob_hash, size_bytes, created_by, created_at) VALUES (?, ?, 1, 'user-1', ?, ?, 'user-1', 1000)")
             .bind(version_id)
             .bind(file_id)
             .bind(&hash)

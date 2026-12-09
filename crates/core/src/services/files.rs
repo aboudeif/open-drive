@@ -1761,20 +1761,24 @@ pub async fn trash_file(
     let (name_snapshot, path_snapshot) = file_snapshot(db, file_id).await?;
     let mut tx = db.pool().begin().await?;
     sqlx::query(
-        "INSERT INTO versions (id, file_id, version, blob_hash, size_bytes, created_by, created_at, is_delete_marker) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+        "INSERT INTO versions (id, file_id, version, owner_id, blob_hash, size_bytes, created_by, created_at, is_delete_marker) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
     )
     .bind(&marker_id)
     .bind(file_id)
     .bind(next_version)
+    .bind(&actor.user_id)
     .bind(&blob_hash)
     .bind(size_bytes)
     .bind(&actor.user_id)
     .bind(now_ms)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE blobs SET ref_count = ref_count + 1 WHERE hash = ?")
+    // The marker costs one refcount on the actor's own blob row (the
+    // file belongs to the actor — `get_file` enforces ownership).
+    sqlx::query("UPDATE blobs SET ref_count = ref_count + 1 WHERE hash = ? AND owner_id = ?")
         .bind(&blob_hash)
+        .bind(&actor.user_id)
         .execute(&mut *tx)
         .await?;
     let changed = sqlx::query(
@@ -1848,20 +1852,22 @@ pub async fn restore_file(
         let next_version = next_version_number_in_tx(&mut tx, file_id).await?;
         let version_id = Id::new().to_string();
         sqlx::query(
-            "INSERT INTO versions (id, file_id, version, blob_hash, size_bytes, created_by, created_at, is_delete_marker) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+            "INSERT INTO versions (id, file_id, version, owner_id, blob_hash, size_bytes, created_by, created_at, is_delete_marker) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
         )
         .bind(&version_id)
         .bind(file_id)
         .bind(next_version)
+        .bind(&actor.user_id)
         .bind(&blob_hash)
         .bind(size_bytes)
         .bind(&actor.user_id)
         .bind(now_ms)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE blobs SET ref_count = ref_count + 1 WHERE hash = ?")
+        sqlx::query("UPDATE blobs SET ref_count = ref_count + 1 WHERE hash = ? AND owner_id = ?")
             .bind(&blob_hash)
+            .bind(&actor.user_id)
             .execute(&mut *tx)
             .await?;
         restored_version_id = Some(version_id);
@@ -2523,7 +2529,9 @@ pub struct CompletedUpload {
     pub size_bytes: u64,
     /// `false` when the bytes overwrote an existing file (new version).
     pub is_new_file: bool,
-    /// `true` when the blob already existed (dedup hit, FR-V2).
+    /// `true` when the blob already existed for this user (per-user
+    /// dedup hit, FR-V2). Another user's identical bytes never set
+    /// this: dedup is scoped to the uploading user.
     pub deduped: bool,
 }
 
@@ -2533,14 +2541,22 @@ pub struct CompletedUpload {
 ///
 /// Steps, in order: stream-hash the staging file (BLAKE3 + SHA-256, one
 /// pass, constant memory); verify the byte count and, when the client
-/// supplied one, the SHA-256; enforce quota; store the blob (idempotent
-/// put); then, in one transaction, insert-or-increment the blob refcount
-/// and create the file version + audit event. Background jobs
+/// supplied one, the SHA-256; enforce quota; store the blob; then, in
+/// one transaction, insert-or-increment the caller's blob refcount and
+/// create the file version + audit event. Background jobs
 /// (`compress`, `extract_text`, `thumbnails`) are enqueued after the
 /// commit — Streams 4/6 own those handlers; a failed enqueue is logged
 /// and never fails the upload. The staging file is removed on every path
 /// (success or failure). Uploading the same name twice creates a new
 /// version of the same file, never a second file row.
+///
+/// Dedup is per-user (FR-V2, decision D-10): the blob is always written
+/// and always counts against the uploader's quota, even when another
+/// user already stored identical bytes. Skipping the write on a
+/// cross-user hit would leak the other user's file existence through
+/// upload speed, so there is deliberately no existence shortcut here —
+/// the per-user row (`finalize_transaction`) is what dedups, and only
+/// within one user.
 #[allow(clippy::too_many_arguments)]
 pub async fn finalize_upload(
     db: &Db,
@@ -2608,9 +2624,10 @@ async fn finalize_upload_inner(
     {
         return Err(AppError::validation_failed("upload.checksum_mismatch"));
     }
-    // Quota (FR-V4): a dedup hit consumes no new storage.
-    let deduped = blobs.exists(&blob_hash).await?;
-    let new_bytes = if deduped { 0 } else { counted };
+    // Quota (FR-V4): every upload counts its full size against the
+    // uploader's quota. Dedup is per-user (FR-V2), so another user's
+    // identical bytes never make this upload free — and the blob is
+    // always written below, never skipped on a cross-user hit.
     let quota: Option<Option<i64>> =
         sqlx::query_scalar("SELECT quota_bytes FROM users WHERE id = ?")
             .bind(&actor.user_id)
@@ -2619,14 +2636,12 @@ async fn finalize_upload_inner(
     if let Some(Some(quota_bytes)) = quota {
         let quota_bytes = u64::try_from(quota_bytes).unwrap_or(0);
         let used = current_usage_bytes(db, &actor.user_id).await?;
-        if used.saturating_add(new_bytes) > quota_bytes {
+        if used.saturating_add(counted) > quota_bytes {
             return Err(AppError::PayloadTooLarge);
         }
     }
-    if !deduped {
-        let file = tokio::fs::File::open(staging_path).await?;
-        blobs.put(&blob_hash, Box::pin(file)).await?;
-    }
+    let file = tokio::fs::File::open(staging_path).await?;
+    blobs.put(&blob_hash, Box::pin(file)).await?;
     // One transaction: blob refcount + file version + audit event. On a
     // lost version-number race (UNIQUE constraint) the whole transaction
     // rolls back — including the refcount bump — and is retried.
@@ -2700,12 +2715,17 @@ async fn finalize_transaction(
     // is unchanged by the upload, so the snapshot is the same.
     let (_, parent_path) = folder_snapshot(db, &folder.id).await?;
     let mut tx = db.pool().begin().await?;
+    // Per-user dedup (FR-V2): the blob row is keyed by (owner_id,
+    // hash), so a second upload of the same bytes by the same user
+    // bumps this user's refcount, while another user's identical bytes
+    // get their own row. `deduped` is therefore per-user too.
     let ref_count: i64 = sqlx::query_scalar(
-        "INSERT INTO blobs (hash, size_bytes, ref_count, sha256, created_at) \
-         VALUES (?, ?, 1, ?, ?) \
-         ON CONFLICT(hash) DO UPDATE SET ref_count = ref_count + 1 \
+        "INSERT INTO blobs (owner_id, hash, size_bytes, ref_count, sha256, created_at) \
+         VALUES (?, ?, ?, 1, ?, ?) \
+         ON CONFLICT(owner_id, hash) DO UPDATE SET ref_count = ref_count + 1 \
          RETURNING ref_count",
     )
+    .bind(&actor.user_id)
     .bind(blob_hash)
     .bind(i64::try_from(size_bytes).unwrap_or(i64::MAX))
     .bind(sha256_hex)
@@ -2744,12 +2764,13 @@ async fn finalize_transaction(
     let next_version = next_version_number_in_tx(&mut tx, &file_id).await?;
     let version_id = Id::new().to_string();
     let inserted = sqlx::query(
-        "INSERT INTO versions (id, file_id, version, blob_hash, size_bytes, created_by, created_at, is_delete_marker) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+        "INSERT INTO versions (id, file_id, version, owner_id, blob_hash, size_bytes, created_by, created_at, is_delete_marker) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
     )
     .bind(&version_id)
     .bind(&file_id)
     .bind(next_version)
+    .bind(&actor.user_id)
     .bind(blob_hash)
     .bind(i64::try_from(size_bytes).unwrap_or(i64::MAX))
     .bind(&actor.user_id)
@@ -2908,11 +2929,20 @@ async fn current_version_blob(pool: &SqlitePool, version_id: &str) -> AppResult<
 
 /// Decrement refcounts for every version of a file, inside the caller's
 /// transaction (called before the file row is deleted; the GC job later
-/// removes `ref_count = 0` blobs, FR-V2).
+/// removes `ref_count = 0` blobs, FR-V2). The decrement is scoped to
+/// the file owner's blob rows: another user's row for the same hash
+/// must never lose a reference when this user's file is deleted.
 async fn decrement_file_refcounts(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     file_id: &str,
 ) -> AppResult<()> {
+    let owner_id: Option<String> = sqlx::query_scalar("SELECT owner_id FROM files WHERE id = ?")
+        .bind(file_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let Some(owner_id) = owner_id else {
+        return Ok(());
+    };
     let blobs: Vec<(String, i64)> = sqlx::query_as(
         "SELECT blob_hash, COUNT(*) FROM versions WHERE file_id = ? GROUP BY blob_hash",
     )
@@ -2920,9 +2950,10 @@ async fn decrement_file_refcounts(
     .fetch_all(&mut **tx)
     .await?;
     for (hash, count) in blobs {
-        sqlx::query("UPDATE blobs SET ref_count = ref_count - ? WHERE hash = ?")
+        sqlx::query("UPDATE blobs SET ref_count = ref_count - ? WHERE hash = ? AND owner_id = ?")
             .bind(count)
             .bind(&hash)
+            .bind(&owner_id)
             .execute(&mut **tx)
             .await?;
     }
@@ -2955,6 +2986,8 @@ mod tests {
 
     const TEST_USER_ID: &str = "user-test-1";
     const TEST_USER_EMAIL: &str = "test@example.invalid";
+    const TEST_USER_2_ID: &str = "user-test-2";
+    const TEST_USER_2_EMAIL: &str = "test-2@example.invalid";
 
     async fn test_db() -> Db {
         let pool = SqlitePool::connect("sqlite::memory:")
@@ -2968,13 +3001,17 @@ mod tests {
     }
 
     async fn seed_user(db: &Db) {
+        seed_user_with_id(db, TEST_USER_ID, TEST_USER_EMAIL).await;
+    }
+
+    async fn seed_user_with_id(db: &Db, id: &str, email: &str) {
         let now_ms = now_epoch_ms();
         sqlx::query(
             "INSERT INTO users (id, email, password_hash, display_name, created_at, updated_at) \
              VALUES (?, ?, 'x', 'Test', ?, ?)",
         )
-        .bind(TEST_USER_ID)
-        .bind(TEST_USER_EMAIL)
+        .bind(id)
+        .bind(email)
         .bind(now_ms)
         .bind(now_ms)
         .execute(db.pool())
@@ -2984,6 +3021,28 @@ mod tests {
 
     fn actor() -> Actor {
         Actor::new(TEST_USER_ID, false)
+    }
+
+    fn actor_for(user_id: &str) -> Actor {
+        Actor::new(user_id, false)
+    }
+
+    /// Trash a file and permanently delete it, faking the trash age
+    /// past the retention window (the permanent-delete gate).
+    async fn trash_and_permanently_delete(db: &Db, actor: &Actor, file_id: &str) {
+        trash_file(db, actor, &meta(), file_id)
+            .await
+            .expect("trash file");
+        let old = now_epoch_ms() - TRASH_RETENTION_MS - SECS_PER_DAY as i64 * MILLIS_PER_SECOND;
+        sqlx::query("UPDATE files SET deleted_at = ? WHERE id = ?")
+            .bind(old)
+            .bind(file_id)
+            .execute(db.pool())
+            .await
+            .expect("fake trash age");
+        permanently_delete_file(db, actor, &meta(), file_id)
+            .await
+            .expect("permanent delete");
     }
 
     fn meta() -> RequestMeta {
@@ -3124,6 +3183,175 @@ mod tests {
             .await
             .expect("blob count");
         assert_eq!(blob_rows, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Per-user dedup (FR-V2, D-10): the same bytes uploaded by two
+    /// different users get separate blob rows — no cross-user sharing
+    /// and no existence leak — while the same user uploading twice
+    /// still dedups within their own rows.
+    #[tokio::test]
+    async fn same_bytes_by_two_users_get_separate_blobs() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        seed_user_with_id(&db, TEST_USER_2_ID, TEST_USER_2_EMAIL).await;
+        let dir = std::env::temp_dir().join(format!("od-files-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let blobs = crate::storage::LocalBlobStore::new(dir.join("blobs"));
+        let jobs = JobQueue::new(db.clone());
+        let data = b"same bytes, two owners";
+        let upload = async |db: &Db,
+                            blobs: &crate::storage::LocalBlobStore,
+                            jobs: &JobQueue,
+                            actor: &Actor,
+                            name: &str| {
+            let path = write_staging(&dir, data).await;
+            finalize_upload(
+                db,
+                blobs,
+                jobs,
+                actor,
+                &meta(),
+                None,
+                name,
+                &path,
+                data.len() as u64,
+                None,
+            )
+            .await
+            .expect("upload")
+        };
+        let first = upload(&db, &blobs, &jobs, &actor(), "a.txt").await;
+        let second = upload(&db, &blobs, &jobs, &actor_for(TEST_USER_2_ID), "b.txt").await;
+        let third = upload(&db, &blobs, &jobs, &actor(), "c.txt").await;
+        // Same content hash for all three — the bytes are identical.
+        assert_eq!(first.blob_hash, second.blob_hash);
+        assert_eq!(first.blob_hash, third.blob_hash);
+        // But the second user does NOT get a dedup hit: their bytes are
+        // new to them. Only the first user's repeat dedups.
+        assert!(!first.deduped);
+        assert!(!second.deduped, "another user's bytes must not dedup");
+        assert!(third.deduped);
+        // Two rows (one per owner), not one global row.
+        let blob_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blobs")
+            .fetch_one(db.pool())
+            .await
+            .expect("blob count");
+        assert_eq!(blob_rows, 2);
+        let refcounts: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT owner_id, ref_count FROM blobs WHERE hash = ? ORDER BY owner_id",
+        )
+        .bind(&first.blob_hash)
+        .fetch_all(db.pool())
+        .await
+        .expect("refcounts");
+        assert_eq!(
+            refcounts,
+            vec![
+                (TEST_USER_ID.to_string(), 2),
+                (TEST_USER_2_ID.to_string(), 1),
+            ]
+        );
+        // Both owners can still read the bytes.
+        assert!(
+            blobs
+                .get(&first.blob_hash)
+                .await
+                .expect("blob read")
+                .is_some()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Permanent delete + GC with per-user dedup: deleting one user's
+    /// last reference removes only their row — the shared on-disk
+    /// object survives while the other user still references it, and
+    /// is deleted only once the last owner's row is gone.
+    #[tokio::test]
+    async fn permanent_delete_by_one_user_keeps_other_users_download() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        seed_user_with_id(&db, TEST_USER_2_ID, TEST_USER_2_EMAIL).await;
+        let dir = std::env::temp_dir().join(format!("od-files-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let blobs = crate::storage::LocalBlobStore::new(dir.join("blobs"));
+        let jobs = JobQueue::new(db.clone());
+        let data = b"shared bytes, separate owners";
+        let first_path = write_staging(&dir, data).await;
+        let first = finalize_upload(
+            &db,
+            &blobs,
+            &jobs,
+            &actor(),
+            &meta(),
+            None,
+            "a.txt",
+            &first_path,
+            data.len() as u64,
+            None,
+        )
+        .await
+        .expect("first upload");
+        let second_path = write_staging(&dir, data).await;
+        let second = finalize_upload(
+            &db,
+            &blobs,
+            &jobs,
+            &actor_for(TEST_USER_2_ID),
+            &meta(),
+            None,
+            "b.txt",
+            &second_path,
+            data.len() as u64,
+            None,
+        )
+        .await
+        .expect("second upload");
+        let hash = first.blob_hash.clone();
+        assert_eq!(hash, second.blob_hash);
+
+        trash_and_permanently_delete(&db, &actor(), &first.file_id).await;
+        let stats = crate::services::versions::gc_blobs(&db, &blobs)
+            .await
+            .expect("gc after first delete");
+        assert_eq!(stats.blob_rows_deleted, 1);
+        assert_eq!(stats.blobs_deleted, 0, "object must survive for user 2");
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blobs")
+            .fetch_one(db.pool())
+            .await
+            .expect("blob count");
+        assert_eq!(remaining, 1);
+        let ref_count: i64 =
+            sqlx::query_scalar("SELECT ref_count FROM blobs WHERE owner_id = ? AND hash = ?")
+                .bind(TEST_USER_2_ID)
+                .bind(&hash)
+                .fetch_one(db.pool())
+                .await
+                .expect("user 2 refcount");
+        assert_eq!(ref_count, 1);
+        assert!(
+            blobs.get(&hash).await.expect("blob read").is_some(),
+            "user 2 must still download"
+        );
+
+        trash_and_permanently_delete(&db, &actor_for(TEST_USER_2_ID), &second.file_id).await;
+        let stats = crate::services::versions::gc_blobs(&db, &blobs)
+            .await
+            .expect("gc after second delete");
+        assert_eq!(stats.blob_rows_deleted, 1);
+        assert_eq!(
+            stats.blobs_deleted, 1,
+            "last reference gone: object deleted"
+        );
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blobs")
+            .fetch_one(db.pool())
+            .await
+            .expect("blob count");
+        assert_eq!(remaining, 0);
+        assert!(
+            blobs.get(&hash).await.expect("blob read").is_none(),
+            "object must be gone"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

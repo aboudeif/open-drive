@@ -167,20 +167,25 @@ pub async fn restore_version(
             .await?;
     let new_id = Id::new().to_string();
     sqlx::query(
-        "INSERT INTO versions (id, file_id, version, blob_hash, size_bytes, created_by, created_at, is_delete_marker) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+        "INSERT INTO versions (id, file_id, version, owner_id, blob_hash, size_bytes, created_by, created_at, is_delete_marker) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
     )
     .bind(&new_id)
     .bind(file_id)
     .bind(next_version)
+    .bind(&actor.user_id)
     .bind(&target.blob_hash)
     .bind(target.size_bytes)
     .bind(&actor.user_id)
     .bind(now_ms)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE blobs SET ref_count = ref_count + 1 WHERE hash = ?")
+    // The restored version costs one refcount on the actor's own blob
+    // row (the file belongs to the actor — `get_file_any_state`
+    // enforces ownership).
+    sqlx::query("UPDATE blobs SET ref_count = ref_count + 1 WHERE hash = ? AND owner_id = ?")
         .bind(&target.blob_hash)
+        .bind(&actor.user_id)
         .execute(&mut *tx)
         .await?;
     sqlx::query(
@@ -295,6 +300,18 @@ pub async fn prune_expired_versions(db: &Db, file_id: Option<&str>) -> AppResult
             continue;
         }
         let mut tx = db.pool().begin().await?;
+        // The decrement is scoped to the file owner's blob row: the
+        // pruned version belonged to this file's owner, and another
+        // user's row for the same hash must never lose a reference.
+        let owner_id: Option<String> =
+            sqlx::query_scalar("SELECT owner_id FROM files WHERE id = ?")
+                .bind(file_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(owner_id) = owner_id else {
+            tx.rollback().await?;
+            continue;
+        };
         for version in doomed {
             let row: Option<(String, String)> = sqlx::query_as(
                 "SELECT id, blob_hash FROM versions WHERE file_id = ? AND version = ?",
@@ -310,10 +327,13 @@ pub async fn prune_expired_versions(db: &Db, file_id: Option<&str>) -> AppResult
                 .bind(&version_id)
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("UPDATE blobs SET ref_count = ref_count - 1 WHERE hash = ?")
-                .bind(&blob_hash)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE blobs SET ref_count = ref_count - 1 WHERE hash = ? AND owner_id = ?",
+            )
+            .bind(&blob_hash)
+            .bind(&owner_id)
+            .execute(&mut *tx)
+            .await?;
             stats.versions_pruned += 1;
             stats.refcounts_decremented += 1;
         }
@@ -324,23 +344,43 @@ pub async fn prune_expired_versions(db: &Db, file_id: Option<&str>) -> AppResult
 
 /// Delete blobs at `ref_count` 0 (FR-V2): removes the blob-store object
 /// and the `blobs` row. Blobs still referenced are never touched.
+/// Dedup is per-user, so the same hash can have one row per owner: the
+/// row is deleted when its owner's refcount hits 0, but the physical
+/// object is deleted only once NO owner's row references the hash at
+/// all — otherwise deleting one user's last reference would break
+/// another user's downloads.
 pub async fn gc_blobs(db: &Db, blobs: &impl BlobStore) -> AppResult<GcStats> {
-    let hashes: Vec<(String,)> = sqlx::query_as("SELECT hash FROM blobs WHERE ref_count <= 0")
-        .fetch_all(db.pool())
-        .await?;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT owner_id, hash FROM blobs WHERE ref_count <= 0")
+            .fetch_all(db.pool())
+            .await?;
     let mut stats = GcStats::default();
-    for (hash,) in hashes {
-        // The store delete is idempotent; the row delete follows, so a
-        // crash between the two leaves an orphaned row for the next run,
-        // never a referenced-but-missing blob.
-        blobs.delete(&hash).await?;
-        let deleted = sqlx::query("DELETE FROM blobs WHERE hash = ? AND ref_count <= 0")
-            .bind(&hash)
-            .execute(db.pool())
-            .await?
-            .rows_affected();
-        stats.blobs_deleted += 1;
+    for (owner_id, hash) in rows {
+        // The row delete comes first, so a crash between the two steps
+        // leaves an orphaned object for the next run (and the
+        // cross-owner check below), never a referenced-but-missing blob.
+        let deleted =
+            sqlx::query("DELETE FROM blobs WHERE owner_id = ? AND hash = ? AND ref_count <= 0")
+                .bind(&owner_id)
+                .bind(&hash)
+                .execute(db.pool())
+                .await?
+                .rows_affected();
         stats.blob_rows_deleted += deleted;
+        if deleted == 0 {
+            continue;
+        }
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blobs WHERE hash = ?")
+            .bind(&hash)
+            .fetch_one(db.pool())
+            .await?;
+        if remaining == 0 {
+            // The store delete is idempotent, so a crash between the
+            // row delete above and this delete leaves nothing behind
+            // that the next run cannot finish.
+            blobs.delete(&hash).await?;
+            stats.blobs_deleted += 1;
+        }
     }
     Ok(stats)
 }

@@ -508,3 +508,91 @@ a delete-marker version) refuses them with 409 — the trash tests
 use real uploaded files; and the seeded `folder-1` IS the owner's
 root folder (earliest top-level folder), so it cannot serve as an
 "other parent" in per-parent assertions.
+
+## Phase 1 Batch 4 — per-user dedup (2026-12-09)
+
+Item 1.14 — dedup scope fix (FR-V2, decision D-10). The `blobs`
+table was keyed by the BLAKE3 hash alone, so two users uploading
+identical bytes shared one blob row and one refcount — and an upload
+of bytes another user already stored skipped the write and consumed
+no quota, leaking the other user's file existence through upload
+speed. The dedup key is now `(owner_id, hash)`: each user has their
+own blob rows and refcounts. The upload path (`finalize_upload`)
+always writes the bytes and always charges the uploader's full quota
+— there is deliberately no existence shortcut — so nothing about
+another user's files is observable; the per-user row
+(`finalize_transaction`) is what dedups, only within one user. The
+physical blob store stays content-addressed by hash
+(`storage.rs`): two owners' rows may point at the same on-disk
+object, but no path or existence signal ever reaches an API
+response. `CompletedUpload.deduped` is per-user now (it was never
+exposed in an API response, only in the audit event's details).
+`gc_blobs` deletes a row when its owner's refcount hits 0, but the
+physical object only once NO owner's row references the hash — so
+deleting one user's last reference never breaks another user's
+downloads. All refcount changes are scoped by owner
+(trash/restore markers, version restore, retention pruning,
+permanent delete); compression derived blobs belong to the file's
+owner, and `compression_reports` carries the owner so its
+derived-blob reference stays a real foreign key.
+
+Migration 0023 (`migrations/0023_blobs_per_user_dedup.sql`) rebuilds
+`blobs` (new key), `versions` (gains `owner_id`, composite FK
+`(owner_id, blob_hash)` → `blobs (owner_id, hash)`) and
+`compression_reports` (gains `owner_id`, composite FK
+`(owner_id, compressed_blob_hash)` → `blobs (owner_id, hash)`
+`ON DELETE SET NULL`). Refcounts are recomputed from the real
+references (version rows + compression-report rows), which also
+heals any pre-existing drift; unreferenced rows are dropped (the
+next `gc_blobs` run would have done the same). The migration runs
+`-- no-transaction` with `PRAGMA foreign_keys=OFF/ON` around it,
+in five rebuild steps (children without blob references, then
+`blobs`, then children with the composite references) so the schema
+never holds a malformed foreign key — SQLite validates a foreign
+key whenever it resolves one, even with enforcement off, and a child
+still referencing `blobs (hash)` after `blobs` gains its new key
+fails the migration on a fresh database. A failure midway does NOT
+roll back: restore the pre-migration backup, do not retry in place.
+`Db::connect` now writes that backup before applying any pending
+migration to a non-empty database (`VACUUM INTO
+<db-dir>/backups/pre-migration-<epoch-ms>.db`; constants
+`DB_BACKUP_DIR_NAME`, `DB_BACKUP_FILE_PREFIX`,
+`DB_BACKUP_FILE_SUFFIX` in `config.rs`), runs migrations on a
+dedicated single-connection pool (`DB_MIGRATION_MAX_CONNECTIONS =
+1`), and fails startup when `PRAGMA foreign_key_check` reports any
+violation afterwards. `LocalBlobStore::put` uses a unique temp
+filename per call: unconditional writes mean two users can now put
+the same hash concurrently, and a shared temp name would let the
+writers interleave into one file. No API shape changed; no version
+bump (stays 0.2.0); no frontend/e2e change (the e2e
+same-file-twice test is same-user, still valid).
+
+Covered by `crates/core/tests/migrations.rs` (new
+`migration_0023_splits_global_blobs_per_owner` test): a v0022
+database built from the embedded migrations filtered to ≤ 22, with
+a globally-shared blob (refcount 3 across two users), a derived
+compression blob, and an orphan row — after `Db::connect` the rows
+are split per owner with recomputed refcounts
+(`(u-a, shared, 2)`, `(u-b, shared, 1)`, `(u-a, derived, 1)`),
+the orphan is gone, versions/reports carry their owner's id, the
+foreign-key check is clean, and exactly one pre-migration backup
+exists holding the old schema and all three old rows. Covered by
+`crates/core/src/services/files.rs` (new
+`same_bytes_by_two_users_get_separate_blobs`:
+two rows, refcounts 2/1, second user's first upload is not a dedup
+hit, both can read the bytes; and
+`permanent_delete_by_one_user_keeps_other_users_download`:
+after user A's permanent delete + GC the row is gone but the
+object survives for user B, and after user B's delete + GC the
+object is gone) and by `crates/server/tests/files_api.rs` (new
+`same_bytes_by_two_users_get_separate_blobs` over HTTP: two blob
+rows, refcounts 1/1, second owner downloads byte-identical
+content). Test seeds that inserted blob/version rows directly
+(`stream4_common::seed_version`, `search_api.rs`,
+`extraction.rs`) now pass `owner_id` (the upsert shape matches
+`finalize_transaction`).
+
+Handoff: `/api/v1/auth/session`, `/api/v1/auth/login` and
+`/api/v1/auth/register` still return the legacy `UserProfile` with
+the opaque settings blob (only `/me` was typed in Batch 2) — the
+frontend-switch batch must handle that.

@@ -556,6 +556,47 @@ async fn overwrite_versions_dedup_and_stale_rename_is_409() {
     let _ = std::fs::remove_dir_all(&app.dir);
 }
 
+/// Per-user dedup (FR-V2, D-10): the same bytes uploaded by two
+/// different users get separate blob rows — no cross-user sharing —
+/// and both owners can still download their own file.
+#[tokio::test]
+async fn same_bytes_by_two_users_get_separate_blobs() {
+    let app = test_app().await;
+    seed_user(&app.db, OWNER_ID).await;
+    seed_user(&app.db, OTHER_ID).await;
+    let data = b"identical bytes, two owners";
+    let (status, _) = call_multipart(&app.app, "/v1/files", OWNER_ID, "one.txt", data, None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, other_file) =
+        call_multipart(&app.app, "/v1/files", OTHER_ID, "two.txt", data, None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    // Same bytes, two owners: two blob rows, one refcount each.
+    let blobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blobs")
+        .fetch_one(app.db.pool())
+        .await
+        .expect("blob count");
+    assert_eq!(blobs, 2);
+    let ref_counts: Vec<i64> = sqlx::query_scalar("SELECT ref_count FROM blobs ORDER BY owner_id")
+        .fetch_all(app.db.pool())
+        .await
+        .expect("refcounts");
+    assert_eq!(ref_counts, vec![1, 1]);
+    // The second owner downloads byte-identical content.
+    let other_id = other_file["id"].as_str().expect("file id").to_string();
+    let (status, _, bytes) = call_raw(
+        &app.app,
+        Method::GET,
+        &format!("/v1/files/{other_id}/content"),
+        Some(OTHER_ID),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, data);
+    let _ = std::fs::remove_dir_all(&app.dir);
+}
+
 #[tokio::test]
 async fn trash_restore_permanent_delete_keeps_activity() {
     let app = test_app().await;

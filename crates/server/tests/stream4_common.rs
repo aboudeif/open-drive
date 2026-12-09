@@ -110,15 +110,17 @@ pub async fn seed_version(
         Box::pin(std::io::Cursor::new(bytes.to_vec()));
     app.blobs.put(&hash, reader).await.expect("seed blob");
     let now_ms = now_epoch_ms();
-    // Upsert, not a plain INSERT: blobs are content-addressed, so
-    // seeding the same bytes for a second version (or file) must not
-    // fail on the hash's UNIQUE constraint — same shape as the upload
-    // path's `finalize_transaction`.
+    // Upsert, not a plain INSERT: blobs are content-addressed and
+    // deduped per user, so seeding the same bytes for a second version
+    // (or file) of the same owner must not fail on the (owner_id,
+    // hash) key — same shape as the upload path's
+    // `finalize_transaction`.
     sqlx::query(
-        "INSERT INTO blobs (hash, size_bytes, ref_count, sha256, created_at) \
-         VALUES (?, ?, 1, NULL, ?) \
-         ON CONFLICT(hash) DO UPDATE SET ref_count = ref_count + 1",
+        "INSERT INTO blobs (owner_id, hash, size_bytes, ref_count, sha256, created_at) \
+         VALUES (?, ?, ?, 1, NULL, ?) \
+         ON CONFLICT(owner_id, hash) DO UPDATE SET ref_count = ref_count + 1",
     )
+    .bind(owner_id)
     .bind(&hash)
     .bind(bytes.len() as i64)
     .bind(now_ms)
@@ -134,12 +136,13 @@ pub async fn seed_version(
             .await
             .expect("next version number");
     sqlx::query(
-        "INSERT INTO versions (id, file_id, version, blob_hash, size_bytes, created_by, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO versions (id, file_id, version, owner_id, blob_hash, size_bytes, created_by, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(version_id)
     .bind(file_id)
     .bind(version_no)
+    .bind(owner_id)
     .bind(&hash)
     .bind(bytes.len() as i64)
     .bind(owner_id)

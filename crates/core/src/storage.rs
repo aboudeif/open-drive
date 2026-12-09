@@ -28,13 +28,15 @@ use tokio_util::io::ReaderStream;
 
 use crate::error::{AppError, AppResult};
 use crate::hash::BLAKE3_HEX_LEN;
+use crate::types::Id;
 
 /// A stream of blob bytes, chunked (never a whole file in memory, NFR-P2).
 pub type ByteStream = Pin<Box<dyn Stream<Item = AppResult<Bytes>> + Send>>;
 
-/// The blob-store contract. Implementations must be immutable: `put` for
-/// an existing hash is a no-op success (the bytes are identical by
-/// definition of content addressing), and nothing ever overwrites a blob.
+/// The blob-store contract. Implementations must be immutable: `put`
+/// for an existing hash stores the same bytes again (identical by
+/// definition of content addressing), and nothing ever overwrites a
+/// blob with different bytes.
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     /// Store bytes from a streaming reader under `hash`. Returns the
@@ -94,8 +96,10 @@ impl BlobStore for LocalBlobStore {
         }
         // Write to a temporary sibling file, then atomically rename into
         // place, so a concurrent reader never sees a half-written blob.
-        // The temp suffix is a fixed marker, not a secret.
-        let temp_path = path.with_extension("tmp");
+        // The temp name is unique per call: per-user dedup (FR-V2) writes
+        // the same hash from two users at once, and a shared temp name
+        // would let the two writers interleave into one file.
+        let temp_path = path.with_file_name(format!("{hash}.tmp-{}", Id::new().as_str()));
         let mut file = fs::File::create(&temp_path).await?;
         let written = tokio::io::copy(&mut reader, &mut file).await?;
         file.sync_all().await?;

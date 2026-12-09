@@ -71,6 +71,24 @@ pub const DB_BUSY_TIMEOUT_SECS: u64 = 5;
 /// small pool is deliberate; background jobs share it (doc 03 risk R5).
 pub const DB_MAX_CONNECTIONS: u32 = 5;
 
+/// Connections in the dedicated migration pool (`Db::connect`): exactly
+/// one, so migrations — including the pre-migration backup — run on a
+/// single connection that never serves application traffic.
+pub const DB_MIGRATION_MAX_CONNECTIONS: u32 = 1;
+
+/// Subdirectory of the database file's parent directory where
+/// pre-migration backups are written (migration 0023; FR-O3). The
+/// directory is created on demand by the backup step.
+pub const DB_BACKUP_DIR_NAME: &str = "backups";
+
+/// Filename prefix for pre-migration backups: the full name is
+/// `<prefix><epoch-ms>.db`, so backups sort chronologically and never
+/// collide with each other.
+pub const DB_BACKUP_FILE_PREFIX: &str = "pre-migration-";
+
+/// Filename suffix for pre-migration backups (a SQLite database file).
+pub const DB_BACKUP_FILE_SUFFIX: &str = ".db";
+
 // ---------------------------------------------------------------------------
 // Pagination (FR-F8, FR-E1)
 // ---------------------------------------------------------------------------

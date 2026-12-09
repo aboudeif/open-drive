@@ -358,7 +358,7 @@ async fn extract_job_entry_point_indexes_a_text_file() {
         .put(&hash, Box::pin(std::io::Cursor::new(bytes.to_vec())))
         .await
         .expect("put blob");
-    sqlx::query("INSERT INTO blobs (hash, size_bytes, ref_count, created_at) VALUES (?, ?, 1, 0)")
+    sqlx::query("INSERT INTO blobs (owner_id, hash, size_bytes, ref_count, created_at) VALUES ('user-1', ?, ?, 1, 0)")
         .bind(&hash)
         .bind(bytes.len() as i64)
         .execute(fx.db.pool())
@@ -376,8 +376,8 @@ async fn extract_job_entry_point_indexes_a_text_file() {
     .await
     .expect("seed file");
     sqlx::query(
-        "INSERT INTO versions (id, file_id, version, blob_hash, size_bytes, created_by, created_at) \
-         VALUES ('version-job', 'file-job', 1, ?, ?, 'user-1', 1000)",
+        "INSERT INTO versions (id, file_id, version, owner_id, blob_hash, size_bytes, created_by, created_at) \
+         VALUES ('version-job', 'file-job', 1, 'user-1', ?, ?, 'user-1', 1000)",
     )
     .bind(&hash)
     .bind(bytes.len() as i64)

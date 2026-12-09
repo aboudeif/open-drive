@@ -181,7 +181,7 @@ async fn handle_compress(payload: Value, ctx: &JobCtx) -> AppResult<()> {
             None,
         );
         let mut tx = ctx.db.pool().begin().await?;
-        store_report_tx(&mut tx, &report).await?;
+        store_report_tx(&mut tx, &file.owner_id, &report).await?;
         tx.commit().await?;
         return Ok(());
     }
@@ -269,20 +269,23 @@ async fn handle_compress(payload: Value, ctx: &JobCtx) -> AppResult<()> {
     // foreign-key violation. The blob *file* above is not enough —
     // only the row makes the hash a valid FK target. Same upsert
     // shape as the upload path (`finalize_transaction`):
-    // content-addressed dedup, one reference per report.
+    // per-user content-addressed dedup, one reference per report —
+    // the derived blob belongs to the file's owner, never to another
+    // user who compressed identical bytes.
     if let (Some(hash), Some(output)) = (&compressed_blob_hash, &outcome.output) {
         sqlx::query(
-            "INSERT INTO blobs (hash, size_bytes, ref_count, sha256, created_at) \
-             VALUES (?, ?, 1, NULL, ?) \
-             ON CONFLICT(hash) DO UPDATE SET ref_count = ref_count + 1",
+            "INSERT INTO blobs (owner_id, hash, size_bytes, ref_count, sha256, created_at) \
+             VALUES (?, ?, ?, 1, NULL, ?) \
+             ON CONFLICT(owner_id, hash) DO UPDATE SET ref_count = ref_count + 1",
         )
+        .bind(&file.owner_id)
         .bind(hash)
         .bind(i64::try_from(output.len()).unwrap_or(i64::MAX))
         .bind(now_epoch_ms())
         .execute(&mut *tx)
         .await?;
     }
-    store_report_tx(&mut tx, &report).await?;
+    store_report_tx(&mut tx, &file.owner_id, &report).await?;
     // The audit event commits in the same transaction as the report
     // (FR-L2, NFR-R1). Only real compression work is logged; Off /
     // already-optimized outcomes are visible in the report itself.
