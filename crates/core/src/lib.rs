@@ -25,7 +25,7 @@ pub use db::Db;
 pub use error::{AppError, AppResult};
 pub use jobs::{Job, JobHandler, JobKind, JobQueue, JobStatus};
 pub use storage::{BlobStore, LocalBlobStore};
-pub use types::{Cursor, Id, Page, PageParams};
+pub use types::{Cursor, Id, Page, PageParams, SortOrder, SortedCursor};
 
 pub use services::auth_service::{
     ApiClaims, ApiKeyAuth, ApiKeyCreated, ApiKeyInfo, AuthContext, AuthMethod, AuthService,

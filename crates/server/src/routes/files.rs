@@ -41,14 +41,15 @@ use open_drive_core::config::{MULTIPART_FORM_OVERHEAD_BYTES, SMALL_UPLOAD_MAX_BY
 use open_drive_core::error::{AppError, AppResult};
 use open_drive_core::services::Actor;
 use open_drive_core::services::files::{
-    DownloadTarget, FileDto, RangeOutcome, collect_folder_zip_entries, create_folder,
+    DownloadTarget, FileDto, ListChildrenParams, ListItem, NodeSortKey, RangeOutcome,
+    collect_folder_zip_entries, create_folder, enrich_file_favorites, enrich_folder_aggregates,
     finalize_upload, get_file, get_file_including_deleted, get_folder, get_item, list_children,
     load_download_variant, parse_range, permanently_delete_file, permanently_delete_folder,
     rename_or_move_file, rename_or_move_folder, restore_file, restore_folder, trash_file,
     trash_folder, write_folder_zip,
 };
 use open_drive_core::services::versions::{list_versions, restore_version};
-use open_drive_core::types::{Id, PageParams};
+use open_drive_core::types::{Id, PageParams, SortOrder, SortedCursor};
 
 use super::auth::{CurrentUser, request_meta};
 
@@ -102,6 +103,10 @@ pub struct ListQuery {
     pub parent_id: Option<String>,
     pub category: Option<String>,
     pub trash: Option<bool>,
+    /// Sort key: `created_at` (default) / `updated_at` / `name` / `size`.
+    pub sort: Option<String>,
+    /// Sort direction: `asc` / `desc` (default).
+    pub order: Option<String>,
     /// Requested page size; defaults and clamps per FR-F8.
     pub page_size: Option<u32>,
     /// Opaque cursor from a previous response's `next_page_token`.
@@ -113,17 +118,35 @@ async fn list_files_handler(
     user: CurrentUser,
     Query(query): Query<ListQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let pagination = PageParams {
+    let page_size = PageParams {
         page_size: query.page_size,
-        page_token: query.page_token,
+        page_token: None,
+    }
+    .page_size();
+    let sort = match query.sort.as_deref() {
+        Some(value) => NodeSortKey::parse(value)?,
+        None => NodeSortKey::CreatedAt,
+    };
+    let order = match query.order.as_deref() {
+        Some(value) => SortOrder::parse(value)?,
+        None => SortOrder::Desc,
+    };
+    let cursor = match query.page_token.as_deref() {
+        Some(token) => Some(SortedCursor::decode(token)?),
+        None => None,
     };
     let page = list_children(
         &state.db,
         &user.as_actor(),
-        query.parent_id.as_deref(),
-        query.category.as_deref(),
-        query.trash.unwrap_or(false),
-        &pagination,
+        ListChildrenParams {
+            parent_id: query.parent_id.as_deref(),
+            category: query.category.as_deref(),
+            trash: query.trash.unwrap_or(false),
+            page_size,
+            sort,
+            order,
+            cursor,
+        },
     )
     .await?;
     Ok(Json(serde_json::to_value(page)?))
@@ -134,7 +157,16 @@ async fn get_item_handler(
     user: CurrentUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let item = get_item(&state.db, &user.as_actor(), &id).await?;
+    let mut item = get_item(&state.db, &user.as_actor(), &id).await?;
+    match &mut item {
+        ListItem::File(file) => {
+            enrich_file_favorites(&state.db, &user.id, std::slice::from_mut(file)).await?;
+        }
+        ListItem::Folder(folder) => {
+            enrich_folder_aggregates(&state.db, &user.id, std::slice::from_mut(folder), false)
+                .await?;
+        }
+    }
     Ok(Json(serde_json::to_value(item)?))
 }
 
@@ -655,7 +687,7 @@ async fn patch_handler(
     let meta = request_meta(&headers);
     let actor = user.as_actor();
     if get_file(&state.db, &actor, &id).await.is_ok() {
-        let file = rename_or_move_file(
+        let mut file = rename_or_move_file(
             &state.db,
             &actor,
             &meta,
@@ -665,13 +697,14 @@ async fn patch_handler(
             req.base_version,
         )
         .await?;
+        enrich_file_favorites(&state.db, &user.id, std::slice::from_mut(&mut file)).await?;
         return Ok(Json(serde_json::to_value(file)?));
     }
     let folder = get_folder(&state.db, &actor, &id).await?;
     if folder.is_deleted {
         return Err(AppError::NotFound);
     }
-    let folder = rename_or_move_folder(
+    let mut folder = rename_or_move_folder(
         &state.db,
         &actor,
         &meta,
@@ -679,6 +712,13 @@ async fn patch_handler(
         req.name.as_deref(),
         req.parent_id.as_deref(),
         req.base_version,
+    )
+    .await?;
+    enrich_folder_aggregates(
+        &state.db,
+        &user.id,
+        std::slice::from_mut(&mut folder),
+        false,
     )
     .await?;
     Ok(Json(serde_json::to_value(folder)?))
@@ -736,10 +776,18 @@ async fn restore_handler(
         .await
         .is_ok()
     {
-        let file = restore_file(&state.db, &actor, &meta, &id).await?;
+        let mut file = restore_file(&state.db, &actor, &meta, &id).await?;
+        enrich_file_favorites(&state.db, &user.id, std::slice::from_mut(&mut file)).await?;
         return Ok(Json(serde_json::to_value(file)?));
     }
-    let folder = restore_folder(&state.db, &actor, &meta, &id).await?;
+    let mut folder = restore_folder(&state.db, &actor, &meta, &id).await?;
+    enrich_folder_aggregates(
+        &state.db,
+        &user.id,
+        std::slice::from_mut(&mut folder),
+        false,
+    )
+    .await?;
     Ok(Json(serde_json::to_value(folder)?))
 }
 

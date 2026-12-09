@@ -83,6 +83,20 @@ pub const PAGE_SIZE_DEFAULT: u32 = 100;
 pub const PAGE_SIZE_MAX: u32 = 1000;
 
 // ---------------------------------------------------------------------------
+// API vocabulary (node kinds, checksum algorithm)
+// ---------------------------------------------------------------------------
+
+/// The `kind` value of a file node in API responses.
+pub const NODE_KIND_FILE: &str = "file";
+
+/// The `kind` value of a folder node in API responses.
+pub const NODE_KIND_FOLDER: &str = "folder";
+
+/// The hash algorithm reported in `checksum_algorithm` for a file's
+/// content checksum (BLAKE3, the content address of the blob store).
+pub const CHECKSUM_ALGORITHM: &str = "blake3";
+
+// ---------------------------------------------------------------------------
 // Names
 // ---------------------------------------------------------------------------
 

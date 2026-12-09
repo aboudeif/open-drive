@@ -33,8 +33,9 @@ use sqlx::SqlitePool;
 
 use crate::audit::{ActivityEvent, Outcome};
 use crate::config::{
-    MAX_NAME_CHARS, MEDIA_SNIFF_BYTES, MILLIS_PER_SECOND, PAGE_OVERFETCH_ROWS, ROOT_FOLDER_NAME,
-    SECS_PER_DAY, TRASH_RETENTION_DAYS,
+    CHECKSUM_ALGORITHM, FILE_PATH_MAX_DEPTH, MAX_NAME_CHARS, MEDIA_SNIFF_BYTES, MILLIS_PER_SECOND,
+    NODE_KIND_FILE, NODE_KIND_FOLDER, PAGE_OVERFETCH_ROWS, ROOT_FOLDER_NAME, SECS_PER_DAY,
+    THUMBNAIL_GRID_PX, TRASH_RETENTION_DAYS,
 };
 use crate::db::{
     Db, SQLITE_BUSY_CODE, SQLITE_BUSY_SNAPSHOT_CODE, SQLITE_BUSY_TIMEOUT_CODE,
@@ -44,7 +45,7 @@ use crate::error::{AppError, AppResult};
 use crate::hash::BLAKE3_HEX_LEN;
 use crate::jobs::{JobKind, JobQueue};
 use crate::storage::{BlobStore, LocalBlobStore};
-use crate::types::{Cursor, Id, Page, PageParams};
+use crate::types::{Id, Page, SortOrder, SortedCursor};
 
 use super::compression::find_report_for_version;
 use super::versions::current_usage_bytes;
@@ -134,6 +135,88 @@ impl Category {
     }
 }
 
+/// The single canonical MIME type of a file: the detected MIME when
+/// the media service classified the bytes, otherwise the extension
+/// MIME. `detected_mime` / `extension_mime` stay on the DTO for
+/// backward compatibility; new clients read `mime_type` only.
+fn canonical_mime_type(detected: &Option<String>, extension: &Option<String>) -> Option<String> {
+    detected.clone().or_else(|| extension.clone())
+}
+
+/// Action flags for one node. Derived from the node's kind and trash
+/// state (the owner-or-admin policy: an owner may do everything the UI
+/// offers for a live node; a trashed node may only be restored or
+/// permanently deleted). The frontend renders actions from these flags,
+/// never from static per-type logic. The `Default` value is the
+/// deny-everything shape, used only when a DTO is deserialized from an
+/// older payload that carried no flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Capabilities {
+    pub can_download: bool,
+    pub can_rename: bool,
+    pub can_move: bool,
+    pub can_delete: bool,
+    pub can_share: bool,
+    pub can_favorite: bool,
+    pub can_restore: bool,
+    pub can_comment: bool,
+}
+
+impl Capabilities {
+    /// Flags for a file. A live file supports every action; a trashed
+    /// file may only be restored or permanently deleted.
+    pub fn for_file(is_deleted: bool) -> Self {
+        if is_deleted {
+            Self {
+                can_delete: true,
+                can_restore: true,
+                ..Self::default()
+            }
+        } else {
+            Self {
+                can_download: true,
+                can_rename: true,
+                can_move: true,
+                can_delete: true,
+                can_share: true,
+                can_favorite: true,
+                can_restore: false,
+                can_comment: true,
+            }
+        }
+    }
+
+    /// Flags for a folder. Folders cannot be favorited or commented on;
+    /// the root folder cannot be renamed, moved or deleted, and can only
+    /// be downloaded (as a ZIP) or shared. A trashed folder may only be
+    /// restored or permanently deleted.
+    pub fn for_folder(is_deleted: bool, is_root: bool) -> Self {
+        if is_deleted {
+            Self {
+                can_delete: true,
+                can_restore: true,
+                ..Self::default()
+            }
+        } else if is_root {
+            Self {
+                can_download: true,
+                can_share: true,
+                ..Self::default()
+            }
+        } else {
+            Self {
+                can_download: true,
+                can_rename: true,
+                can_move: true,
+                can_delete: true,
+                can_share: true,
+                ..Self::default()
+            }
+        }
+    }
+}
+
 /// One file row, as returned by the API (current version number and size
 /// joined from the `versions` table; `None` while a file has no version,
 /// which only happens for a row created outside this service).
@@ -143,8 +226,14 @@ pub struct FileDto {
     pub folder_id: String,
     pub owner_id: String,
     pub name: String,
+    /// Node discriminator, always `"file"` on this DTO.
+    #[serde(default)]
+    pub kind: String,
     pub detected_mime: Option<String>,
     pub extension_mime: Option<String>,
+    /// The single canonical MIME type (detected, else extension).
+    #[serde(default)]
+    pub mime_type: Option<String>,
     pub category: String,
     pub mime_mismatch: bool,
     pub width: Option<i64>,
@@ -164,6 +253,24 @@ pub struct FileDto {
     pub version: i64,
     /// Size in bytes of the current version.
     pub size_bytes: Option<i64>,
+    /// BLAKE3 hash of the current version's blob (the `checksum`
+    /// verified at upload); `None` while a file has no version.
+    #[serde(default)]
+    pub checksum: Option<String>,
+    /// The hash algorithm of `checksum`, when a checksum is present.
+    #[serde(default)]
+    pub checksum_algorithm: Option<String>,
+    /// Relative thumbnail reference (`files/{id}/thumbnail?size=…`),
+    /// present only for images; the caller prepends the API base.
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    /// Whether the caller has favorited this file (enriched by the
+    /// listing endpoints; `false` for a plain single-row fetch).
+    #[serde(default)]
+    pub is_favorite: bool,
+    /// The actions the caller may take on this file.
+    #[serde(default)]
+    pub capabilities: Capabilities,
     pub is_deleted: bool,
     pub deleted_at: Option<i64>,
     pub created_at: i64,
@@ -178,7 +285,22 @@ pub struct FolderDto {
     pub parent_id: Option<String>,
     pub owner_id: String,
     pub name: String,
+    /// Node discriminator, always `"folder"` on this DTO.
+    #[serde(default)]
+    pub kind: String,
     pub version: i64,
+    /// Number of live direct children (files + subfolders) — `0` for a
+    /// folder returned by a single-row fetch, where the count is not
+    /// computed.
+    #[serde(default)]
+    pub child_count: i64,
+    /// Aggregate size in bytes of the live files in the subtree (the
+    /// current version of each file) — `0` for a single-row fetch.
+    #[serde(default)]
+    pub size_bytes: i64,
+    /// The actions the caller may take on this folder.
+    #[serde(default)]
+    pub capabilities: Capabilities,
     pub is_deleted: bool,
     pub deleted_at: Option<i64>,
     pub created_at: i64,
@@ -224,13 +346,6 @@ impl Serialize for ListItem {
 }
 
 impl ListItem {
-    fn created_at_ms(&self) -> i64 {
-        match self {
-            Self::File(file) => file.created_at,
-            Self::Folder(folder) => folder.created_at,
-        }
-    }
-
     fn id(&self) -> &str {
         match self {
             Self::File(file) => &file.id,
@@ -262,6 +377,8 @@ pub(crate) struct FileRow {
     current_version: Option<i64>,
     version: i64,
     size_bytes: Option<i64>,
+    /// BLAKE3 hash of the current version's blob.
+    checksum: Option<String>,
     is_deleted: i64,
     deleted_at: Option<i64>,
     created_at: i64,
@@ -270,13 +387,29 @@ pub(crate) struct FileRow {
 
 impl From<FileRow> for FileDto {
     fn from(row: FileRow) -> Self {
+        let is_deleted = row.is_deleted != 0;
+        let mime_type = canonical_mime_type(&row.detected_mime, &row.extension_mime);
+        let checksum_algorithm = row
+            .checksum
+            .as_ref()
+            .map(|_| CHECKSUM_ALGORITHM.to_string());
+        let thumbnail_url = if row.category == Category::Image.as_str() {
+            Some(format!(
+                "files/{}/thumbnail?size={}",
+                row.id, THUMBNAIL_GRID_PX
+            ))
+        } else {
+            None
+        };
         Self {
             id: row.id,
             folder_id: row.folder_id,
             owner_id: row.owner_id,
             name: row.name,
+            kind: NODE_KIND_FILE.to_string(),
             detected_mime: row.detected_mime,
             extension_mime: row.extension_mime,
+            mime_type,
             category: row.category,
             mime_mismatch: row.mime_mismatch != 0,
             width: row.width,
@@ -292,7 +425,12 @@ impl From<FileRow> for FileDto {
             current_version: row.current_version,
             version: row.version,
             size_bytes: row.size_bytes,
-            is_deleted: row.is_deleted != 0,
+            checksum: row.checksum,
+            checksum_algorithm,
+            thumbnail_url,
+            is_favorite: false,
+            capabilities: Capabilities::for_file(is_deleted),
+            is_deleted,
             deleted_at: row.deleted_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -315,13 +453,19 @@ struct FolderRow {
 
 impl From<FolderRow> for FolderDto {
     fn from(row: FolderRow) -> Self {
+        let is_deleted = row.is_deleted != 0;
+        let is_root = row.parent_id.is_none();
         Self {
             id: row.id,
             parent_id: row.parent_id,
             owner_id: row.owner_id,
             name: row.name,
+            kind: NODE_KIND_FOLDER.to_string(),
             version: row.version,
-            is_deleted: row.is_deleted != 0,
+            child_count: 0,
+            size_bytes: 0,
+            capabilities: Capabilities::for_folder(is_deleted, is_root),
+            is_deleted,
             deleted_at: row.deleted_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -337,6 +481,7 @@ pub(crate) const FILE_COLUMNS: &str = "f.id, f.folder_id, f.owner_id, f.name, \
     f.width, f.height, f.duration_secs, f.artist, f.album, f.title, \
     f.track_no, f.date_taken, f.has_gps, f.current_version_id, \
     v.version AS current_version, f.metadata_version AS version, v.size_bytes AS size_bytes, \
+    v.blob_hash AS checksum, \
     f.is_deleted, f.deleted_at, f.created_at, f.updated_at";
 /// Join fragment for the current version of a file row.
 const FILE_VERSION_JOIN: &str = "FROM files f LEFT JOIN versions v ON v.id = f.current_version_id";
@@ -455,7 +600,11 @@ pub async fn ensure_root_folder(db: &Db, owner_id: &str) -> AppResult<FolderDto>
         parent_id: None,
         owner_id: owner_id.to_string(),
         name: ROOT_FOLDER_NAME.to_string(),
+        kind: NODE_KIND_FOLDER.to_string(),
         version: 1,
+        child_count: 0,
+        size_bytes: 0,
+        capabilities: Capabilities::for_folder(false, true),
         is_deleted: false,
         deleted_at: None,
         created_at: now_ms,
@@ -536,7 +685,11 @@ pub async fn create_folder(
         parent_id: Some(parent.id),
         owner_id: actor.user_id.clone(),
         name: name.to_string(),
+        kind: NODE_KIND_FOLDER.to_string(),
         version: 1,
+        child_count: 0,
+        size_bytes: 0,
+        capabilities: Capabilities::for_folder(false, false),
         is_deleted: false,
         deleted_at: None,
         created_at: now_ms,
@@ -544,26 +697,561 @@ pub async fn create_folder(
     })
 }
 
+/// Sort key for the files listing (`sort` query parameter, Phase 1
+/// item 1.5). The default is `created_at`, matching the listing's
+/// historical order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeSortKey {
+    CreatedAt,
+    UpdatedAt,
+    Name,
+    Size,
+}
+
+impl NodeSortKey {
+    /// Parse the `sort` query parameter.
+    pub fn parse(value: &str) -> AppResult<Self> {
+        match value {
+            "created_at" => Ok(Self::CreatedAt),
+            "updated_at" => Ok(Self::UpdatedAt),
+            "name" => Ok(Self::Name),
+            "size" => Ok(Self::Size),
+            _ => Err(AppError::validation_failed("list.invalid_sort")),
+        }
+    }
+}
+
+/// One sort-key value in a merged listing (folders + files). Numeric
+/// keys sort as numbers, name keys as strings; the two are never
+/// mixed inside one listing because the sort key is fixed per request.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SortKeyValue {
+    Num(i64),
+    Text(String),
+}
+
+/// Push one sort-key value as a bind parameter.
+pub(crate) fn push_sort_key(builder: &mut sqlx::QueryBuilder<sqlx::Sqlite>, key: &SortKeyValue) {
+    match key {
+        SortKeyValue::Num(value) => {
+            builder.push_bind(value);
+        }
+        SortKeyValue::Text(value) => {
+            builder.push_bind(value);
+        }
+    }
+}
+
+/// Push a keyset predicate for a sorted listing: `(key <op> ? OR
+/// (key = ? AND id <op> ?))`, where `<op>` follows the sort order.
+/// The column and id column are static fragments chosen by the
+/// caller; the key and id are bound parameters.
+pub(crate) fn push_keyset_predicate(
+    builder: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    column: &str,
+    id_column: &str,
+    order: SortOrder,
+    key: &SortKeyValue,
+    cursor_id: &str,
+) {
+    let op = order.keyset_op();
+    builder.push(" AND (");
+    builder.push(column);
+    builder.push(" ");
+    builder.push(op);
+    builder.push(" ");
+    push_sort_key(builder, key);
+    builder.push(" OR (");
+    builder.push(column);
+    builder.push(" = ");
+    push_sort_key(builder, key);
+    builder.push(" AND ");
+    builder.push(id_column);
+    builder.push(" ");
+    builder.push(op);
+    builder.push(" ");
+    builder.push_bind(cursor_id);
+    builder.push("))");
+}
+
+/// The sort-key value of a decoded cursor for the given sort key.
+/// A token minted for a different sort key (numeric vs string) is an
+/// invalid token.
+pub(crate) fn cursor_sort_key(sort: NodeSortKey, cursor: &SortedCursor) -> AppResult<SortKeyValue> {
+    match sort {
+        NodeSortKey::Name => Ok(SortKeyValue::Text(cursor.key_str()?.to_string())),
+        _ => Ok(SortKeyValue::Num(cursor.key_i64()?)),
+    }
+}
+
+/// Aggregate child count + subtree size for a set of folders, in two
+/// bulk queries (one per aggregate). `child_count` is the number of
+/// direct children (files + subfolders) in the same deleted-state view
+/// as the listing (`trash`); `size_bytes` is the total current-version
+/// size of the files in the whole subtree. Folders absent from the
+/// result have no children and an empty subtree.
+pub async fn folder_aggregates(
+    db: &Db,
+    owner_id: &str,
+    folder_ids: &[String],
+    trash: bool,
+) -> AppResult<HashMap<String, (i64, i64)>> {
+    let mut out: HashMap<String, (i64, i64)> = HashMap::new();
+    if folder_ids.is_empty() {
+        return Ok(out);
+    }
+    let folder_deleted = if trash {
+        "is_deleted != 0"
+    } else {
+        "is_deleted = 0"
+    };
+    let file_deleted = if trash {
+        "is_deleted != 0"
+    } else {
+        "is_deleted = 0"
+    };
+    // Direct-child counts (files + subfolders) in one query.
+    let mut count_builder = sqlx::QueryBuilder::new(
+        "SELECT folder_id, COUNT(*) AS n FROM ( \
+         SELECT parent_id AS folder_id FROM folders WHERE owner_id = ",
+    );
+    count_builder.push_bind(owner_id);
+    count_builder.push(" AND parent_id IN (");
+    {
+        let mut separated = count_builder.separated(", ");
+        for id in folder_ids {
+            separated.push_bind(id);
+        }
+    }
+    count_builder.push(") AND ");
+    count_builder.push(folder_deleted);
+    count_builder.push(" UNION ALL SELECT folder_id FROM files WHERE owner_id = ");
+    count_builder.push_bind(owner_id);
+    count_builder.push(" AND folder_id IN (");
+    {
+        let mut separated = count_builder.separated(", ");
+        for id in folder_ids {
+            separated.push_bind(id);
+        }
+    }
+    count_builder.push(") AND ");
+    count_builder.push(file_deleted);
+    count_builder.push(") GROUP BY folder_id");
+    let counts: Vec<(String, i64)> = count_builder.build_query_as().fetch_all(db.pool()).await?;
+    for (id, count) in counts {
+        out.entry(id).or_default().0 = count;
+    }
+    // Subtree sizes via a recursive CTE over the folder tree.
+    let mut size_builder = sqlx::QueryBuilder::new(
+        "WITH RECURSIVE subtree(root_id, folder_id) AS ( \
+         SELECT id, id FROM folders WHERE owner_id = ",
+    );
+    size_builder.push_bind(owner_id);
+    size_builder.push(" AND id IN (");
+    {
+        let mut separated = size_builder.separated(", ");
+        for id in folder_ids {
+            separated.push_bind(id);
+        }
+    }
+    size_builder.push(
+        ") UNION ALL SELECT s.root_id, f.id FROM folders f \
+         JOIN subtree s ON f.parent_id = s.folder_id WHERE f.owner_id = ",
+    );
+    size_builder.push_bind(owner_id);
+    size_builder.push(" AND f.");
+    size_builder.push(folder_deleted);
+    size_builder.push(
+        ") SELECT s.root_id, COALESCE(SUM(COALESCE(v.size_bytes, 0)), 0) AS total \
+         FROM subtree s LEFT JOIN files fl ON fl.folder_id = s.folder_id AND fl.owner_id = ",
+    );
+    size_builder.push_bind(owner_id);
+    size_builder.push(" AND fl.");
+    size_builder.push(file_deleted);
+    size_builder.push(" LEFT JOIN versions v ON v.id = fl.current_version_id GROUP BY s.root_id");
+    let sizes: Vec<(String, i64)> = size_builder.build_query_as().fetch_all(db.pool()).await?;
+    for (id, total) in sizes {
+        out.entry(id).or_default().1 = total;
+    }
+    Ok(out)
+}
+
+/// The ids of the caller's favorites among `file_ids`, in one query.
+async fn favorite_ids(
+    db: &Db,
+    user_id: &str,
+    file_ids: &[String],
+) -> AppResult<std::collections::HashSet<String>> {
+    if file_ids.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let mut builder = sqlx::QueryBuilder::new("SELECT file_id FROM favorites WHERE user_id = ");
+    builder.push_bind(user_id);
+    builder.push(" AND file_id IN (");
+    {
+        let mut separated = builder.separated(", ");
+        for id in file_ids {
+            separated.push_bind(id);
+        }
+    }
+    builder.push(")");
+    let ids: Vec<String> = builder.build_query_scalar().fetch_all(db.pool()).await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Fill `is_favorite` on a batch of file DTOs with one query. Files
+/// with no favorite row stay `false`.
+pub async fn enrich_file_favorites(db: &Db, user_id: &str, files: &mut [FileDto]) -> AppResult<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = files.iter().map(|file| file.id.clone()).collect();
+    let fav = favorite_ids(db, user_id, &ids).await?;
+    for file in files.iter_mut() {
+        file.is_favorite = fav.contains(&file.id);
+    }
+    Ok(())
+}
+
+/// Fill `child_count` / `size_bytes` on a batch of folder DTOs with the
+/// bulk aggregates from [`folder_aggregates`].
+pub async fn enrich_folder_aggregates(
+    db: &Db,
+    owner_id: &str,
+    folders: &mut [FolderDto],
+    trash: bool,
+) -> AppResult<()> {
+    if folders.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = folders.iter().map(|folder| folder.id.clone()).collect();
+    let aggregates = folder_aggregates(db, owner_id, &ids, trash).await?;
+    for folder in folders.iter_mut() {
+        if let Some((count, size)) = aggregates.get(&folder.id) {
+            folder.child_count = *count;
+            folder.size_bytes = *size;
+        }
+    }
+    Ok(())
+}
+
+/// Enrich one unified listing page: `is_favorite` on its files,
+/// `child_count` / `size_bytes` on its folders.
+pub async fn enrich_list_items(
+    db: &Db,
+    actor: &Actor,
+    items: &mut [ListItem],
+    trash: bool,
+) -> AppResult<()> {
+    let file_ids: Vec<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            ListItem::File(file) => Some(file.id.clone()),
+            ListItem::Folder(_) => None,
+        })
+        .collect();
+    let folder_ids: Vec<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            ListItem::Folder(folder) => Some(folder.id.clone()),
+            ListItem::File(_) => None,
+        })
+        .collect();
+    let fav = favorite_ids(db, &actor.user_id, &file_ids).await?;
+    let aggregates = folder_aggregates(db, &actor.user_id, &folder_ids, trash).await?;
+    for item in items.iter_mut() {
+        match item {
+            ListItem::File(file) => file.is_favorite = fav.contains(&file.id),
+            ListItem::Folder(folder) => {
+                if let Some((count, size)) = aggregates.get(&folder.id) {
+                    folder.child_count = *count;
+                    folder.size_bytes = *size;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One folder row plus its subtree size, for the `size` sort of
+/// [`list_children`]. The columns are listed explicitly (not `f.*`)
+/// so the aggregate has a stable name to decode.
+#[derive(Debug, sqlx::FromRow)]
+struct FolderSizeRow {
+    id: String,
+    parent_id: Option<String>,
+    owner_id: String,
+    name: String,
+    version: i64,
+    is_deleted: i64,
+    deleted_at: Option<i64>,
+    created_at: i64,
+    updated_at: i64,
+    agg_size: i64,
+}
+
+impl FolderSizeRow {
+    /// The folder DTO (with `size_bytes` pre-filled from the sort
+    /// aggregate) plus the sort key itself.
+    fn into_folder_dto(self) -> (FolderDto, i64) {
+        let is_deleted = self.is_deleted != 0;
+        let is_root = self.parent_id.is_none();
+        let agg_size = self.agg_size;
+        (
+            FolderDto {
+                id: self.id,
+                parent_id: self.parent_id,
+                owner_id: self.owner_id,
+                name: self.name,
+                kind: NODE_KIND_FOLDER.to_string(),
+                version: self.version,
+                child_count: 0,
+                size_bytes: agg_size,
+                capabilities: Capabilities::for_folder(is_deleted, is_root),
+                is_deleted,
+                deleted_at: self.deleted_at,
+                created_at: self.created_at,
+                updated_at: self.updated_at,
+            },
+            agg_size,
+        )
+    }
+}
+
+/// Parameters for [`list_children`], grouped into one struct so the
+/// function stays within the argument-count lint.
+pub struct ListChildrenParams<'a> {
+    pub parent_id: Option<&'a str>,
+    pub category: Option<&'a str>,
+    pub trash: bool,
+    pub page_size: u32,
+    pub sort: NodeSortKey,
+    pub order: SortOrder,
+    pub cursor: Option<SortedCursor>,
+}
+
+/// Shared inputs for the two per-table fetches of [`list_children`],
+/// grouped into one struct for the same reason.
+struct ChildrenFetch<'a> {
+    parent_id: &'a str,
+    trash: bool,
+    sort: NodeSortKey,
+    order: SortOrder,
+    cursor: Option<&'a SortedCursor>,
+    fetch: i64,
+}
+
+/// Fetch one page of subfolders for [`list_children`], ordered by a
+/// non-size sort key. Returns the DTOs; the sort key of each row is
+/// recovered from the DTO itself by the caller.
+async fn fetch_folders(
+    db: &Db,
+    actor: &Actor,
+    fetch: &ChildrenFetch<'_>,
+) -> AppResult<Vec<FolderDto>> {
+    let sort = fetch.sort;
+    let order = fetch.order;
+    let column = match sort {
+        NodeSortKey::CreatedAt => "created_at",
+        NodeSortKey::UpdatedAt => "updated_at",
+        NodeSortKey::Name => "name",
+        // Unreachable: `list_children` routes size sorts to
+        // `fetch_folders_by_size` (the aggregate has no plain column).
+        // Kept so the match stays exhaustive.
+        NodeSortKey::Size => "agg_size",
+    };
+    let folder_deleted = if fetch.trash {
+        "is_deleted != 0"
+    } else {
+        "is_deleted = 0"
+    };
+    let mut builder = sqlx::QueryBuilder::new("SELECT * FROM folders WHERE owner_id = ");
+    builder.push_bind(&actor.user_id);
+    builder.push(" AND parent_id = ");
+    builder.push_bind(fetch.parent_id);
+    builder.push(" AND ");
+    builder.push(folder_deleted);
+    if let Some(cursor) = fetch.cursor {
+        let key = cursor_sort_key(sort, cursor)?;
+        push_keyset_predicate(&mut builder, column, "id", order, &key, &cursor.id);
+    }
+    builder.push(" ORDER BY ");
+    builder.push(column);
+    builder.push(" ");
+    builder.push(order.sql());
+    builder.push(", id ");
+    builder.push(order.sql());
+    builder.push(" LIMIT ");
+    builder.push_bind(fetch.fetch);
+    let rows: Vec<FolderRow> = builder.build_query_as().fetch_all(db.pool()).await?;
+    Ok(rows.into_iter().map(FolderDto::from).collect())
+}
+
+/// Fetch one page of subfolders for [`list_children`], ordered by
+/// subtree size. The keyset predicate is a `HAVING` clause: the size
+/// is an aggregate, so it does not exist until after the `GROUP BY`.
+/// Returns each DTO with its sort key (the subtree size).
+async fn fetch_folders_by_size(
+    db: &Db,
+    actor: &Actor,
+    fetch: &ChildrenFetch<'_>,
+) -> AppResult<Vec<(FolderDto, i64)>> {
+    let order = fetch.order;
+    let folder_deleted = if fetch.trash {
+        "is_deleted != 0"
+    } else {
+        "is_deleted = 0"
+    };
+    let file_deleted = if fetch.trash {
+        "fl.is_deleted != 0"
+    } else {
+        "fl.is_deleted = 0"
+    };
+    let mut builder = sqlx::QueryBuilder::new(
+        "WITH RECURSIVE subtree(root_id, folder_id) AS ( \
+         SELECT id, id FROM folders WHERE owner_id = ",
+    );
+    builder.push_bind(&actor.user_id);
+    builder.push(" AND parent_id = ");
+    builder.push_bind(fetch.parent_id);
+    builder.push(" AND ");
+    builder.push(folder_deleted);
+    builder.push(
+        " UNION ALL SELECT s.root_id, f.id FROM folders f \
+         JOIN subtree s ON f.parent_id = s.folder_id WHERE f.owner_id = ",
+    );
+    builder.push_bind(&actor.user_id);
+    builder.push(" AND f.");
+    builder.push(folder_deleted);
+    builder.push(
+        ") SELECT f.id, f.parent_id, f.owner_id, f.name, f.version, f.is_deleted, \
+         f.deleted_at, f.created_at, f.updated_at, \
+         COALESCE(SUM(COALESCE(v.size_bytes, 0)), 0) AS agg_size \
+         FROM folders f JOIN subtree s ON s.root_id = f.id \
+         LEFT JOIN files fl ON fl.folder_id = s.folder_id AND fl.owner_id = ",
+    );
+    builder.push_bind(&actor.user_id);
+    builder.push(" AND ");
+    builder.push(file_deleted);
+    builder.push(
+        " LEFT JOIN versions v ON v.id = fl.current_version_id \
+         WHERE f.owner_id = ",
+    );
+    builder.push_bind(&actor.user_id);
+    builder.push(" AND f.parent_id = ");
+    builder.push_bind(fetch.parent_id);
+    builder.push(" AND f.");
+    builder.push(folder_deleted);
+    builder.push(
+        " GROUP BY f.id, f.parent_id, f.owner_id, f.name, f.version, f.is_deleted, \
+         f.deleted_at, f.created_at, f.updated_at",
+    );
+    if let Some(cursor) = fetch.cursor {
+        let key = cursor.key_i64()?;
+        builder.push(" HAVING (agg_size ");
+        builder.push(order.keyset_op());
+        builder.push(" ");
+        builder.push_bind(key);
+        builder.push(" OR (agg_size = ");
+        builder.push_bind(key);
+        builder.push(" AND f.id ");
+        builder.push(order.keyset_op());
+        builder.push(" ");
+        builder.push_bind(&cursor.id);
+        builder.push("))");
+    }
+    builder.push(" ORDER BY agg_size ");
+    builder.push(order.sql());
+    builder.push(", f.id ");
+    builder.push(order.sql());
+    builder.push(" LIMIT ");
+    builder.push_bind(fetch.fetch);
+    let rows: Vec<FolderSizeRow> = builder.build_query_as().fetch_all(db.pool()).await?;
+    Ok(rows
+        .into_iter()
+        .map(FolderSizeRow::into_folder_dto)
+        .collect())
+}
+
+/// Fetch one page of files for [`list_children`], ordered by the sort
+/// key. A file with no current version sorts as size `0`.
+async fn fetch_files(
+    db: &Db,
+    actor: &Actor,
+    fetch: &ChildrenFetch<'_>,
+    category: Option<Category>,
+) -> AppResult<Vec<FileDto>> {
+    let sort = fetch.sort;
+    let order = fetch.order;
+    let column = match sort {
+        NodeSortKey::CreatedAt => "f.created_at",
+        NodeSortKey::UpdatedAt => "f.updated_at",
+        NodeSortKey::Name => "f.name",
+        NodeSortKey::Size => "COALESCE(v.size_bytes, 0)",
+    };
+    let file_deleted = if fetch.trash {
+        "f.is_deleted != 0"
+    } else {
+        "f.is_deleted = 0"
+    };
+    let mut builder = sqlx::QueryBuilder::new("SELECT ");
+    builder.push(FILE_COLUMNS);
+    builder.push(" ");
+    builder.push(FILE_VERSION_JOIN);
+    builder.push(" WHERE f.owner_id = ");
+    builder.push_bind(&actor.user_id);
+    builder.push(" AND f.folder_id = ");
+    builder.push_bind(fetch.parent_id);
+    builder.push(" AND ");
+    builder.push(file_deleted);
+    if let Some(category) = category {
+        builder.push(" AND f.category = ");
+        builder.push_bind(category.as_str());
+    }
+    if let Some(cursor) = fetch.cursor {
+        let key = cursor_sort_key(sort, cursor)?;
+        push_keyset_predicate(&mut builder, column, "f.id", order, &key, &cursor.id);
+    }
+    builder.push(" ORDER BY ");
+    builder.push(column);
+    builder.push(" ");
+    builder.push(order.sql());
+    builder.push(", f.id ");
+    builder.push(order.sql());
+    builder.push(" LIMIT ");
+    builder.push_bind(fetch.fetch);
+    let rows: Vec<FileRow> = builder.build_query_as().fetch_all(db.pool()).await?;
+    Ok(rows.into_iter().map(FileDto::from).collect())
+}
+
 /// Unified cursor listing of one folder's children (FR-F8): subfolders
-/// plus files, merged by `(created_at, id)` descending, so a concurrent
-/// mutation neither duplicates nor drops entries (AC8). `parent_id`
-/// `None` lists the root folder. `category` filters files only
-/// (D1: no filter means all files) — and when a category filter is
-/// present, folders are never returned at all: a filtered view (Music,
-/// Images, Videos) shows only files of that type, so a folder can never
-/// leak into it (2026-12-09: empty folders were appearing in the Music
-/// view because the folder query below ran unconditionally). When
-/// `trash` is true, only trashed items (`is_deleted != 0`) are listed,
-/// for the trash view; otherwise only live items. Offset/limit
-/// pagination is never used here.
+/// plus files, merged by the sort key (default `(created_at, id)`
+/// descending), so a concurrent mutation neither duplicates nor drops
+/// entries (AC8). `parent_id` `None` lists the root folder. `category`
+/// filters files only (D1: no filter means all files) — and when a
+/// category filter is present, folders are never returned at all: a
+/// filtered view (Music, Images, Videos) shows only files of that type,
+/// so a folder can never leak into it (2026-12-09: empty folders were
+/// appearing in the Music view because the folder query below ran
+/// unconditionally). When `trash` is true, only trashed items
+/// (`is_deleted != 0`) are listed, for the trash view; otherwise only
+/// live items. Offset/limit pagination is never used here. The returned
+/// items are enriched: `is_favorite` on files, `child_count` /
+/// `size_bytes` on folders.
 pub async fn list_children(
     db: &Db,
     actor: &Actor,
-    parent_id: Option<&str>,
-    category: Option<&str>,
-    trash: bool,
-    page: &PageParams,
+    params: ListChildrenParams<'_>,
 ) -> AppResult<Page<ListItem>> {
+    let ListChildrenParams {
+        parent_id,
+        category,
+        trash,
+        page_size,
+        sort,
+        order,
+        cursor,
+    } = params;
     let category = match category {
         Some(value) => Some(Category::from_db_value(value)?),
         None => None,
@@ -578,94 +1266,73 @@ pub async fn list_children(
         }
         None => ensure_root_folder(db, &actor.user_id).await?,
     };
-    let page_size = page.page_size();
-    let cursor = page.cursor()?;
-    let fetch = i64::from(page_size) + PAGE_OVERFETCH_ROWS;
-    // The deleted predicate is chosen from two static literals by the
-    // `trash` flag — never from user input — and pushed as a fragment.
-    let folder_deleted = if trash {
-        "is_deleted != 0"
-    } else {
-        "is_deleted = 0"
+    let fetch = ChildrenFetch {
+        parent_id: &parent.id,
+        trash,
+        sort,
+        order,
+        cursor: cursor.as_ref(),
+        fetch: i64::from(page_size) + PAGE_OVERFETCH_ROWS,
     };
-    let file_deleted = if trash {
-        "f.is_deleted != 0"
-    } else {
-        "f.is_deleted = 0"
-    };
-
-    let mut folder_builder = sqlx::QueryBuilder::new("SELECT * FROM folders WHERE owner_id = ");
-    folder_builder.push_bind(&actor.user_id);
-    folder_builder.push(" AND parent_id = ");
-    folder_builder.push_bind(&parent.id);
-    folder_builder.push(" AND ");
-    folder_builder.push(folder_deleted);
-    if let Some(cursor) = &cursor {
-        folder_builder.push(" AND (created_at < ");
-        folder_builder.push_bind(cursor.created_at_ms);
-        folder_builder.push(" OR (created_at = ");
-        folder_builder.push_bind(cursor.created_at_ms);
-        folder_builder.push(" AND id < ");
-        folder_builder.push_bind(&cursor.id);
-        folder_builder.push("))");
-    }
-    folder_builder.push(" ORDER BY created_at DESC, id DESC LIMIT ");
-    folder_builder.push_bind(fetch);
     // A category filter is a file-type view (Music/Images/Videos):
     // folders have no category, so they are never listed there. The
     // folder query is skipped entirely instead of filtering its rows
     // afterwards, so no client can ever receive a folder from a
     // filtered listing.
-    let mut folders: Vec<FolderRow> = if category.is_some() {
+    let folder_rows: Vec<(FolderDto, i64)> = if category.is_some() {
         Vec::new()
+    } else if sort == NodeSortKey::Size {
+        fetch_folders_by_size(db, actor, &fetch).await?
     } else {
-        folder_builder.build_query_as().fetch_all(db.pool()).await?
+        fetch_folders(db, actor, &fetch)
+            .await?
+            .into_iter()
+            .map(|folder| (folder, 0))
+            .collect()
     };
-    let mut file_builder = sqlx::QueryBuilder::new("SELECT ");
-    file_builder.push(FILE_COLUMNS);
-    file_builder.push(" ");
-    file_builder.push(FILE_VERSION_JOIN);
-    file_builder.push(" WHERE f.owner_id = ");
-    file_builder.push_bind(&actor.user_id);
-    file_builder.push(" AND f.folder_id = ");
-    file_builder.push_bind(&parent.id);
-    file_builder.push(" AND ");
-    file_builder.push(file_deleted);
-    if let Some(category) = category {
-        file_builder.push(" AND f.category = ");
-        file_builder.push_bind(category.as_str());
+    let files = fetch_files(db, actor, &fetch, category).await?;
+    // Merge the two streams by (sort key, id), in the requested
+    // direction. Each stream was fetched with one extra row, so the
+    // merged top `page_size` is exact.
+    let mut merged: Vec<(ListItem, SortKeyValue)> = Vec::new();
+    for (folder, agg_size) in folder_rows {
+        let key = match sort {
+            NodeSortKey::CreatedAt => SortKeyValue::Num(folder.created_at),
+            NodeSortKey::UpdatedAt => SortKeyValue::Num(folder.updated_at),
+            NodeSortKey::Name => SortKeyValue::Text(folder.name.clone()),
+            NodeSortKey::Size => SortKeyValue::Num(agg_size),
+        };
+        merged.push((ListItem::Folder(folder), key));
     }
-    if let Some(cursor) = &cursor {
-        file_builder.push(" AND (f.created_at < ");
-        file_builder.push_bind(cursor.created_at_ms);
-        file_builder.push(" OR (f.created_at = ");
-        file_builder.push_bind(cursor.created_at_ms);
-        file_builder.push(" AND f.id < ");
-        file_builder.push_bind(&cursor.id);
-        file_builder.push("))");
+    for file in files {
+        let key = match sort {
+            NodeSortKey::CreatedAt => SortKeyValue::Num(file.created_at),
+            NodeSortKey::UpdatedAt => SortKeyValue::Num(file.updated_at),
+            NodeSortKey::Name => SortKeyValue::Text(file.name.clone()),
+            NodeSortKey::Size => SortKeyValue::Num(file.size_bytes.unwrap_or(0)),
+        };
+        merged.push((ListItem::File(Box::new(file)), key));
     }
-    file_builder.push(" ORDER BY f.created_at DESC, f.id DESC LIMIT ");
-    file_builder.push_bind(fetch);
-    let mut files: Vec<FileRow> = file_builder.build_query_as().fetch_all(db.pool()).await?;
-
-    let mut merged: Vec<ListItem> = Vec::new();
-    merged.extend(folders.drain(..).map(|row| ListItem::Folder(row.into())));
-    merged.extend(
-        files
-            .drain(..)
-            .map(|row| ListItem::File(Box::new(row.into()))),
-    );
     merged.sort_by(|a, b| {
-        b.created_at_ms()
-            .cmp(&a.created_at_ms())
-            .then_with(|| b.id().cmp(a.id()))
+        let ord = match order {
+            SortOrder::Asc => a.1.cmp(&b.1),
+            SortOrder::Desc => b.1.cmp(&a.1),
+        };
+        ord.then_with(|| match order {
+            SortOrder::Asc => a.0.id().cmp(b.0.id()),
+            SortOrder::Desc => b.0.id().cmp(a.0.id()),
+        })
     });
     let has_more = merged.len() > page_size as usize;
     merged.truncate(page_size as usize);
     let next_page_token = if has_more {
-        merged.last().map(|item| {
-            Cursor {
-                created_at_ms: item.created_at_ms(),
+        merged.last().map(|(item, key)| {
+            let value = match key {
+                SortKeyValue::Num(value) => serde_json::json!(value),
+                SortKeyValue::Text(value) => serde_json::json!(value),
+            };
+            SortedCursor {
+                key: value,
                 id: item.id().to_string(),
             }
             .encode()
@@ -673,8 +1340,10 @@ pub async fn list_children(
     } else {
         None
     };
+    let mut items: Vec<ListItem> = merged.into_iter().map(|(item, _)| item).collect();
+    enrich_list_items(db, actor, &mut items, trash).await?;
     Ok(Page {
-        items: merged,
+        items,
         next_page_token,
     })
 }
@@ -910,6 +1579,124 @@ pub async fn rename_or_move_folder(
     }
     tx.commit().await?;
     get_folder(db, actor, folder_id).await
+}
+
+/// One segment of a node's breadcrumb path (`GET /api/v1/nodes/{id}/path`,
+/// Phase 1 item 1.6): the node itself plus every ancestor folder up to
+/// the root, root first.
+#[derive(Debug, Clone, Serialize)]
+pub struct PathSegment {
+    pub id: String,
+    pub name: String,
+    /// `"file"` or `"folder"`.
+    pub kind: String,
+}
+
+/// Move a file or a folder to another parent (Phase 1 item 1.6,
+/// `POST /api/v1/nodes/{id}/move`). `parent_id` `None` means the root
+/// folder. Moving to the node's current parent is a no-op: the node is
+/// returned unchanged, with no version bump and no audit event.
+/// Otherwise this delegates to [`rename_or_move_file`] /
+/// [`rename_or_move_folder`], so the same optimistic-concurrency,
+/// name-clash, cycle and audit rules apply as a PATCH move.
+pub async fn move_node(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    id: &str,
+    parent_id: Option<&str>,
+    base_version: i64,
+) -> AppResult<ListItem> {
+    let target_parent = match parent_id {
+        Some(id) => {
+            let folder = get_folder(db, actor, id).await?;
+            if folder.is_deleted {
+                return Err(AppError::NotFound);
+            }
+            folder.id
+        }
+        None => ensure_root_folder(db, &actor.user_id).await?.id,
+    };
+    if let Ok(file) = get_file(db, actor, id).await {
+        if file.folder_id == target_parent {
+            return Ok(ListItem::File(Box::new(file)));
+        }
+        let moved = rename_or_move_file(
+            db,
+            actor,
+            meta,
+            id,
+            None,
+            Some(&target_parent),
+            base_version,
+        )
+        .await?;
+        return Ok(ListItem::File(Box::new(moved)));
+    }
+    let folder = get_folder(db, actor, id).await?;
+    if folder.is_deleted {
+        return Err(AppError::NotFound);
+    }
+    if folder.parent_id.as_deref() == Some(target_parent.as_str()) {
+        return Ok(ListItem::Folder(folder));
+    }
+    let moved = rename_or_move_folder(
+        db,
+        actor,
+        meta,
+        id,
+        None,
+        Some(&target_parent),
+        base_version,
+    )
+    .await?;
+    Ok(ListItem::Folder(moved))
+}
+
+/// The breadcrumb path of a file or a folder (Phase 1 item 1.6,
+/// `GET /api/v1/nodes/{id}/path`): the node itself plus every ancestor
+/// folder up to the root, root first. The root folder is included
+/// (named `Drive`). A corrupt tree (a missing parent, or a chain
+/// deeper than [`FILE_PATH_MAX_DEPTH`]) is an internal error, not a
+/// silent truncation.
+pub async fn node_path(db: &Db, actor: &Actor, id: &str) -> AppResult<Vec<PathSegment>> {
+    let mut segments: Vec<PathSegment> = Vec::new();
+    let mut current_parent: Option<String>;
+    if let Ok(file) = get_file(db, actor, id).await {
+        current_parent = Some(file.folder_id.clone());
+        segments.push(PathSegment {
+            id: file.id,
+            name: file.name,
+            kind: NODE_KIND_FILE.to_string(),
+        });
+    } else {
+        let folder = get_folder(db, actor, id).await?;
+        if folder.is_deleted {
+            return Err(AppError::NotFound);
+        }
+        current_parent = folder.parent_id.clone();
+        segments.push(PathSegment {
+            id: folder.id,
+            name: folder.name,
+            kind: NODE_KIND_FOLDER.to_string(),
+        });
+    }
+    let mut depth: u32 = 0;
+    while let Some(parent_id) = current_parent {
+        if depth >= FILE_PATH_MAX_DEPTH {
+            return Err(AppError::Internal);
+        }
+        depth += 1;
+        let folder = get_folder(db, actor, &parent_id).await?;
+        current_parent = folder.parent_id.clone();
+        segments.push(PathSegment {
+            id: folder.id,
+            name: folder.name,
+            kind: NODE_KIND_FOLDER.to_string(),
+        });
+    }
+    segments.reverse();
+    Ok(segments)
 }
 
 /// Whether `candidate_id` is a descendant of `ancestor_id` (walk up
@@ -2450,5 +3237,49 @@ mod tests {
         assert_eq!(restored.current_version, Some(4));
         assert_eq!(restored.size_bytes, Some(b"version two!".len() as i64));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_sort_key_parses_known_keys_only() {
+        assert_eq!(
+            NodeSortKey::parse("created_at").expect("created_at"),
+            NodeSortKey::CreatedAt
+        );
+        assert_eq!(
+            NodeSortKey::parse("updated_at").expect("updated_at"),
+            NodeSortKey::UpdatedAt
+        );
+        assert_eq!(NodeSortKey::parse("name").expect("name"), NodeSortKey::Name);
+        assert_eq!(NodeSortKey::parse("size").expect("size"), NodeSortKey::Size);
+        assert!(NodeSortKey::parse("rank").is_err());
+        assert!(NodeSortKey::parse("").is_err());
+    }
+
+    #[test]
+    fn capabilities_follow_kind_and_trash_state() {
+        let live_file = Capabilities::for_file(false);
+        assert!(live_file.can_download);
+        assert!(live_file.can_favorite);
+        assert!(live_file.can_comment);
+        assert!(!live_file.can_restore);
+        let trashed_file = Capabilities::for_file(true);
+        assert!(trashed_file.can_restore);
+        assert!(trashed_file.can_delete);
+        assert!(!trashed_file.can_download);
+        assert!(!trashed_file.can_favorite);
+        let live_folder = Capabilities::for_folder(false, false);
+        assert!(live_folder.can_download);
+        assert!(live_folder.can_move);
+        assert!(!live_folder.can_favorite);
+        assert!(!live_folder.can_comment);
+        let root = Capabilities::for_folder(false, true);
+        assert!(root.can_download);
+        assert!(root.can_share);
+        assert!(!root.can_rename);
+        assert!(!root.can_move);
+        assert!(!root.can_delete);
+        let trashed_folder = Capabilities::for_folder(true, false);
+        assert!(trashed_folder.can_restore);
+        assert!(!trashed_folder.can_download);
     }
 }

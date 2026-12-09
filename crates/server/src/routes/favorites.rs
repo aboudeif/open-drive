@@ -6,8 +6,10 @@ use axum::{Json, Router};
 use serde::Deserialize;
 
 use open_drive_core::error::AppResult;
-use open_drive_core::services::favorites::{add_favorite, list_favorites, remove_favorite};
-use open_drive_core::types::PageParams;
+use open_drive_core::services::favorites::{
+    FavoriteSortKey, add_favorite, list_favorites, remove_favorite,
+};
+use open_drive_core::types::{PageParams, SortOrder, SortedCursor};
 
 use super::auth::CurrentUser;
 use crate::state::AppState;
@@ -23,6 +25,11 @@ pub fn routes(_state: AppState) -> Router<AppState> {
 
 #[derive(Debug, Deserialize)]
 struct FavoriteQuery {
+    /// Sort key: `favorited_at` (default) / `created_at` / `updated_at` /
+    /// `name` / `size`.
+    sort: Option<String>,
+    /// Sort direction: `asc` / `desc` (default).
+    order: Option<String>,
     page_size: Option<u32>,
     page_token: Option<String>,
 }
@@ -32,15 +39,24 @@ async fn list_handler(
     user: CurrentUser,
     Query(query): Query<FavoriteQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let page = list_favorites(
-        &state.db,
-        &user.as_actor(),
-        &PageParams {
-            page_size: query.page_size,
-            page_token: query.page_token,
-        },
-    )
-    .await?;
+    let page_size = PageParams {
+        page_size: query.page_size,
+        page_token: None,
+    }
+    .page_size();
+    let sort = match query.sort.as_deref() {
+        Some(value) => FavoriteSortKey::parse(value)?,
+        None => FavoriteSortKey::FavoritedAt,
+    };
+    let order = match query.order.as_deref() {
+        Some(value) => SortOrder::parse(value)?,
+        None => SortOrder::Desc,
+    };
+    let cursor = match query.page_token.as_deref() {
+        Some(token) => Some(SortedCursor::decode(token)?),
+        None => None,
+    };
+    let page = list_favorites(&state.db, &user.as_actor(), page_size, sort, order, cursor).await?;
     Ok(Json(serde_json::to_value(page)?))
 }
 

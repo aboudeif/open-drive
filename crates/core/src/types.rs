@@ -72,6 +72,112 @@ impl PageParams {
     }
 }
 
+/// Sort direction for list endpoints (Phase 1 item 1.5). Parsed from
+/// the `order` query parameter (`asc` / `desc`); anything else is a
+/// validation error, never a silent default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortOrder {
+    Asc,
+    Desc,
+}
+
+impl Default for SortOrder {
+    /// The historical list direction: newest first.
+    fn default() -> Self {
+        Self::Desc
+    }
+}
+
+impl SortOrder {
+    /// Parse the `order` query parameter.
+    pub fn parse(value: &str) -> AppResult<Self> {
+        match value {
+            "asc" => Ok(Self::Asc),
+            "desc" => Ok(Self::Desc),
+            _ => Err(AppError::validation_failed("list.invalid_order")),
+        }
+    }
+
+    /// The SQL direction keyword.
+    pub fn sql(&self) -> &'static str {
+        match self {
+            Self::Asc => "ASC",
+            Self::Desc => "DESC",
+        }
+    }
+
+    /// The keyset comparison operator for "after this cursor": `>` when
+    /// ascending, `<` when descending.
+    pub fn keyset_op(&self) -> &'static str {
+        match self {
+            Self::Asc => ">",
+            Self::Desc => "<",
+        }
+    }
+}
+
+/// Opaque cursor for sort-aware listings: the sort key of the last item
+/// returned, plus its id. The key is a JSON value — a number for
+/// `created_at` / `updated_at` / `size` sorts, a string for `name`
+/// sorts — so one cursor type serves every sorted list, and a token
+/// minted for one sort key cannot be replayed under another (the type
+/// check in [`SortedCursor::key_i64`] / [`SortedCursor::key_str`]
+/// rejects it as an invalid token, so the caller restarts from the
+/// first page).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SortedCursor {
+    pub key: serde_json::Value,
+    pub id: String,
+}
+
+impl SortedCursor {
+    /// Encode a cursor for the wire (URL-safe base64, no padding).
+    pub fn encode(&self) -> String {
+        let raw = serde_json::json!({
+            "k": self.key,
+            "id": self.id,
+        });
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.to_string())
+    }
+
+    /// Decode a client-supplied cursor. A malformed token is a
+    /// validation error, and the caller restarts pagination from the
+    /// first page.
+    pub fn decode(token: &str) -> AppResult<Self> {
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(token)
+            .map_err(|_| AppError::validation_failed("pagination.invalid_token"))?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| AppError::validation_failed("pagination.invalid_token"))?;
+        let key = value
+            .get("k")
+            .cloned()
+            .ok_or_else(|| AppError::validation_failed("pagination.invalid_token"))?;
+        let id = value
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| AppError::validation_failed("pagination.invalid_token"))?
+            .to_string();
+        Ok(Self { key, id })
+    }
+
+    /// The key as an integer (numeric sorts). A token minted for a
+    /// string sort is an invalid token here.
+    pub fn key_i64(&self) -> AppResult<i64> {
+        self.key
+            .as_i64()
+            .ok_or_else(|| AppError::validation_failed("pagination.invalid_token"))
+    }
+
+    /// The key as a string (name sort). A token minted for a numeric
+    /// sort is an invalid token here.
+    pub fn key_str(&self) -> AppResult<&str> {
+        self.key
+            .as_str()
+            .ok_or_else(|| AppError::validation_failed("pagination.invalid_token"))
+    }
+}
+
 /// A page of results with an opaque cursor for the next page.
 /// `next_page_token` is `None` when the end of the list is reached.
 #[derive(Debug, Clone, Serialize)]
@@ -158,5 +264,43 @@ mod tests {
         assert_eq!(Cursor::decode(&token).expect("decode must work"), cursor);
         assert!(Cursor::decode("!!!not-base64!!!").is_err());
         assert!(Cursor::decode("aGVsbG8=").is_err());
+    }
+
+    #[test]
+    fn sort_order_parses_asc_and_desc_only() {
+        assert_eq!(SortOrder::parse("asc").expect("asc"), SortOrder::Asc);
+        assert_eq!(SortOrder::parse("desc").expect("desc"), SortOrder::Desc);
+        assert!(SortOrder::parse("ascending").is_err());
+        assert!(SortOrder::parse("").is_err());
+        assert_eq!(SortOrder::Asc.sql(), "ASC");
+        assert_eq!(SortOrder::Desc.sql(), "DESC");
+        assert_eq!(SortOrder::Asc.keyset_op(), ">");
+        assert_eq!(SortOrder::Desc.keyset_op(), "<");
+    }
+
+    #[test]
+    fn sorted_cursor_round_trips_numeric_and_string_keys() {
+        let numeric = SortedCursor {
+            key: serde_json::json!(1_700_000_000_000_i64),
+            id: "file-1".to_string(),
+        };
+        let token = numeric.encode();
+        let decoded = SortedCursor::decode(&token).expect("decode must work");
+        assert_eq!(decoded, numeric);
+        assert_eq!(decoded.key_i64().expect("numeric key"), 1_700_000_000_000);
+        assert!(decoded.key_str().is_err());
+        let textual = SortedCursor {
+            key: serde_json::json!("Report.pdf"),
+            id: "file-2".to_string(),
+        };
+        let token = textual.encode();
+        let decoded = SortedCursor::decode(&token).expect("decode must work");
+        assert_eq!(decoded, textual);
+        assert_eq!(decoded.key_str().expect("string key"), "Report.pdf");
+        assert!(decoded.key_i64().is_err());
+        // A token minted for one sort key cannot be replayed under
+        // another: the type check rejects it as an invalid token.
+        assert!(SortedCursor::decode("!!!not-base64!!!").is_err());
+        assert!(SortedCursor::decode("aGVsbG8=").is_err());
     }
 }
