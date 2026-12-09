@@ -84,6 +84,26 @@ fn idempotency_key() -> String {
     format!("{now}-{random}")
 }
 
+/// Extract the error code + request id from a failed tus response
+/// body: the `{error: {code, request_id}}` envelope first, a flat
+/// `{"code": …}` body as fallback (tus error bodies predate the
+/// envelope, so both shapes are tolerated).
+fn error_from_body(body: &str) -> (String, Option<String>) {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok();
+    let enveloped = value.as_ref().and_then(|value| value.get("error"));
+    let code = enveloped
+        .and_then(|error| error.get("code"))
+        .or_else(|| value.as_ref().and_then(|value| value.get("code")))
+        .and_then(|code| code.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| "generic".to_string());
+    let request_id = enveloped
+        .and_then(|error| error.get("request_id"))
+        .and_then(|id| id.as_str())
+        .map(str::to_string);
+    (code, request_id)
+}
+
 /// Read the `Upload-Offset` header as a byte offset.
 fn upload_offset(response: &web_sys::Response) -> Result<u64, ApiError> {
     response_header(response, "Upload-Offset")
@@ -91,11 +111,12 @@ fn upload_offset(response: &web_sys::Response) -> Result<u64, ApiError> {
         .ok_or(ApiError {
             status: response.status(),
             code: "generic".to_string(),
+            request_id: None,
         })
 }
 
 /// Poll for the promoted file after the final chunk. Primary path:
-/// `GET /v1/uploads/{id}` returning `{status, file_id}` (ASSUMED;
+/// `GET /api/v1/uploads/{id}` returning `{status, file_id}` (ASSUMED;
 /// NEED N8). Fallback: list the destination folder and match by name.
 async fn wait_for_file(
     upload_id: &str,
@@ -118,11 +139,12 @@ async fn wait_for_file(
                 return Err(ApiError {
                     status: 0,
                     code: "generic".to_string(),
+                    request_id: None,
                 });
             }
         }
         // Fallback: the file may already be listed under its name.
-        if let Ok(list) = list_files(parent_id, None, false, None).await
+        if let Ok(list) = list_files(parent_id, None, false, None, None, None).await
             && let Some(found) = list
                 .items
                 .iter()
@@ -135,6 +157,7 @@ async fn wait_for_file(
     Err(ApiError {
         status: 0,
         code: "generic".to_string(),
+        request_id: None,
     })
 }
 
@@ -193,18 +216,17 @@ pub async fn tus_upload(
     .await?;
     if !(200..300).contains(&response.status()) {
         let body = response_text(&response).await;
-        let code = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|value| value.get("code")?.as_str().map(str::to_string))
-            .unwrap_or_else(|| "generic".to_string());
+        let (code, request_id) = error_from_body(&body);
         return Err(ApiError {
             status: response.status(),
             code,
+            request_id,
         });
     }
     let location = response_header(&response, "Location").ok_or(ApiError {
         status: response.status(),
         code: "generic".to_string(),
+        request_id: None,
     })?;
     // The upload id is the last path segment of the Location URL.
     let upload_id = location.rsplit('/').next().unwrap_or_default().to_string();
@@ -266,6 +288,7 @@ async fn head_offset(upload_url: &str) -> Result<u64, ApiError> {
         return Err(ApiError {
             status: response.status(),
             code: "generic".to_string(),
+            request_id: None,
         });
     }
     upload_offset(&response)
@@ -303,17 +326,16 @@ async fn patch_chunk(
         return Err(ApiError {
             status: 409,
             code: "offset_mismatch".to_string(),
+            request_id: None,
         });
     }
     if !(200..300).contains(&response.status()) {
         let body_text = response_text(&response).await;
-        let code = serde_json::from_str::<serde_json::Value>(&body_text)
-            .ok()
-            .and_then(|value| value.get("code")?.as_str().map(str::to_string))
-            .unwrap_or_else(|| "generic".to_string());
+        let (code, request_id) = error_from_body(&body_text);
         return Err(ApiError {
             status: response.status(),
             code,
+            request_id,
         });
     }
     upload_offset(&response)

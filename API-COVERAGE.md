@@ -224,8 +224,8 @@ current bare-body responses untouched, and under `/api/v1` with the
 route exists under both prefixes with the same resource paths
 (`files`, `favorites`, `search`, `activity`, `shares`, `uploads`, …);
 the full rename to the spec's resource names (`files` → `nodes`,
-`users/me` → `me`) landed as Batch 1.5 below (backend only — the
-frontend still calls `/v1`). The
+`users/me` → `me`) landed as Batch 1.5 below (backend only at the
+time; Batch 5 switched the frontend, SDK and e2e to `/api/v1`). The
 public share-embed routes (`/s/{token}/preview`, `/s/{token}/content`)
 live outside both prefixes. The tus creation `Location` header uses
 the prefix the client called (`/api/v1/uploads/{id}` vs
@@ -483,10 +483,12 @@ creation 60× 201 then 61st → 429 `rate_limited` + `Retry-After`
 same user budget (budget spent as the session caller, then a JWT
 creation → 429).
 
-Handoff: `/api/v1/auth/session`, `/api/v1/auth/login` and
-`/api/v1/auth/register` still return the legacy `UserProfile` with
-the opaque settings blob (only `/me` was typed in Batch 2) — the
-frontend-switch batch must handle that.
+Handoff (resolved in Batch 5): `/api/v1/auth/session`,
+`/api/v1/auth/login` and `/api/v1/auth/register` still return the
+legacy `UserProfile` with the opaque settings blob (only `/me` was
+typed in Batch 2). The frontend handles it by fetching `/me` for
+the typed profile after login/register/session and never reading
+locale/theme/compression from the blob.
 
 Unmatched `/api/v1/*` paths now answer 404
 `{error: {code: "not_found", …}}` (enveloped) from a fallback on
@@ -592,7 +594,68 @@ content). Test seeds that inserted blob/version rows directly
 `extraction.rs`) now pass `owner_id` (the upsert shape matches
 `finalize_transaction`).
 
-Handoff: `/api/v1/auth/session`, `/api/v1/auth/login` and
-`/api/v1/auth/register` still return the legacy `UserProfile` with
-the opaque settings blob (only `/me` was typed in Batch 2) — the
-frontend-switch batch must handle that.
+Handoff (resolved in Batch 5): `/api/v1/auth/session`,
+`/api/v1/auth/login` and `/api/v1/auth/register` still return the
+legacy `UserProfile` with the opaque settings blob (only `/me` was
+typed in Batch 2). The frontend handles it by fetching `/me` for
+the typed profile after login/register/session and never reading
+locale/theme/compression from the blob.
+
+## Phase 1 Batch 5 — frontend / SDK / e2e switch to `/api/v1` (2026-12-10)
+
+Item 1.1, frontend half. The web UI (`crates/frontend`), the JS SDK
+(`sdk/`) and the e2e suite (`tests/e2e/`) now call `/api/v1` only —
+no frontend, SDK or e2e code calls `/v1` (verified by repo-wide
+grep; the `/v1` backend routes and their tests are untouched — their
+deletion is the next batch).
+
+- Envelope: every frontend response is unwrapped from
+  `{data, meta}` (pagination cursors from `meta.next_page_token`);
+  errors are read as `{error: {code, message, details, request_id}}`
+  with a flat-body fallback, and the request id is shown wherever
+  the UI already shows an error (including the uploads panel).
+- Renames adopted: `/nodes` (list/get/patch/delete),
+  `POST /folders`, `/me`, `/trash` + restore/permanent delete,
+  `/files/{id}/download` for save-as (inline preview/playback keep
+  the content endpoint), `POST /nodes/{id}/move`,
+  `GET /nodes/{id}/path` for breadcrumbs (the root segment, named
+  `Drive`, is dropped — the root button covers it),
+  `GET /api/v1/activity/{id}` (details panel refresh),
+  `GET /api/v1/shares` (typed client function; no UI surface yet —
+  the Manage-links surface is Phase 4). Node DTO: `kind`,
+  canonical `mime_type`, `checksum`, relative `thumbnail_url`
+  (API base prepended), `is_favorite`, `capabilities`. Server
+  sort/order on the file list (`updated_at`/`name`/`size`); the
+  client-side sort stays as a tiebreak.
+- Typed settings: the Settings page loads/saves via
+  `GET/PATCH /api/v1/settings` and `GET/PUT /api/v1/settings/compression`;
+  storage shows used-only usage from `GET /api/v1/storage/usage`
+  (no quota/total/plan). STARTUP-LOAD: on login and on shell load
+  the server locale/theme (from `/me`) overwrite the localStorage
+  fallback (decision D-05); header and settings-page pickers persist
+  each change to the server. `keep_original` stays removed.
+- Legacy profile handoff (resolved): `/api/v1/auth/session`,
+  `/api/v1/auth/login` and `/api/v1/auth/register` still return the
+  legacy `UserProfile` with the opaque settings blob. The frontend
+  parses the auth response and immediately fetches `/me` for the
+  typed profile (`login`/`register` chain `get_me()`; the shell uses
+  `load_session()` = `get_session()` then `get_me()`). No new code
+  reads locale/theme/compression from the blob.
+- One minimal backend fix in this batch: the envelope unwrapped
+  paginated bodies only under the `items`/`rows` keys, so the
+  comments page (`{threads, unread_count, next_page_token}`) arrived
+  as `data: null` with the threads stranded in `meta`. The envelope
+  now unwraps `threads` too (unit test
+  `success_envelope_unwraps_threads_bodies` in
+  `crates/server/src/routes/envelope.rs`).
+- SDK: tus creation + status poll moved to `/api/v1/uploads`; the
+  status poll unwraps `data` (defensively tolerating a bare body).
+- e2e: helpers and specs use `/api/v1` (`/nodes`, `/folders`,
+  `/api-keys`, `/tokens/upload`, `/search`) and parse `data`.
+
+Handoff to the `/v1`-deletion batch: the frontend, SDK and e2e no
+longer depend on any `/v1` route, so `/v1` can be deleted with its
+backend tests. The client trees (`crates/frontend`, `sdk`,
+`tests/e2e`) contain no `/v1` reference at all (verified by grep);
+the only bare `/v1` mentions left in the repo are historical rows
+in this file's endpoint table (§3.2, pre-Phase-1 assembly notes).

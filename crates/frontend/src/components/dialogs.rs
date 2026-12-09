@@ -9,8 +9,8 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    ApiError, FileItem, delete_file, list_files, list_versions, restore_file, restore_version,
-    update_file,
+    ApiError, FileItem, delete_file, list_files, list_versions, move_node, restore_file,
+    restore_version, update_file,
 };
 use crate::constants::MAX_NAME_CHARS;
 use crate::i18n::tr;
@@ -69,6 +69,7 @@ pub fn RenameDialog(
             error.set(Some(ApiError {
                 status: 0,
                 code: "validation_failed".to_string(),
+                request_id: None,
             }));
             return;
         }
@@ -76,7 +77,7 @@ pub fn RenameDialog(
         let on_renamed = on_renamed;
         let on_close = on_close;
         spawn_local(async move {
-            match update_file(&file_id, Some(&new_name), None, base_version).await {
+            match update_file(&file_id, Some(&new_name), base_version).await {
                 Ok(_) => {
                     on_renamed.run(());
                     on_close.run(());
@@ -99,7 +100,7 @@ pub fn RenameDialog(
             </label>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
             <button type="button" class="btn btn-primary" data-testid="rename-submit" on:click=submit>
@@ -110,7 +111,9 @@ pub fn RenameDialog(
 }
 
 /// Move dialog: destination is a folder chosen from the account's
-/// folders (ASSUMED `kind=folder` list filter; NEED N2) or the root.
+/// root folders (the list is the root listing filtered to folders)
+/// or the root itself. Moving uses the dedicated move endpoint
+/// (`POST /api/v1/nodes/{id}/move`, Phase 1 item 1.6).
 #[component]
 pub fn MoveDialog(
     file: FileItem,
@@ -126,7 +129,7 @@ pub fn MoveDialog(
     // Load all folders once (flat list; names disambiguate in the UI).
     {
         spawn_local(async move {
-            if let Ok(list) = list_files(None, None, false, None).await {
+            if let Ok(list) = list_files(None, None, false, None, None, None).await {
                 folders.set(
                     list.items
                         .into_iter()
@@ -143,7 +146,7 @@ pub fn MoveDialog(
         let on_moved = on_moved;
         let on_close = on_close;
         spawn_local(async move {
-            match update_file(&file_id, None, destination.as_deref(), base_version).await {
+            match move_node(&file_id, destination.as_deref(), base_version).await {
                 Ok(_) => {
                     on_moved.run(());
                     on_close.run(());
@@ -172,7 +175,7 @@ pub fn MoveDialog(
             </label>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
             <button type="button" class="btn btn-primary" data-testid="move-submit" on:click=submit>
@@ -218,7 +221,7 @@ pub fn DeleteDialog(
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
             <button type="button" class="btn btn-danger" data-testid="delete-confirm" on:click=submit>
@@ -271,7 +274,7 @@ pub fn VersionsDialog(
             </ul>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
         </Dialog>

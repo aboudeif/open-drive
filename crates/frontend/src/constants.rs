@@ -5,21 +5,21 @@
 //! are marked MIRROR: the server remains authoritative and enforces them;
 //! the frontend copy is a UX-only hint (validation ranges, thumbnail URL
 //! parameters, the multipart-vs-tus routing threshold). There is no
-//! `GET /v1/config` endpoint to read them from (see NEED N1 in
+//! `GET /api/v1/config` endpoint to read them from (see NEED N1 in
 //! `crates/frontend/README.md`); until one exists the mirror is the only
 //! way to keep the UI from hardcoding literals in components.
 //! A bare numeric literal in a component is a §6 violation.
 
 /// API base path, relative to the same origin (NFR-C3: no hardcoded host).
 /// The server serves the UI and the API from one origin (doc 03 §1).
-pub const API_BASE: &str = "/v1";
+pub const API_BASE: &str = "/api/v1";
 
 /// Default page size for cursor-paginated listings (MIRROR of core
 /// `PAGE_SIZE_DEFAULT`, doc 02 FR-F8).
 pub const PAGE_SIZE_DEFAULT: u32 = 100;
 
 /// Debounce delay in milliseconds before a search keystroke triggers a
-/// `GET /v1/search` request.
+/// `GET /api/v1/search` request.
 pub const SEARCH_DEBOUNCE_MS: u64 = 300;
 
 /// Minimum search-query length in characters before a request is sent.

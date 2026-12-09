@@ -10,7 +10,8 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    ActivityEvent, ApiError, list_activity, list_file_activity, render_activity_event,
+    ActivityEvent, ApiError, get_activity_event, list_activity, list_file_activity,
+    render_activity_event,
 };
 use crate::constants::ACTIVITY_CATEGORIES;
 use crate::format::{format_time_hhmm_ms, format_timestamp_ms};
@@ -189,7 +190,7 @@ pub fn ActivityTimeline(file_id: Option<String>) -> impl IntoView {
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
         </section>
@@ -266,7 +267,27 @@ fn ActivityGroups(
                             <li class="timeline-row" data-testid="activity-event">
                                 <button type="button" class="activity-event-button" on:click={
                                     let event = event.clone();
-                                    move |_| selected.set(Some(event.clone()))
+                                    move |_| {
+                                        selected.set(Some(event.clone()));
+                                        // Refresh the details panel from
+                                        // the single-event endpoint
+                                        // (`GET /api/v1/activity/{id}`,
+                                        // Phase 1 item 1.7). The list
+                                        // row stays the fallback when
+                                        // the fetch fails, or when the
+                                        // user has since selected
+                                        // another event.
+                                        let event_id = event.id.clone();
+                                        spawn_local(async move {
+                                            if let Ok(fresh) = get_activity_event(&event_id).await
+                                                && selected
+                                                    .get()
+                                                    .is_some_and(|current| current.id == event_id)
+                                            {
+                                                selected.set(Some(fresh));
+                                            }
+                                        });
+                                    }
                                 }>
                                     <time datetime=format_timestamp_ms(event.occurred_at)>
                                         {format_time_hhmm_ms(event.occurred_at)}

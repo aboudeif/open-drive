@@ -22,6 +22,24 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   fallback content type defined once and shared between the files and
   shares routes.
 
+### Changed
+
+- Phase 1 Batch 5 (2026-12-10): the frontend, JS SDK and e2e suite now
+  call `/api/v1` only — no client code calls `/v1` anymore (the `/v1`
+  backend routes are untouched; their deletion is the next batch).
+  Responses are unwrapped from the `{data, meta}` envelope, errors
+  are read as `{error: {code, message, details, request_id}}` and the
+  request id is shown with errors. Renamed resources adopted (`/nodes`,
+  `POST /folders`, `/me`, `/trash`, `/files/{id}/download`,
+  `POST /nodes/{id}/move`, `GET /nodes/{id}/path`,
+  `GET /api/v1/activity/{id}`, `GET /api/v1/shares`), server sort on
+  the file list, and typed settings (`GET/PATCH /api/v1/settings`,
+  `GET/PUT /api/v1/settings/compression`, used-only storage usage).
+  On login and app startup the server locale/theme (from `/me`)
+  overwrite the localStorage fallback; the legacy profile returned by
+  the auth endpoints is never read for settings. One minimal backend
+  fix: the envelope now also unwraps comment pages (`threads`).
+
 ## [0.1.0] - Unreleased
 
 ### Added

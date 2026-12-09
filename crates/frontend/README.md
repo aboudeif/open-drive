@@ -60,32 +60,32 @@ assembled server and the frontend matches it:
 - **N1 — OPEN.** No endpoint exposes server limits to the UI.
   Frontend mirrors (`src/constants.rs`, all marked MIRROR) of page
   size, thumbnail sizes, comment cap, JPEG/PNG ranges and the 100 MiB
-  multipart cap. NEED: `GET /v1/config` (or limits inside
-  `GET /v1/users/me`) so the frontend stops duplicating defaults
+  multipart cap. NEED: `GET /api/v1/config` (or limits inside
+  `GET /api/v1/me`) so the frontend stops duplicating defaults
   (NFR-C4 tension, documented in `constants.rs`).
-- **N2 — RESOLVED.** `GET /v1/files?trash=true` (trash view);
-  folder creation via `POST /v1/files` with
-  `{"mimeType": "application/vnd.open-drive.folder"}` (the server
-  also accepts `{"kind": "folder"}`);
-  `POST /v1/files/{id}/restore` (trash restore); folder listing for
-  the move dialog via `GET /v1/files?parent_id=…` filtering
-  `kind == "folder"`; no ancestor/breadcrumb endpoint, so breadcrumbs
-  are kept locally and reset on page load. Move destinations are
-  root-level folders only (the dialog lists the root listing).
-- **N3 — RESOLVED.** `GET /v1/files/{id}/thumbnail?size=256|1280`
+- **N2 — RESOLVED (Phase 1 Batch 5, 2026-12-10).** `GET /api/v1/trash`
+  (trash view); folder creation via `POST /api/v1/folders` with
+  `{"kind": "folder", "name": …, "parent_id": …}`;
+  `POST /api/v1/trash/{id}/restore` (trash restore); folder listing for
+  the move dialog via `GET /api/v1/nodes?parent_id=…` filtering
+  `kind == "folder"`; breadcrumbs are healed from the server path
+  (`GET /api/v1/nodes/{id}/path`) after each navigation. Move
+  destinations are root-level folders only (the dialog lists the
+  root listing).
+- **N3 — RESOLVED.** `GET /api/v1/files/{id}/thumbnail?size=256|1280`
   (FR-D4).
-- **N4 — RESOLVED.** `GET /v1/files/{id}/content?variant=compressed`
+- **N4 — RESOLVED.** `GET /api/v1/files/{id}/content?variant=compressed`
   (original is the default, FR-F7).
-- **N5 — RESOLVED.** `GET /v1/files/{id}/shares` (list a file's
-  links); `GET /v1/shares/{token}` returns a `ShareView` with
+- **N5 — RESOLVED.** `GET /api/v1/files/{id}/shares` (list a file's
+  links); `GET /api/v1/shares/{token}` returns a `ShareView` with
   `requires_password`, `role`, `hide_download`, `token`,
   `session_token` and an embedded `file` object;
-  `POST /v1/shares/{token}/upload` (multipart into a file-drop
+  `POST /api/v1/shares/{token}/upload` (multipart into a file-drop
   share). Share downloads/previews use the share-scoped
   `GET /s/{token}/content?file_id=…` endpoint.
-- **N6 — RESOLVED.** `POST /v1/auth/change-password`
+- **N6 — RESOLVED.** `POST /api/v1/auth/change-password`
   `{"current_password", "new_password"}`.
-- **N7 — PARTIALLY RESOLVED.** `POST /v1/files/{id}/comments/read`
+- **N7 — PARTIALLY RESOLVED.** `POST /api/v1/files/{id}/comments/read`
   `{"last_read_comment_id"}` exists (read marker, FR-M5);
   `GET …/comments` returns
   `{"threads": […], "unread_count": …, "next_page_token": …}` (the
@@ -99,7 +99,7 @@ assembled server and the frontend matches it:
 - **N8 — RESOLVED.** tus `Upload-Metadata` keys `filename` +
   `parent_id` (the server honours `parent_id` as the destination
   folder when no `?folder_id=` is given);
-  `GET /v1/uploads/{id}` returns
+  `GET /api/v1/uploads/{id}` returns
   `{"id", "status", "file_id", "upload_length", "upload_offset"}`
   for the completion poll; the tus checksum extension is optional
   (SHA-256 per chunk) and the server verifies end-to-end integrity
@@ -114,10 +114,10 @@ assembled server and the frontend matches it:
   mint → upload → `complete` test now runs (un-skipped at assembly).
 - **N11 — RESOLVED (UI round, 2026-12-09; backend landed in batch 1,
   commit `c64a190c`).** Video category. The frontend assumes the
-  music-endpoint shape: `GET /v1/files?category=video` returns
+  music-endpoint shape: `GET /api/v1/nodes?category=video` returns
   `FileItem` rows with `category: "video"` (and `duration_secs` when
   known); video playback is native `<video controls>` over
-  `GET /v1/files/{id}/content?variant=original` (Range-capable, FR-F4),
+  `GET /api/v1/files/{id}/content?variant=original` (Range-capable, FR-F4),
   with a `canPlayType` probe and a download fallback (FR-D5 pattern).
   The backend now has the `Video` category (`media.rs`,
   `?category=video` listing, migration 0020 widening the CHECK), so
@@ -176,7 +176,7 @@ assembled server and the frontend matches it:
 - C1: all UI numbers are named constants in `src/constants.rs`.
 - C2: no hardcoded UI strings (locale files only); error text is
   mapped from stable server codes to `error.*` keys.
-- C3: API base is relative (`/v1`, same origin); no hosts, ports or
+- C3: API base is relative (`/api/v1`, same origin); no hosts, ports or
   secrets anywhere. Auth is the session cookie only; share tokens
   appear only in URL paths.
 - C4: `src/constants.rs` is the frontend's single defaults module;

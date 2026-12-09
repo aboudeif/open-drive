@@ -48,9 +48,9 @@ test('search finds by content and ranks name matches first', async ({ page }) =>
   await expect
     .poll(
       async () => {
-        const res = await page.request.get('/v1/search?q=alpha');
-        const body = (await res.json()) as { items: Array<{ name: string }> };
-        return body.items.some((item) => item.name === 'zebra-notes.txt');
+        const res = await page.request.get('/api/v1/search?q=alpha');
+        const body = (await res.json()) as { data: Array<{ name: string }> };
+        return body.data.some((item) => item.name === 'zebra-notes.txt');
       },
       { timeout: 60_000 },
     )

@@ -7,14 +7,17 @@ use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{ApiError, login, register, use_session};
+use crate::api::{ApiError, apply_server_preferences, login, register, use_session};
 use crate::constants::PASSWORD_MAX_CHARS;
-use crate::i18n::tr;
+use crate::i18n::{tr, use_locale};
+use crate::theme::use_theme;
 
 /// Login page.
 #[component]
 pub fn LoginPage() -> impl IntoView {
     let session = use_session();
+    let locale = use_locale();
+    let theme = use_theme();
     let navigate = use_navigate();
     let email: RwSignal<String> = RwSignal::new(String::new());
     let password: RwSignal<String> = RwSignal::new(String::new());
@@ -27,6 +30,7 @@ pub fn LoginPage() -> impl IntoView {
             error.set(Some(ApiError {
                 status: 0,
                 code: "validation_failed".to_string(),
+                request_id: None,
             }));
             return;
         }
@@ -38,6 +42,9 @@ pub fn LoginPage() -> impl IntoView {
         spawn_local(async move {
             match login(&email_value, &password_value).await {
                 Ok(user) => {
+                    // The typed profile carries the server locale/theme
+                    // (STARTUP-LOAD, decision D-05).
+                    apply_server_preferences(locale, theme, &user);
                     session.set(Some(user));
                     navigate("/files", Default::default());
                 }
@@ -79,7 +86,7 @@ pub fn LoginPage() -> impl IntoView {
             </p>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
         </main>
@@ -90,6 +97,8 @@ pub fn LoginPage() -> impl IntoView {
 #[component]
 pub fn RegisterPage() -> impl IntoView {
     let session = use_session();
+    let locale = use_locale();
+    let theme = use_theme();
     let navigate = use_navigate();
     let email: RwSignal<String> = RwSignal::new(String::new());
     let display_name: RwSignal<String> = RwSignal::new(String::new());
@@ -104,6 +113,7 @@ pub fn RegisterPage() -> impl IntoView {
             error.set(Some(ApiError {
                 status: 0,
                 code: "validation_failed".to_string(),
+                request_id: None,
             }));
             return;
         }
@@ -115,6 +125,9 @@ pub fn RegisterPage() -> impl IntoView {
         spawn_local(async move {
             match register(&email_value, &password_value, &display_name_value).await {
                 Ok(user) => {
+                    // The typed profile carries the server locale/theme
+                    // (STARTUP-LOAD, decision D-05).
+                    apply_server_preferences(locale, theme, &user);
                     session.set(Some(user));
                     navigate("/files", Default::default());
                 }
@@ -167,7 +180,7 @@ pub fn RegisterPage() -> impl IntoView {
             </p>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
         </main>

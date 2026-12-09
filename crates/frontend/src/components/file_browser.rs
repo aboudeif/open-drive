@@ -9,8 +9,10 @@
 //! thumbnail, videos a tile with a play overlay, other files a type
 //! icon. File controls are icon buttons, hidden until the tile/row is
 //! hovered or keyboard-focused within (point 2). Breadcrumbs are kept
-//! locally: the server has no ancestor endpoint yet (NEED N2), so a
-//! fresh page load starts at the root.
+//! locally for instant navigation and healed from the server path
+//! (`GET /api/v1/nodes/{id}/path`, Phase 1 item 1.6) after each
+//! navigation, so a stale local trail (e.g. after a page refresh
+//! mid-tree) is corrected; a fresh page load starts at the root.
 //!
 //! Ownership note: row handlers each own a `Copy` `Callback<()>` handle
 //! wrapping their own clone of the row's item, so no `move` closure
@@ -23,7 +25,8 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    ApiError, FileItem, add_favorite, create_folder, list_favorites, list_files, remove_favorite,
+    ApiError, FileItem, add_favorite, create_folder, get_node_path, list_favorites, list_files,
+    remove_favorite,
 };
 use crate::components::comments::CommentsPanel;
 use crate::components::dialogs::{
@@ -138,16 +141,32 @@ pub fn FileBrowser(
 
     // `Callback` (Copy, `Send + Sync`) so the `Show` children closures
     // that own the load-more button stay `Fn`: each handler owns a
-    // `Copy` handle, not the loader itself.
+    // `Copy` handle, not the loader itself. The sort control maps onto
+    // the server `sort`/`order` params (Phase 1 item 1.5); the
+    // client-side `Effect` above stays as a stable tiebreak for items
+    // already loaded.
     let load_page: Callback<(Option<String>, bool)> =
         Callback::new(move |(token, reset): (Option<String>, bool)| {
             let parent = parent_id.get();
+            let (sort_key, sort_order) = match sort.get().as_str() {
+                "name" => (Some("name"), Some("asc")),
+                "size" => (Some("size"), Some("desc")),
+                _ => (Some("updated_at"), Some("desc")),
+            };
             loading.set(true);
             spawn_local(async move {
                 let result = if favorites {
                     list_favorites(token.as_deref()).await
                 } else {
-                    list_files(parent.as_deref(), category_filter, trash, token.as_deref()).await
+                    list_files(
+                        parent.as_deref(),
+                        category_filter,
+                        trash,
+                        token.as_deref(),
+                        sort_key,
+                        sort_order,
+                    )
+                    .await
                 };
                 match result {
                     Ok(list) => {
@@ -173,9 +192,25 @@ pub fn FileBrowser(
     let reload: Callback<()> = Callback::new(move |_| load_page.run((None, true)));
 
     let open_folder = move |folder: FileItem| {
+        let folder_id = folder.id.clone();
         breadcrumbs.update(|crumbs| crumbs.push((folder.id.clone(), folder.name.clone())));
         parent_id.set(Some(folder.id));
         load_page.run((None, true));
+        // Heal the locally built crumbs from the server path
+        // (`GET /api/v1/nodes/{id}/path`): the first segment is the
+        // root folder itself (named `Drive`), which the root button
+        // already covers, so it is dropped. A failed fetch leaves the
+        // local crumbs in place.
+        spawn_local(async move {
+            if let Ok(segments) = get_node_path(&folder_id).await {
+                let crumbs: Vec<(String, String)> = segments
+                    .into_iter()
+                    .skip(1)
+                    .map(|segment| (segment.id, segment.name))
+                    .collect();
+                breadcrumbs.set(crumbs);
+            }
+        });
     };
     let go_crumb: Callback<usize> = Callback::new(move |position: usize| {
         let parent = {
@@ -403,7 +438,7 @@ pub fn FileBrowser(
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
 
@@ -624,8 +659,10 @@ fn ItemActions(
 ) -> impl IntoView {
     let is_folder = item.is_folder();
     let favorite_mode = use_context::<FavoriteMode>().is_some_and(|mode| mode.0);
-    let download_href = item.content_url("original");
-    let compressed_href = item.content_url("compressed");
+    // Save-as links use the download endpoint (always an attachment);
+    // inline preview/playback elsewhere keeps `content_url`.
+    let download_href = item.download_url("original");
+    let compressed_href = item.download_url("compressed");
     let has_compressed = item
         .compression
         .as_ref()

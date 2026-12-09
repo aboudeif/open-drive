@@ -30,7 +30,7 @@ export async function registerViaApi(
 ): Promise<TestUser> {
   const email = uniqueEmail(prefix);
   const password = TEST_PASSWORD;
-  const response = await request.post('/v1/auth/register', {
+  const response = await request.post('/api/v1/auth/register', {
     headers: await csrfHeaders(request),
     data: { email, password, display_name: 'E2E User' },
   });
@@ -48,7 +48,7 @@ export async function loginViaApi(
   request: APIRequestContext,
   user: TestUser,
 ): Promise<void> {
-  const response = await request.post('/v1/auth/login', {
+  const response = await request.post('/api/v1/auth/login', {
     headers: await csrfHeaders(request),
     data: { email: user.email, password: user.password },
   });
@@ -85,15 +85,15 @@ export async function uploadViaApi(
   content: Buffer,
   mimeType = 'text/plain',
 ): Promise<UploadedFile> {
-  const response = await request.post('/v1/files', {
+  const response = await request.post('/api/v1/files', {
     headers: await csrfHeaders(request),
     multipart: {
       file: { name, mimeType, buffer: content },
     },
   });
   expect(response.ok(), `upload failed: ${response.status()} ${await response.text()}`).toBeTruthy();
-  const body = (await response.json()) as { id: string; name: string };
-  return { id: body.id, name: body.name };
+  const body = (await response.json()) as { data: { id: string; name: string } };
+  return { id: body.data.id, name: body.data.name };
 }
 
 /** Create a share link via the API. Returns the token and the link id. */
@@ -103,13 +103,13 @@ export async function createShareViaApi(
   role = 'viewer',
   extra: Record<string, unknown> = {},
 ): Promise<{ token: string; id: string }> {
-  const response = await request.post('/v1/shares', {
+  const response = await request.post('/api/v1/shares', {
     headers: await csrfHeaders(request),
     data: { file_id: fileId, role, hide_download: false, ...extra },
   });
   expect(response.ok(), `share failed: ${response.status()} ${await response.text()}`).toBeTruthy();
-  const body = (await response.json()) as { token: string; id: string };
-  return { token: body.token, id: body.id };
+  const body = (await response.json()) as { data: { token: string; id: string } };
+  return { token: body.data.token, id: body.data.id };
 }
 
 /** List the current user's files via the API (first page). */
@@ -118,10 +118,12 @@ export async function listFilesViaApi(
   category?: string,
 ): Promise<Array<{ id: string; name: string; category?: string }>> {
   const query = category ? `?category=${encodeURIComponent(category)}` : '';
-  const response = await request.get(`/v1/files${query}`);
+  const response = await request.get(`/api/v1/nodes${query}`);
   expect(response.ok()).toBeTruthy();
-  const body = (await response.json()) as { items: Array<{ id: string; name: string; category?: string }> };
-  return body.items;
+  const body = (await response.json()) as {
+    data: Array<{ id: string; name: string; category?: string }>;
+  };
+  return body.data;
 }
 
 /** A 1x1 transparent PNG (valid image bytes for the gallery). */

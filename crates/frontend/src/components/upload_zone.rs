@@ -43,8 +43,9 @@ pub struct UploadEntry {
     pub progress: Option<f64>,
     /// Locale key of the status line, or `None` while uploading.
     pub status_key: Option<String>,
-    /// Locale key of the failure, when failed.
-    pub error_key: Option<String>,
+    /// Rendered failure message, when failed (already localized;
+    /// the server request id is appended when present).
+    pub error_message: Option<String>,
     /// Whether the upload finished successfully.
     pub done: bool,
     /// The browser-owned file handle is retained for a user-initiated retry
@@ -105,7 +106,7 @@ fn enqueue_upload(
             name: name.clone(),
             progress: None,
             status_key: Some("upload.uploading".to_string()),
-            error_key: None,
+            error_message: None,
             done: false,
             file: file.clone(),
             parent_id: parent_id.clone(),
@@ -146,7 +147,7 @@ fn enqueue_upload(
                     if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
                         entry.progress = Some(1.0);
                         entry.status_key = Some("upload.complete".to_string());
-                        entry.error_key = None;
+                        entry.error_message = None;
                         entry.done = true;
                     }
                 });
@@ -157,7 +158,7 @@ fn enqueue_upload(
                     if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
                         entry.progress = None;
                         entry.status_key = Some("upload.failed".to_string());
-                        entry.error_key = Some(err.locale_key());
+                        entry.error_message = Some(err.message());
                         entry.done = false;
                     }
                 });
@@ -285,7 +286,7 @@ pub fn UploadsPanel() -> impl IntoView {
             .entries
             .get_untracked()
             .into_iter()
-            .find(|entry| entry.id == id && entry.error_key.is_some());
+            .find(|entry| entry.id == id && entry.error_message.is_some());
         if let Some(entry) = failed {
             // Replace the failed row with a fresh transport attempt. The file
             // handle, original folder and refresh callback remain unchanged.
@@ -309,12 +310,12 @@ pub fn UploadsPanel() -> impl IntoView {
                                 .entries
                                 .get()
                                 .iter()
-                                .any(|entry| !entry.done && entry.error_key.is_none());
+                                .any(|entry| !entry.done && entry.error_message.is_none());
                             let has_failure = store
                                 .entries
                                 .get()
                                 .iter()
-                                .any(|entry| entry.error_key.is_some());
+                                .any(|entry| entry.error_message.is_some());
                             if any_active {
                                 tr("upload.uploading")
                             } else if has_failure {
@@ -382,7 +383,7 @@ fn UploadRow(
         .clone()
         .map(|key| tr(&key))
         .unwrap_or_default();
-    let error_text = entry.error_key.clone().map(|key| tr(&key));
+    let error_text = entry.error_message.clone();
     let has_error = error_text.is_some();
     let error_text = error_text.unwrap_or_default();
     let is_finished = entry.done || has_error;

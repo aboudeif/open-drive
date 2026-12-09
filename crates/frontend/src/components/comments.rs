@@ -82,6 +82,7 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
             error.set(Some(ApiError {
                 status: 0,
                 code: "validation_failed".to_string(),
+                request_id: None,
             }));
             return;
         }
@@ -150,7 +151,7 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
             </div>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
         </section>
@@ -470,7 +471,7 @@ fn CommentRow(
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
         </div>

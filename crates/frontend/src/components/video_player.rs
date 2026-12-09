@@ -9,7 +9,7 @@
 //! never resets the selected video. The backend `category=video`
 //! filter is added by the parallel backend round (see NEED N11 in
 //! `crates/frontend/README.md`); this component assumes the
-//! music-endpoint shape (`GET /v1/files?category=video` returning
+//! music-endpoint shape (`GET /api/v1/nodes?category=video` returning
 //! `FileItem` rows).
 
 use leptos::prelude::*;

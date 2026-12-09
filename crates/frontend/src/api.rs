@@ -1,4 +1,4 @@
-//! Typed API client for `/v1` (doc 03 §5).
+//! Typed API client for `/api/v1` (Phase 1 item 1.1; doc 12 §4).
 //!
 //! One small fetch wrapper over `web-sys`, with `credentials: include`
 //! so the first-party session cookie is sent (doc 02 FR-A2). The browser
@@ -6,15 +6,32 @@
 //! cookie, and share-preview calls use the share token in the URL path
 //! only, never a secret header.
 //!
+//! Every JSON response arrives in the `{data, meta}` envelope (doc 10
+//! §6.2): paginated bodies unwrap into `data` (items/rows/threads) with
+//! the pagination keys in `meta` (`next_page_token`, `page_size`).
+//! Errors arrive as `{error: {code, message, details, request_id}}`
+//! (doc 10 §6.3); validation failures are HTTP 422 with the field
+//! detail in `error.details.detail`. The `request_id` is carried on
+//! [`ApiError`] and shown wherever the UI renders an error, so a
+//! user-visible failure can be correlated with the server logs.
+//!
 //! Error handling maps the server's stable error `code` to a locale key
 //! (`error.<code>`); raw server messages are never rendered to the user
 //! (NFR-C2, NFR-S6). Unknown codes fall back to `error.generic`.
 //!
-//! Endpoint shapes are the doc 03 §5 contract. Where doc 03 §5 does not
-//! define a shape the assumed shape is marked ASSUMED and listed as a
-//! NEED in `crates/frontend/README.md`. Every DTO field has a serde
-//! default so an extra/missing server field degrades instead of failing
-//! the whole parse.
+//! Endpoint shapes are the doc 10 §7 contract as implemented under
+//! `/api/v1`. Where doc 10 does not define a shape the assumed shape is
+//! marked ASSUMED and listed as a NEED in `crates/frontend/README.md`.
+//! Every DTO field has a serde default so an extra/missing server field
+//! degrades instead of failing the whole parse.
+//!
+//! Legacy profile handoff (Phase 1 Batches 2–4): the auth endpoints
+//! (`/auth/session`, `/auth/login`, `/auth/register`) still return the
+//! legacy `UserProfile` with the opaque `settings` blob — only `/me`
+//! is typed. [`login`], [`register`] and [`load_session`] therefore
+//! fetch `/me` after the auth call and return the typed profile; the
+//! blob is never read anywhere in this client (no locale, theme or
+//! compression value is ever taken from it).
 
 use std::collections::HashMap;
 
@@ -29,7 +46,8 @@ use crate::constants::{
     THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX,
 };
 use crate::format::date_to_epoch_ms;
-use crate::i18n::Locale;
+use crate::i18n::{Locale, tr, tr_params};
+use crate::theme::Theme;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -37,12 +55,17 @@ use crate::i18n::Locale;
 
 /// A failed API call: HTTP status + the server's stable error code.
 /// The code (not any message) is what the UI maps to locale text.
+/// `request_id` is the server's correlation id for the failed request
+/// (`{error.request_id}` / `X-Request-Id`); the UI shows it alongside
+/// the error text so a failure can be matched to the server logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError {
     /// HTTP status code (0 = the request never reached the server).
     pub status: u16,
     /// Stable error code, e.g. `unauthorized`, `not_found`, `conflict`.
     pub code: String,
+    /// Server correlation id, when the response carried one.
+    pub request_id: Option<String>,
 }
 
 impl ApiError {
@@ -66,6 +89,17 @@ impl ApiError {
         }
     }
 
+    /// Localised error text for rendering, with the server's request
+    /// id appended when one was returned (`error.request_id`). Call
+    /// inside a component (it reads the locale from context).
+    pub fn message(&self) -> String {
+        let base = tr(&self.locale_key());
+        match &self.request_id {
+            Some(id) => format!("{base} {}", tr_params("error.request_id", &[("id", id)])),
+            None => base,
+        }
+    }
+
     fn from_status(status: u16) -> Self {
         let code = match status {
             401 => "unauthorized",
@@ -80,6 +114,7 @@ impl ApiError {
         Self {
             status,
             code: code.to_string(),
+            request_id: None,
         }
     }
 
@@ -87,6 +122,7 @@ impl ApiError {
         Self {
             status: 0,
             code: "network_error".to_string(),
+            request_id: None,
         }
     }
 }
@@ -137,7 +173,30 @@ where
     Ok(value.unwrap_or(0))
 }
 
-/// One file or folder row, as returned by `GET /v1/files`.
+/// The actions the caller may take on a node (Phase 1 item 1.4).
+/// All eight flags arrive on every node DTO; a trashed node only
+/// allows restore / permanent delete.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct Capabilities {
+    pub can_download: bool,
+    pub can_rename: bool,
+    pub can_move: bool,
+    pub can_delete: bool,
+    pub can_share: bool,
+    pub can_favorite: bool,
+    pub can_restore: bool,
+    pub can_comment: bool,
+}
+
+/// One file or folder row, as returned by `GET /api/v1/nodes`.
+/// The node DTO (Phase 1 item 1.4): `kind` discriminates, `mime_type`
+/// is the single canonical MIME type, `thumbnail_url` is the relative
+/// thumbnail reference (the API base is prepended here),
+/// `is_favorite` is enriched on listings, `capabilities` gates the
+/// row actions. The legacy `detected_mime` / `extension_mime` fields
+/// are still sent by the server and kept only as a fallback for
+/// [`FileItem::mime`] when `mime_type` is absent.
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(default)]
 pub struct FileItem {
@@ -149,7 +208,9 @@ pub struct FileItem {
     pub folder_id: Option<String>,
     pub detected_mime: Option<String>,
     pub extension_mime: Option<String>,
-    /// `image` | `audio` | `other` (doc 02 FR-D2).
+    /// Canonical MIME type (detected, else extension).
+    pub mime_type: Option<String>,
+    /// `image` | `audio` | `video` | `other` (doc 02 FR-D2).
     pub category: Option<String>,
     pub mime_mismatch: bool,
     /// Size of the current version. The server sends `number|null`
@@ -174,6 +235,22 @@ pub struct FileItem {
     pub track_no: Option<u32>,
     pub date_taken: Option<i64>,
     pub has_gps: bool,
+    /// BLAKE3 hash of the current version's blob, when one exists.
+    pub checksum: Option<String>,
+    /// Hash algorithm of `checksum` (`blake3` when a checksum is set).
+    pub checksum_algorithm: Option<String>,
+    /// Relative thumbnail reference (`files/{id}/thumbnail?size=256`),
+    /// images only; the API base is prepended by
+    /// [`FileItem::thumbnail_url`].
+    pub thumbnail_url: Option<String>,
+    /// Whether the signed-in user has favorited this file (enriched
+    /// on listings; `false` for a plain single-row fetch).
+    pub is_favorite: bool,
+    /// The actions the caller may take on this node.
+    pub capabilities: Capabilities,
+    /// Number of live direct children (folders only; `0` for a
+    /// single-row fetch, where the count is not computed).
+    pub child_count: u64,
     pub is_deleted: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -205,10 +282,13 @@ impl FileItem {
         self.category.as_deref() == Some("video")
     }
 
-    /// Effective MIME type for playback / preview decisions.
+    /// Effective MIME type for playback / preview decisions: the
+    /// canonical `mime_type` first, the legacy detected/extension
+    /// fields only as a fallback.
     pub fn mime(&self) -> String {
-        self.detected_mime
+        self.mime_type
             .clone()
+            .or_else(|| self.detected_mime.clone())
             .or_else(|| self.extension_mime.clone())
             .unwrap_or_default()
     }
@@ -221,8 +301,11 @@ impl FileItem {
             .unwrap_or_else(|| self.name.clone())
     }
 
-    /// Download URL. `variant` is `original` (default, FR-F7) or
-    /// `compressed` for the derived copy (ASSUMED query param; NEED N4).
+    /// Inline content URL (preview / playback): no `download` flag, so
+    /// the response stays inline with no `Content-Disposition` header
+    /// (Phase 1 item 1.12). `variant` is `original` (default, FR-F7)
+    /// or `compressed` for the derived copy (ASSUMED query param;
+    /// NEED N4).
     pub fn content_url(&self, variant: &str) -> String {
         format!(
             "{API_BASE}/files/{}/content?variant={}",
@@ -231,9 +314,29 @@ impl FileItem {
         )
     }
 
-    /// Thumbnail URL at the given pixel size (ASSUMED endpoint; NEED N3).
-    /// Grid uses 256 px, the lightbox 1280 px (doc 02 FR-D4).
+    /// Save-as download URL: the `/download` alias always answers
+    /// `Content-Disposition: attachment` (Phase 1 item 1.12), so a
+    /// save-as link never reuses the inline content URL.
+    pub fn download_url(&self, variant: &str) -> String {
+        format!(
+            "{API_BASE}/files/{}/download?variant={}",
+            url_encode(&self.id),
+            url_encode(variant)
+        )
+    }
+
+    /// Thumbnail URL at the given pixel size (doc 02 FR-D4). The
+    /// server sends the grid-size reference (`thumbnail_url`,
+    /// `files/{id}/thumbnail?size=256`) on the DTO itself; it is used
+    /// verbatim (API base prepended) for the grid size, while any
+    /// other size is built from the id — the reference only ever
+    /// carries the grid size.
     pub fn thumbnail_url(&self, size_px: u32) -> String {
+        if size_px == THUMBNAIL_GRID_PX
+            && let Some(reference) = &self.thumbnail_url
+        {
+            return format!("{API_BASE}/{reference}");
+        }
         format!(
             "{API_BASE}/files/{}/thumbnail?size={size_px}",
             url_encode(&self.id)
@@ -317,7 +420,53 @@ impl ShareLink {
     }
 }
 
-/// Public share metadata for `GET /v1/shares/{token}` (doc 03 §5).
+/// One of the caller's own share links (`GET /api/v1/shares`, Phase 1
+/// item 1.8): the share's fields with the token included, plus the
+/// shared item's name and kind. `item_name` is `None` when the shared
+/// file or folder has been permanently deleted since the link was
+/// created. The Manage-links surface that lists these is Phase 4
+/// (doc 09); the typed client exists so the endpoint is adopted, and
+/// the e2e suite covers it through the API.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+#[allow(dead_code)]
+pub struct OwnShareLink {
+    pub id: String,
+    pub token: String,
+    pub file_id: Option<String>,
+    pub folder_id: Option<String>,
+    pub item_name: Option<String>,
+    pub item_kind: String,
+    pub role: String,
+    pub has_password: bool,
+    pub expires_at: Option<i64>,
+    pub download_limit: Option<u32>,
+    pub download_count: u64,
+    pub hide_download: bool,
+    pub label: Option<String>,
+    pub created_at: i64,
+}
+
+impl OwnShareLink {
+    /// Public URL of the share page, relative to the same origin.
+    /// Unused until the Phase 4 Manage-links surface lists these.
+    #[allow(dead_code)]
+    pub fn public_url(&self) -> String {
+        format!("/s/{}", url_encode(&self.token))
+    }
+}
+
+/// One breadcrumb segment (`GET /api/v1/nodes/{id}/path`, Phase 1 item
+/// 1.6): root folder first, the node itself last.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct PathSegment {
+    pub id: String,
+    pub name: String,
+    /// `file` or `folder`.
+    pub kind: String,
+}
+/// Public share metadata for `GET /api/v1/shares/{token}` (doc 03 §5).
 /// The server shape is `ShareView`: the password flag is
 /// `has_password`, the shared target arrives as `item` (a minimal
 /// `{id, kind, name, detected_mime, category}` view, which parses into
@@ -419,17 +568,6 @@ struct ServerCommentThread {
     replies: Vec<ServerCommentView>,
 }
 
-/// The server's comment page (`GET /v1/files/{id}/comments`):
-/// threads, the caller's unread count before this read advanced their
-/// marker, and the cursor for the next page.
-#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
-#[serde(default)]
-struct ServerCommentsPage {
-    threads: Vec<ServerCommentThread>,
-    unread_count: i64,
-    next_page_token: Option<String>,
-}
-
 /// One activity event (doc 02 FR-L1/L3). `key` + `params` are the
 /// server-side template key and parameters (Nextcloud rich-subject
 /// pattern); the UI never renders a raw stored payload. The server
@@ -468,7 +606,13 @@ pub struct SearchResult {
     pub score: Option<f64>,
 }
 
-/// The signed-in user's profile + settings (doc 02 FR-C1/FR-C6).
+/// The signed-in user's typed profile (`GET /api/v1/me`, Phase 1
+/// item 1.2): locale/theme/compression preset as typed fields — no
+/// opaque `settings` blob. The legacy auth endpoints still return the
+/// blob (see the module docs); [`login`], [`register`] and
+/// [`load_session`] fetch `/me` after the auth call, so the profile
+/// the app holds is always this typed shape and nothing ever reads
+/// the blob.
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(default)]
 pub struct UserProfile {
@@ -477,89 +621,148 @@ pub struct UserProfile {
     pub display_name: Option<String>,
     pub role: String,
     pub quota_bytes: Option<u64>,
-    pub quota_used_bytes: u64,
-    pub version_storage_bytes: u64,
+    /// BCP 47 language code (`en`, `ar`, …) — server-side, follows
+    /// the user within a deployment (decision D-05).
+    pub locale: Option<String>,
+    /// `light` / `dark` / `system` — server-side (decision D-05).
+    pub theme: Option<String>,
     pub compression_preset: Option<String>,
-    pub jpeg_quality: Option<u8>,
-    pub png_level: Option<u8>,
-    pub strip_metadata: Option<bool>,
-    /// Legacy only: the `keep_original` setting was removed in Phase 1
-    /// (the original is always kept). The field stays so a legacy blob
-    /// still deserialises, but nothing reads it and nothing sends it.
-    pub keep_original: Option<bool>,
-    pub language: Option<String>,
-    /// The nested `settings` object the server returns (`users.settings`
-    /// JSON). The per-format keys (`jpeg_quality`, `png_level`,
-    /// `strip_metadata`, `language`) live here; the flat fields above
-    /// are forward-compat only and stay `None` for now — read through
-    /// `setting_u8` / `setting_bool`.
-    pub settings: Option<serde_json::Value>,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
-impl UserProfile {
-    /// Read a numeric setting out of the nested `settings` object.
-    pub fn setting_u8(&self, key: &str) -> Option<u8> {
-        self.settings
-            .as_ref()?
-            .get(key)?
-            .as_u64()
-            .map(|value| value as u8)
-    }
-
-    /// Read a boolean setting out of the nested `settings` object.
-    pub fn setting_bool(&self, key: &str) -> Option<bool> {
-        self.settings.as_ref()?.get(key)?.as_bool()
-    }
-}
-
-/// The `{"user": ...}` envelope the auth/user endpoints return
-/// (`GET /v1/users/me`, `POST /v1/auth/login`, `POST /v1/auth/register`,
-/// `PATCH /v1/users/me`).
+/// The `{"user": ...}` envelope the typed profile endpoints return
+/// (`GET /api/v1/me`, `PATCH /api/v1/me`).
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(default)]
 struct UserResponse {
     user: UserProfile,
 }
 
-/// Settings patch for `PATCH /v1/users/me`. Only set fields are sent.
-/// (`keep_original` is deliberately absent: the setting was removed in
-/// Phase 1 — the original is always kept — so the page never sends it.)
+/// The auth endpoints' response body (`POST /api/v1/auth/login`,
+/// `POST /api/v1/auth/register`): the legacy profile plus the API
+/// JWT. Only the profile's identity is read here — [`login`] and
+/// [`register`] immediately fetch `/me` for the typed profile (see
+/// the module docs), so the legacy blob never reaches the app.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+struct AuthResponse {
+    user: UserProfile,
+}
+
+/// Session introspection (`GET /api/v1/auth/session`, Phase 1 item
+/// 1.1): the caller's profile, how they authenticated (`session` /
+/// `api_jwt` / `api_key`) and whether they are an admin.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct SessionInfo {
+    pub user: UserProfile,
+    pub method: String,
+    pub is_admin: bool,
+}
+
+/// Typed account settings (`GET/PATCH /api/v1/settings`, Phase 1 item
+/// 1.2): locale, theme and compression preset, stored server-side per
+/// user (decision D-05).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct UserSettings {
+    pub locale: String,
+    pub theme: String,
+    pub compression_preset: String,
+}
+
+/// Settings patch for `PATCH /api/v1/settings`. Only set fields are
+/// sent. (`keep_original` is deliberately absent: the setting was
+/// removed in Phase 1 — the original is always kept — and the typed
+/// endpoints reject it with 422.)
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(default)]
 pub struct SettingsPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub compression_preset: Option<String>,
+}
+
+/// The `GET /api/v1/settings` envelope: the settings nested under
+/// `"settings"` (inside the `{data, …}` envelope).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+struct SettingsResponse {
+    settings: UserSettings,
+}
+
+/// Typed compression settings (`GET/PUT /api/v1/settings/compression`,
+/// Phase 1 item 1.2): the effective preset + per-format values.
+/// Compression applies to future uploads only
+/// (`future_uploads_only: true`, decision D-11).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct CompressionSettings {
+    pub preset: String,
+    pub jpeg_quality: u8,
+    pub png_level: u8,
+    pub strip_metadata: bool,
+    pub future_uploads_only: bool,
+}
+
+/// Compression patch for `PUT /api/v1/settings/compression`. Any
+/// subset may be sent; omitted fields keep their stored value.
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(default)]
+pub struct CompressionPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jpeg_quality: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub png_level: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_metadata: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
 }
 
-/// Quota summary (doc 02 FR-V4: current versions vs version storage).
-/// The server sends `used_bytes` for current-version usage and
-/// `versions_bytes` for older-version storage; `GET /v1/users/me/quota`
-/// wraps this in `{"quota": ...}` (see [`QuotaResponse`]).
+/// The `GET/PUT /api/v1/settings/compression` envelope: the
+/// compression settings nested under `"compression"` (inside the
+/// `{data, …}` envelope).
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(default)]
-pub struct QuotaInfo {
-    pub quota_bytes: Option<u64>,
+struct CompressionResponse {
+    compression: CompressionSettings,
+}
+
+/// Used-only storage usage (`GET /api/v1/storage/usage`, Phase 1 item
+/// 1.3): live aggregates, no quota, no total, no plan. `used_bytes`
+/// and the per-category sums count current versions only;
+/// `versions_bytes` counts older versions.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct StorageUsage {
     pub used_bytes: u64,
-    #[serde(rename = "versions_bytes")]
-    pub version_storage_bytes: u64,
+    pub versions_bytes: u64,
+    pub by_category: StorageByCategory,
+    pub calculated_at: i64,
 }
 
-/// The `GET /v1/users/me/quota` envelope: the quota summary nested
-/// under `"quota"`.
+/// Current-version bytes by file category (`image` / `video` /
+/// `audio` / `other`).
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(default)]
-struct QuotaResponse {
-    quota: QuotaInfo,
+pub struct StorageByCategory {
+    pub image: u64,
+    pub video: u64,
+    pub audio: u64,
+    pub other: u64,
+}
+
+/// The `GET /api/v1/storage/usage` envelope: the usage nested under
+/// `"storage"` (inside the `{data, …}` envelope).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+struct StorageResponse {
+    storage: StorageUsage,
 }
 
 // ---------------------------------------------------------------------------
@@ -591,14 +794,136 @@ pub async fn sleep_ms(ms: u64) {
     let _ = JsFuture::from(promise).await;
 }
 
+/// The `{data, meta}` success envelope (doc 10 §6.2). `meta` is kept
+/// as a JSON value: paginated calls read `next_page_token` (and, for
+/// the comment list, `threads`/`unread_count`) out of it.
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
-struct ErrorBody {
-    code: Option<String>,
-    error: Option<String>,
-    message: Option<String>,
+struct Envelope {
+    data: serde_json::Value,
+    meta: serde_json::Value,
 }
 
+/// The `{error: {code, message, details, request_id}}` error envelope
+/// (doc 10 §6.3). `details` carries `{"detail": <message_key>}` for
+/// `validation_failed` only.
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct ErrorEnvelope {
+    error: ErrorDetail,
+}
+
+/// One error body, enveloped or flat (the flat `{"code","message"}`
+/// shape is the legacy `/v1` body, kept as a fallback only).
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct ErrorDetail {
+    code: Option<String>,
+    message: Option<String>,
+    #[allow(dead_code)]
+    details: Option<serde_json::Value>,
+    request_id: Option<String>,
+}
+
+/// Parse an error body into an [`ApiError`]; falls back to the status.
+/// The enveloped shape is tried first; a flat legacy body second.
+fn error_from_response(status: u16, body: &str) -> ApiError {
+    if let Ok(parsed) = serde_json::from_str::<ErrorEnvelope>(body)
+        && let Some(code) = parsed.error.code
+    {
+        return ApiError {
+            status,
+            code: code.trim().to_string(),
+            request_id: parsed.error.request_id,
+        };
+    }
+    if let Ok(parsed) = serde_json::from_str::<ErrorDetail>(body)
+        && let Some(code) = parsed.code
+    {
+        return ApiError {
+            status,
+            code: code.trim().to_string(),
+            request_id: parsed.request_id,
+        };
+    }
+    ApiError::from_status(status)
+}
+
+/// Parse a success body as the `{data, meta}` envelope and return
+/// `(data, meta)`. A body without a `data` key is not a valid
+/// `/api/v1` success response.
+fn parse_envelope(text: &str) -> Result<(serde_json::Value, serde_json::Value), ApiError> {
+    let parsed: Envelope = serde_json::from_str(text).map_err(|_| ApiError {
+        status: 0,
+        code: "generic".to_string(),
+        request_id: None,
+    })?;
+    if parsed.data.is_null() && !text.contains("\"data\"") {
+        return Err(ApiError {
+            status: 0,
+            code: "generic".to_string(),
+            request_id: None,
+        });
+    }
+    Ok((parsed.data, parsed.meta))
+}
+
+/// JSON request with a JSON response body. The response is unwrapped
+/// from the `{data, meta}` envelope; `data` is deserialized as `T`.
+pub async fn fetch_json<T: for<'de> Deserialize<'de>>(
+    method: &str,
+    url: &str,
+    json_body: Option<&str>,
+) -> Result<T, ApiError> {
+    let body = json_body.map(wasm_bindgen::JsValue::from_str);
+    let (status, text) = fetch_raw(method, url, body, Some("application/json")).await?;
+    if !(200..300).contains(&status) {
+        return Err(error_from_response(status, &text));
+    }
+    let (data, _) = parse_envelope(&text)?;
+    serde_json::from_value(data).map_err(|_| ApiError {
+        status,
+        code: "generic".to_string(),
+        request_id: None,
+    })
+}
+
+/// JSON request with a paginated response body. The items come from
+/// `data`; the cursor for the next page from `meta.next_page_token`.
+pub async fn fetch_page<T: for<'de> Deserialize<'de>>(
+    method: &str,
+    url: &str,
+    json_body: Option<&str>,
+) -> Result<ListResponse<T>, ApiError> {
+    let body = json_body.map(wasm_bindgen::JsValue::from_str);
+    let (status, text) = fetch_raw(method, url, body, Some("application/json")).await?;
+    if !(200..300).contains(&status) {
+        return Err(error_from_response(status, &text));
+    }
+    let (data, meta) = parse_envelope(&text)?;
+    let items = serde_json::from_value(data).map_err(|_| ApiError {
+        status,
+        code: "generic".to_string(),
+        request_id: None,
+    })?;
+    Ok(ListResponse {
+        items,
+        next_page_token: meta
+            .get("next_page_token")
+            .and_then(|token| token.as_str())
+            .map(str::to_string),
+    })
+}
+
+/// JSON request with no response body expected (204 / empty 200).
+pub async fn fetch_empty(method: &str, url: &str, json_body: Option<&str>) -> Result<(), ApiError> {
+    let body = json_body.map(wasm_bindgen::JsValue::from_str);
+    let (status, text) = fetch_raw(method, url, body, Some("application/json")).await?;
+    if !(200..300).contains(&status) {
+        return Err(error_from_response(status, &text));
+    }
+    Ok(())
+}
 /// Read the CSRF token from `document.cookie` (Phase 1, item 1.9).
 /// `None` when the cookie is absent — anonymous, or a session created
 /// before CSRF landed (the next authenticated GET mints the cookie, so
@@ -667,46 +992,6 @@ async fn fetch_raw(
     Ok((status, text_value.as_string().unwrap_or_default()))
 }
 
-/// Parse an error body into an [`ApiError`]; falls back to the status.
-fn error_from_response(status: u16, body: &str) -> ApiError {
-    if let Ok(parsed) = serde_json::from_str::<ErrorBody>(body)
-        && let Some(code) = parsed.code.or(parsed.error).or(parsed.message)
-    {
-        return ApiError {
-            status,
-            code: code.trim().to_string(),
-        };
-    }
-    ApiError::from_status(status)
-}
-
-/// JSON request with a JSON response body.
-pub async fn fetch_json<T: for<'de> Deserialize<'de>>(
-    method: &str,
-    url: &str,
-    json_body: Option<&str>,
-) -> Result<T, ApiError> {
-    let body = json_body.map(wasm_bindgen::JsValue::from_str);
-    let (status, text) = fetch_raw(method, url, body, Some("application/json")).await?;
-    if !(200..300).contains(&status) {
-        return Err(error_from_response(status, &text));
-    }
-    serde_json::from_str(&text).map_err(|_| ApiError {
-        status,
-        code: "generic".to_string(),
-    })
-}
-
-/// JSON request with no response body expected (204 / empty 200).
-pub async fn fetch_empty(method: &str, url: &str, json_body: Option<&str>) -> Result<(), ApiError> {
-    let body = json_body.map(wasm_bindgen::JsValue::from_str);
-    let (status, text) = fetch_raw(method, url, body, Some("application/json")).await?;
-    if !(200..300).contains(&status) {
-        return Err(error_from_response(status, &text));
-    }
-    Ok(())
-}
-
 /// Raw `Response` (status + headers + text) for tus, which reads the
 /// `Upload-Offset` / `Location` headers instead of a JSON body.
 /// State-changing requests carry the CSRF token from [`csrf_token`]
@@ -773,14 +1058,18 @@ pub async fn response_text(response: &Response) -> String {
 // Files and folders (doc 03 §5)
 // ---------------------------------------------------------------------------
 
-/// List files in a folder, optionally filtered by category, with cursor
-/// pagination (doc 02 FR-F8). `trash` lists the trash view (ASSUMED
-/// `trash=true` param; NEED N2).
+/// List nodes in a folder, optionally filtered by category, with
+/// cursor pagination (doc 02 FR-F8) and server-side sort (Phase 1 item
+/// 1.5: `sort` is `created_at` / `updated_at` / `name` / `size`,
+/// `order` is `asc` / `desc`). `trash` lists the trash view
+/// (`GET /api/v1/trash`) instead of the live list.
 pub async fn list_files(
     parent_id: Option<&str>,
     category: Option<&str>,
     trash: bool,
     page_token: Option<&str>,
+    sort: Option<&str>,
+    order: Option<&str>,
 ) -> Result<ListResponse<FileItem>, ApiError> {
     let mut pairs: Vec<(String, String)> =
         vec![("page_size".to_string(), PAGE_SIZE_DEFAULT.to_string())];
@@ -790,8 +1079,11 @@ pub async fn list_files(
     if let Some(category) = category {
         pairs.push(("category".to_string(), category.to_string()));
     }
-    if trash {
-        pairs.push(("trash".to_string(), "true".to_string()));
+    if let Some(sort) = sort {
+        pairs.push(("sort".to_string(), sort.to_string()));
+    }
+    if let Some(order) = order {
+        pairs.push(("order".to_string(), order.to_string()));
     }
     if let Some(token) = page_token {
         pairs.push(("page_token".to_string(), token.to_string()));
@@ -801,10 +1093,12 @@ pub async fn list_files(
         .map(|(key, value)| format!("{}={}", url_encode(key), url_encode(value)))
         .collect::<Vec<String>>()
         .join("&");
-    fetch_json::<ListResponse<FileItem>>("GET", &format!("{API_BASE}/files?{query}"), None).await
+    let path = if trash { "trash" } else { "nodes" };
+    fetch_page::<FileItem>("GET", &format!("{API_BASE}/{path}?{query}"), None).await
 }
 
 /// Cursor-paginated live files marked favorite by the signed-in user.
+/// Server order is newest favorite first (`favorited_at` desc).
 pub async fn list_favorites(page_token: Option<&str>) -> Result<ListResponse<FileItem>, ApiError> {
     let query = match page_token {
         Some(token) => format!(
@@ -813,8 +1107,7 @@ pub async fn list_favorites(page_token: Option<&str>) -> Result<ListResponse<Fil
         ),
         None => format!("page_size={PAGE_SIZE_DEFAULT}"),
     };
-    fetch_json::<ListResponse<FileItem>>("GET", &format!("{API_BASE}/favorites?{query}"), None)
-        .await
+    fetch_page::<FileItem>("GET", &format!("{API_BASE}/favorites?{query}"), None).await
 }
 
 /// Mark a file as favorite. The server operation is idempotent.
@@ -837,65 +1130,107 @@ pub async fn remove_favorite(file_id: &str) -> Result<(), ApiError> {
     .await
 }
 
-/// Fetch one file's metadata.
+/// Fetch one node's metadata.
 pub async fn get_file(id: &str) -> Result<FileItem, ApiError> {
-    fetch_json::<FileItem>("GET", &format!("{API_BASE}/files/{}", url_encode(id)), None).await
+    fetch_json::<FileItem>("GET", &format!("{API_BASE}/nodes/{}", url_encode(id)), None).await
 }
 
-/// Create a folder (doc 03 §5: `POST /v1/files` with a folder mime type;
-/// ASSUMED mime value; NEED N2).
+/// Create a folder (`POST /api/v1/folders`, Phase 1 item 1.1): a
+/// dedicated route, no longer the folder MIME payload on the upload
+/// route. `parent_id` is omitted for the root folder.
 pub async fn create_folder(name: &str, parent_id: Option<&str>) -> Result<FileItem, ApiError> {
     let body = serde_json::json!({
+        "kind": "folder",
         "name": name,
         "parent_id": parent_id,
-        "mimeType": "application/vnd.open-drive.folder",
     });
     fetch_json::<FileItem>(
         "POST",
-        &format!("{API_BASE}/files"),
+        &format!("{API_BASE}/folders"),
         Some(&body.to_string()),
     )
     .await
 }
 
-/// Rename / move a file or folder (doc 02 FR-F5: `base_version` for
-/// optimistic concurrency; a stale base returns 409).
+/// Rename a file or folder (doc 02 FR-F5: `base_version` for
+/// optimistic concurrency; a stale base returns 409). Moving is a
+/// separate operation now — see [`move_node`].
 pub async fn update_file(
     id: &str,
     name: Option<&str>,
-    parent_id: Option<&str>,
     base_version: u64,
 ) -> Result<FileItem, ApiError> {
     let body = serde_json::json!({
         "name": name,
-        "parent_id": parent_id,
         "base_version": base_version,
     });
     fetch_json::<FileItem>(
         "PATCH",
-        &format!("{API_BASE}/files/{}", url_encode(id)),
+        &format!("{API_BASE}/nodes/{}", url_encode(id)),
         Some(&body.to_string()),
     )
     .await
 }
 
-/// Move a file or folder to trash (`permanent=true` permanently deletes;
-/// doc 02 FR-F6).
-pub async fn delete_file(id: &str, permanent: bool) -> Result<(), ApiError> {
-    let suffix = if permanent { "?permanent=true" } else { "" };
-    fetch_empty(
-        "DELETE",
-        &format!("{API_BASE}/files/{}{suffix}", url_encode(id)),
+/// Move a file or folder to another folder (`POST /api/v1/nodes/{id}/move`,
+/// Phase 1 item 1.6). `parent_id` is `None` for the root folder — the
+/// key is always sent (`null` = root), because the endpoint rejects a
+/// missing key. `base_version` is the optimistic-concurrency guard.
+pub async fn move_node(
+    id: &str,
+    parent_id: Option<&str>,
+    base_version: u64,
+) -> Result<FileItem, ApiError> {
+    let body = serde_json::json!({
+        "parent_id": parent_id,
+        "base_version": base_version,
+    });
+    fetch_json::<FileItem>(
+        "POST",
+        &format!("{API_BASE}/nodes/{}/move", url_encode(id)),
+        Some(&body.to_string()),
+    )
+    .await
+}
+
+/// Breadcrumb path for a file or folder (`GET /api/v1/nodes/{id}/path`,
+/// Phase 1 item 1.6): the root folder first, the node itself last.
+pub async fn get_node_path(id: &str) -> Result<Vec<PathSegment>, ApiError> {
+    fetch_json::<Vec<PathSegment>>(
+        "GET",
+        &format!("{API_BASE}/nodes/{}/path", url_encode(id)),
         None,
     )
     .await
 }
 
-/// Restore a trashed file (ASSUMED endpoint; NEED N2).
+/// Move a file or folder to trash (`permanent=true` permanently deletes
+/// it through the trash route; doc 02 FR-F6). The permanent form only
+/// accepts already-trashed items (the 30-day retention gate answers
+/// 409 otherwise).
+pub async fn delete_file(id: &str, permanent: bool) -> Result<(), ApiError> {
+    if permanent {
+        fetch_empty(
+            "DELETE",
+            &format!("{API_BASE}/trash/{}", url_encode(id)),
+            None,
+        )
+        .await
+    } else {
+        fetch_empty(
+            "DELETE",
+            &format!("{API_BASE}/nodes/{}", url_encode(id)),
+            None,
+        )
+        .await
+    }
+}
+
+/// Restore a trashed file (`POST /api/v1/trash/{id}/restore`).
 pub async fn restore_file(id: &str) -> Result<FileItem, ApiError> {
     fetch_json::<FileItem>(
         "POST",
-        &format!("{API_BASE}/files/{}/restore", url_encode(id)),
+        &format!("{API_BASE}/trash/{}/restore", url_encode(id)),
         None,
     )
     .await
@@ -903,7 +1238,7 @@ pub async fn restore_file(id: &str) -> Result<FileItem, ApiError> {
 
 /// List a file's versions (doc 03 §5).
 pub async fn list_versions(id: &str) -> Result<ListResponse<FileVersion>, ApiError> {
-    fetch_json::<ListResponse<FileVersion>>(
+    fetch_page::<FileVersion>(
         "GET",
         &format!("{API_BASE}/files/{}/versions", url_encode(id)),
         None,
@@ -926,7 +1261,8 @@ pub async fn restore_version(id: &str, version_id: &str) -> Result<FileItem, Api
 }
 
 /// Small-file multipart upload (doc 02 FR-F2 (a)). The file bytes travel
-/// as `FormData`; no `Content-Type` is set by hand (boundary).
+/// as `FormData`; no `Content-Type` is set by hand (boundary). The
+/// created file arrives in the `{data, …}` envelope.
 pub async fn upload_small(
     parent_id: Option<&str>,
     file: &web_sys::File,
@@ -943,9 +1279,11 @@ pub async fn upload_small(
     if !(200..300).contains(&status) {
         return Err(error_from_response(status, &text));
     }
-    serde_json::from_str(&text).map_err(|_| ApiError {
+    let (data, _) = parse_envelope(&text)?;
+    serde_json::from_value(data).map_err(|_| ApiError {
         status,
         code: "generic".to_string(),
+        request_id: None,
     })
 }
 
@@ -958,18 +1296,37 @@ pub async fn create_share(request: &ShareCreateRequest) -> Result<ShareLink, Api
     let body = serde_json::to_string(request).map_err(|_| ApiError {
         status: 0,
         code: "generic".to_string(),
+        request_id: None,
     })?;
     fetch_json::<ShareLink>("POST", &format!("{API_BASE}/shares"), Some(&body)).await
 }
 
 /// List a file's share links (ASSUMED endpoint; NEED N5).
 pub async fn list_shares(file_id: &str) -> Result<ListResponse<ShareLink>, ApiError> {
-    fetch_json::<ListResponse<ShareLink>>(
+    fetch_page::<ShareLink>(
         "GET",
         &format!("{API_BASE}/files/{}/shares", url_encode(file_id)),
         None,
     )
     .await
+}
+
+/// List the caller's own share links (`GET /api/v1/shares`, Phase 1
+/// item 1.8), newest first by default. See [`OwnShareLink`]: the
+/// Manage-links surface is Phase 4, so this is currently unused by
+/// any view.
+#[allow(dead_code)]
+pub async fn list_own_shares(
+    page_token: Option<&str>,
+) -> Result<ListResponse<OwnShareLink>, ApiError> {
+    let query = match page_token {
+        Some(token) => format!(
+            "page_size={PAGE_SIZE_DEFAULT}&page_token={}",
+            url_encode(token)
+        ),
+        None => format!("page_size={PAGE_SIZE_DEFAULT}"),
+    };
+    fetch_page::<OwnShareLink>("GET", &format!("{API_BASE}/shares?{query}"), None).await
 }
 
 /// Revoke a share link (doc 03 §5).
@@ -1026,9 +1383,11 @@ pub async fn upload_to_share(
     if !(200..300).contains(&status) {
         return Err(error_from_response(status, &text));
     }
-    serde_json::from_str(&text).map_err(|_| ApiError {
+    let (data, _) = parse_envelope(&text)?;
+    serde_json::from_value(data).map_err(|_| ApiError {
         status,
         code: "generic".to_string(),
+        request_id: None,
     })
 }
 
@@ -1037,18 +1396,20 @@ pub async fn upload_to_share(
 // ---------------------------------------------------------------------------
 
 /// Fetch a file's comment threads (one level; doc 02 FR-M1). The
-/// server returns `{threads, unread_count, next_page_token}`; threads
-/// are flattened here into [`CommentsResponse::comments`] — each
-/// top-level comment followed by its replies, with the replies'
-/// `parent_comment_id` set to the thread comment's id. The server does
-/// not send `last_read_comment_id` (it advances the read marker on
-/// list instead), so it stays `None`.
+/// server returns the threads as the enveloped `data` array (the
+/// envelope unwraps the comment page's `threads` key — see
+/// `crates/server/src/routes/envelope.rs`); threads are flattened
+/// here into [`CommentsResponse::comments`] — each top-level comment
+/// followed by its replies, with the replies' `parent_comment_id`
+/// set to the thread comment's id. The server does not send
+/// `last_read_comment_id` (it advances the read marker on list
+/// instead), so it stays `None`.
 pub async fn list_comments(file_id: &str) -> Result<CommentsResponse, ApiError> {
     // `include_deleted=true`: deleted top-level comments must come
     // back as tombstones (FR-M4) — without it the server omits them
     // and a just-deleted comment vanishes instead of rendering the
     // "Comment deleted" tombstone.
-    let page = fetch_json::<ServerCommentsPage>(
+    let threads = fetch_json::<Vec<ServerCommentThread>>(
         "GET",
         &format!(
             "{API_BASE}/files/{}/comments?include_deleted=true",
@@ -1058,7 +1419,7 @@ pub async fn list_comments(file_id: &str) -> Result<CommentsResponse, ApiError> 
     )
     .await?;
     let mut comments = Vec::new();
-    for thread in page.threads {
+    for thread in threads {
         let top_id = thread.comment.id.clone();
         comments.push(Comment::from(thread.comment));
         for reply in thread.replies {
@@ -1151,19 +1512,35 @@ pub async fn mark_comments_read(file_id: &str, last_read_comment_id: &str) -> Re
     .await
 }
 
-/// The server's per-file timeline page (`GET /v1/files/{id}/activity`):
-/// rows arrive under `rows`, not `items`.
-#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
-#[serde(default)]
-struct ServerTimelinePage {
-    rows: Vec<ActivityEvent>,
-    next_page_token: Option<String>,
+/// Per-file timeline (doc 02 FR-L1/L5), cursor-paginated. The server
+/// returns `{rows, days, next_page_token}`; the rows arrive as the
+/// enveloped `data` and the cursor from `meta.next_page_token`, so
+/// the result maps onto the shared [`ListResponse`] shape here.
+pub async fn list_file_activity(
+    file_id: &str,
+    page_token: Option<&str>,
+) -> Result<ListResponse<ActivityEvent>, ApiError> {
+    let query = match page_token {
+        Some(token) => format!(
+            "?page_size={PAGE_SIZE_DEFAULT}&page_token={}",
+            url_encode(token)
+        ),
+        None => format!("?page_size={PAGE_SIZE_DEFAULT}"),
+    };
+    fetch_page::<ActivityEvent>(
+        "GET",
+        &format!("{API_BASE}/files/{}/activity{query}", url_encode(file_id)),
+        None,
+    )
+    .await
 }
 
 /// One row of the server's comprehensive log (`LogRowView`,
-/// `GET /v1/activity`): the event type arrives as `action`, template
-/// parameters as `details`, and there is no `day` — the caller derives
-/// it from `occurred_at_ms`.
+/// `GET /api/v1/activity`): the event type arrives as `action`,
+/// template parameters as `details`, and there is no `day` — the
+/// caller derives it from `occurred_at_ms`. The same shape is
+/// returned by `GET /api/v1/activity/{id}` (see
+/// [`get_activity_event`]).
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(default)]
 struct ServerLogRow {
@@ -1211,43 +1588,22 @@ impl ServerLogRow {
     }
 }
 
-/// The server's comprehensive-log page (`GET /v1/activity`): rows
-/// arrive under `rows`, not `items`.
-#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
-#[serde(default)]
-struct ServerLogPage {
-    rows: Vec<ServerLogRow>,
-    next_page_token: Option<String>,
-}
-
 // ---------------------------------------------------------------------------
 // Activity (doc 03 §5)
 // ---------------------------------------------------------------------------
 
-/// Per-file timeline (doc 02 FR-L1/L5), cursor-paginated. The server
-/// returns `{rows, days, next_page_token}`; rows are mapped onto the
-/// shared [`ListResponse`] shape here.
-pub async fn list_file_activity(
-    file_id: &str,
-    page_token: Option<&str>,
-) -> Result<ListResponse<ActivityEvent>, ApiError> {
-    let query = match page_token {
-        Some(token) => format!(
-            "?page_size={PAGE_SIZE_DEFAULT}&page_token={}",
-            url_encode(token)
-        ),
-        None => format!("?page_size={PAGE_SIZE_DEFAULT}"),
-    };
-    let page = fetch_json::<ServerTimelinePage>(
+/// One activity event (`GET /api/v1/activity/{id}`, Phase 1 item 1.7):
+/// the same `LogRowView` shape as the log list, mapped onto the
+/// shared [`ActivityEvent`]. Non-admin callers see only their own
+/// rows; any other id is `not_found`.
+pub async fn get_activity_event(id: &str) -> Result<ActivityEvent, ApiError> {
+    let row = fetch_json::<ServerLogRow>(
         "GET",
-        &format!("{API_BASE}/files/{}/activity{query}", url_encode(file_id)),
+        &format!("{API_BASE}/activity/{}", url_encode(id)),
         None,
     )
     .await?;
-    Ok(ListResponse {
-        items: page.rows,
-        next_page_token: page.next_page_token,
-    })
+    Ok(row.into_event())
 }
 
 /// Comprehensive log with filters (doc 02 FR-L6). `category` is one of
@@ -1295,10 +1651,10 @@ pub async fn list_activity(
         .collect::<Vec<String>>()
         .join("&");
     let page =
-        fetch_json::<ServerLogPage>("GET", &format!("{API_BASE}/activity?{query}"), None).await?;
+        fetch_page::<ServerLogRow>("GET", &format!("{API_BASE}/activity?{query}"), None).await?;
     Ok(ListResponse {
         items: page
-            .rows
+            .items
             .into_iter()
             .map(ServerLogRow::into_event)
             .collect(),
@@ -1328,20 +1684,17 @@ pub async fn search(
         .map(|(key, value)| format!("{}={}", url_encode(key), url_encode(value)))
         .collect::<Vec<String>>()
         .join("&");
-    fetch_json::<ListResponse<SearchResult>>(
-        "GET",
-        &format!("{API_BASE}/search?{query_string}"),
-        None,
-    )
-    .await
+    fetch_page::<SearchResult>("GET", &format!("{API_BASE}/search?{query_string}"), None).await
 }
 
 // ---------------------------------------------------------------------------
 // Auth + users (doc 03 §5)
 // ---------------------------------------------------------------------------
 
-/// Register with email + password (doc 02 FR-A1). The server returns
-/// `{"user": ...}`; the inner profile is returned.
+/// Register with email + password (doc 02 FR-A1). The auth endpoint
+/// returns the legacy profile (opaque `settings` blob); the typed
+/// profile is fetched from `/me` afterwards (see the module docs)
+/// and returned.
 pub async fn register(
     email: &str,
     password: &str,
@@ -1352,27 +1705,27 @@ pub async fn register(
         "password": password,
         "display_name": display_name,
     });
-    let response = fetch_json::<UserResponse>(
+    fetch_json::<AuthResponse>(
         "POST",
         &format!("{API_BASE}/auth/register"),
         Some(&body.to_string()),
     )
     .await?;
-    Ok(response.user)
+    get_me().await
 }
 
 /// Log in (doc 02 FR-A1). The session is a cookie; nothing is stored in
-/// JS (doc 02 FR-A2). The server returns `{"user": ...}`; the inner
-/// profile is returned.
+/// JS (doc 02 FR-A2). Like [`register`], the legacy auth response is
+/// followed by a `/me` fetch for the typed profile.
 pub async fn login(email: &str, password: &str) -> Result<UserProfile, ApiError> {
     let body = serde_json::json!({ "email": email, "password": password });
-    let response = fetch_json::<UserResponse>(
+    fetch_json::<AuthResponse>(
         "POST",
         &format!("{API_BASE}/auth/login"),
         Some(&body.to_string()),
     )
     .await?;
-    Ok(response.user)
+    get_me().await
 }
 
 /// Log out; the session is revoked server-side (doc 02 FR-A3).
@@ -1391,32 +1744,137 @@ pub async fn change_password(current: &str, new: &str) -> Result<(), ApiError> {
     .await
 }
 
-/// The signed-in user; 401 when anonymous. Used as the session check.
-/// The server returns `{"user": ...}`; the inner profile is returned.
+/// Session introspection (`GET /api/v1/auth/session`, Phase 1 item
+/// 1.1): the caller, how they authenticated, and whether they are an
+/// admin. 401 with no (or an invalid) credential. The profile inside
+/// is the legacy shape (opaque blob) — callers that need typed
+/// locale/theme use [`get_me`] afterwards (see [`load_session`]).
+pub async fn get_session() -> Result<SessionInfo, ApiError> {
+    fetch_json::<SessionInfo>("GET", &format!("{API_BASE}/auth/session"), None).await
+}
+
+/// The signed-in user (typed profile); 401 when anonymous. Used as
+/// the session check.
 pub async fn get_me() -> Result<UserProfile, ApiError> {
-    let response = fetch_json::<UserResponse>("GET", &format!("{API_BASE}/users/me"), None).await?;
+    let response = fetch_json::<UserResponse>("GET", &format!("{API_BASE}/me"), None).await?;
     Ok(response.user)
 }
 
-/// Save settings (compression preset + per-format settings + language;
-/// doc 02 FR-C1/FR-C6, NFR-I2). The server returns `{"user": ...}`;
-/// the inner profile is returned.
-pub async fn update_me(patch: &SettingsPatch) -> Result<UserProfile, ApiError> {
+/// Session check for the app shell: validate the session
+/// (`GET /api/v1/auth/session`), then fetch the typed profile from
+/// `/me` (the session response still carries the legacy profile with
+/// the opaque blob — see the module docs).
+pub async fn load_session() -> Result<UserProfile, ApiError> {
+    get_session().await?;
+    get_me().await
+}
+
+/// Apply the server locale/theme from a typed profile to the app
+/// (STARTUP-LOAD, Phase 1 item 1.2 / decision D-05): the server values
+/// are the source of truth and overwrite the localStorage fallback
+/// the app started with (the `set_*` calls persist them locally too).
+/// Absent values leave the local choice alone. The signals are
+/// passed in (captured at the component root) because a spawned
+/// future has no reactive context to call `use_locale`/`use_theme`
+/// from. Wasm only: on a host build there is no document to apply to.
+#[cfg(target_arch = "wasm32")]
+pub fn apply_server_preferences(
+    locale_signal: RwSignal<Locale>,
+    theme_signal: RwSignal<Theme>,
+    user: &UserProfile,
+) {
+    if let Some(locale) = user.locale.as_deref() {
+        crate::i18n::set_locale(locale_signal, crate::i18n::Locale::from_code(locale));
+    }
+    if let Some(theme) = user.theme.as_deref() {
+        crate::theme::set_theme(theme_signal, crate::theme::Theme::from_str(theme));
+    }
+}
+
+/// No-op on non-wasm targets (host clippy / tests have no document).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn apply_server_preferences(
+    _locale_signal: RwSignal<Locale>,
+    _theme_signal: RwSignal<Theme>,
+    _user: &UserProfile,
+) {
+}
+
+/// Typed account settings (`GET /api/v1/settings`, Phase 1 item 1.2).
+pub async fn get_settings() -> Result<UserSettings, ApiError> {
+    let response =
+        fetch_json::<SettingsResponse>("GET", &format!("{API_BASE}/settings"), None).await?;
+    Ok(response.settings)
+}
+
+/// Save typed account settings (`PATCH /api/v1/settings`, Phase 1
+/// item 1.2; doc 02 FR-C1/FR-C6, NFR-I2). Only set fields are sent;
+/// omitted fields keep their stored value.
+pub async fn update_settings(patch: &SettingsPatch) -> Result<UserSettings, ApiError> {
     let body = serde_json::to_string(patch).map_err(|_| ApiError {
         status: 0,
         code: "generic".to_string(),
+        request_id: None,
     })?;
     let response =
-        fetch_json::<UserResponse>("PATCH", &format!("{API_BASE}/users/me"), Some(&body)).await?;
-    Ok(response.user)
+        fetch_json::<SettingsResponse>("PATCH", &format!("{API_BASE}/settings"), Some(&body))
+            .await?;
+    Ok(response.settings)
 }
 
-/// Quota summary (doc 02 FR-V4). The server returns
-/// `{"quota": {...}}`; the inner summary is returned.
-pub async fn get_quota() -> Result<QuotaInfo, ApiError> {
+/// Persist a locale/theme change to the server (typed settings),
+/// best-effort: the server is the source of truth (decision D-05), so
+/// a change made outside the Settings save flow (header quick
+/// toggles, settings-page pickers) must reach the server or the next
+/// startup-load would overwrite it with the stored value. Failures
+/// are swallowed — the local choice still applies immediately, and
+/// the next startup-load re-syncs from the server.
+pub fn persist_preferences(locale: Option<Locale>, theme: Option<Theme>) {
+    let patch = SettingsPatch {
+        locale: locale.map(|locale| locale.code().to_string()),
+        theme: theme.map(|theme| theme.server_value().to_string()),
+        compression_preset: None,
+    };
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = update_settings(&patch).await;
+    });
+}
+
+/// Typed compression settings (`GET /api/v1/settings/compression`,
+/// Phase 1 item 1.2).
+pub async fn get_compression_settings() -> Result<CompressionSettings, ApiError> {
     let response =
-        fetch_json::<QuotaResponse>("GET", &format!("{API_BASE}/users/me/quota"), None).await?;
-    Ok(response.quota)
+        fetch_json::<CompressionResponse>("GET", &format!("{API_BASE}/settings/compression"), None)
+            .await?;
+    Ok(response.compression)
+}
+
+/// Save typed compression settings (`PUT /api/v1/settings/compression`,
+/// Phase 1 item 1.2). Any subset may be sent; omitted fields keep
+/// their stored value and the full resolved settings are returned.
+pub async fn update_compression_settings(
+    patch: &CompressionPatch,
+) -> Result<CompressionSettings, ApiError> {
+    let body = serde_json::to_string(patch).map_err(|_| ApiError {
+        status: 0,
+        code: "generic".to_string(),
+        request_id: None,
+    })?;
+    let response = fetch_json::<CompressionResponse>(
+        "PUT",
+        &format!("{API_BASE}/settings/compression"),
+        Some(&body),
+    )
+    .await?;
+    Ok(response.compression)
+}
+
+/// Used-only storage usage (`GET /api/v1/storage/usage`, Phase 1 item
+/// 1.3; doc 02 FR-V4). No quota, no total, no plan.
+pub async fn get_storage_usage() -> Result<StorageUsage, ApiError> {
+    let response =
+        fetch_json::<StorageResponse>("GET", &format!("{API_BASE}/storage/usage"), None).await?;
+    Ok(response.storage)
 }
 
 /// Render one activity event from its template key + params (doc 02

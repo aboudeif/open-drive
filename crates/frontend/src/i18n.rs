@@ -172,6 +172,7 @@ pub fn t(key: &str, locale: Locale) -> String {
             "activity.file.unfavorited" => {
                 Some("{actor} removed {file} from favorites".to_string())
             }
+            "error.request_id" => Some("Request ID: {id}".to_string()),
             _ => None,
         })
         .unwrap_or_else(|| key.to_string())

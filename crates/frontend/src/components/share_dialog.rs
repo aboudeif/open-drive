@@ -178,7 +178,7 @@ pub fn ShareDialog(file: FileItem, #[prop(into)] on_close: Callback<()>) -> impl
                 </button>
                 <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                     <p class="error" role="alert">
-                        {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                        {move || error.get().map(|err| err.message()).unwrap_or_default()}
                     </p>
                 </Show>
                 <Show when=move || created_link.get().is_some() fallback=|| view! { <></> }>

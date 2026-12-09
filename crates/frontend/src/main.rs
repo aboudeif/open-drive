@@ -5,8 +5,9 @@
 //! `/videos`, `/activity`, `/settings`, `/login`, `/register`,
 //! `/s/{token}` share preview. Search is a box embedded on every
 //! files page, not a route. The authenticated shell fetches the
-//! session once (`GET /v1/users/me`) and redirects anonymous users to
-//! `/login`; share preview and auth pages render without the shell.
+//! session once (`GET /api/v1/auth/session` + `GET /api/v1/me`) and
+//! redirects anonymous users to `/login`; share preview and auth
+//! pages render without the shell.
 
 mod api;
 mod components;
@@ -23,12 +24,12 @@ use leptos_router::hooks::use_navigate;
 use leptos_router::path;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{get_me, provide_session};
+use crate::api::{apply_server_preferences, load_session, provide_session};
 use crate::components::music_player::{PersistentMusicPlayer, provide_audio_player};
 use crate::components::nav::Nav;
 use crate::components::upload_zone::{UploadsPanel, provide_uploads};
-use crate::i18n::{provide_locale, tr};
-use crate::theme::provide_theme;
+use crate::i18n::{provide_locale, tr, use_locale};
+use crate::theme::{provide_theme, use_theme};
 use pages::activity_page::ActivityPage;
 use pages::auth::{LoginPage, RegisterPage};
 use pages::files::{FavoritesPage, FilesPage, TrashPage};
@@ -39,15 +40,23 @@ use pages::share_preview::SharePreviewPage;
 use pages::videos::VideosPage;
 
 /// Authenticated shell: nav + outlet. Anonymous users are sent to
-/// `/login` (the session check is `GET /v1/users/me`; a 401 means
-/// anonymous — the UI never invents auth state).
+/// `/login` (the session check is `load_session` — session
+/// introspection, then the typed profile from `/me`; a 401 means
+/// anonymous — the UI never invents auth state). The typed profile
+/// also carries the server locale/theme, which overwrite the
+/// localStorage fallback here (STARTUP-LOAD, decision D-05).
 #[component]
 fn Shell() -> impl IntoView {
     let session = crate::api::use_session();
+    let locale = use_locale();
+    let theme = use_theme();
     let navigate = use_navigate();
     spawn_local(async move {
-        match get_me().await {
-            Ok(user) => session.set(Some(user)),
+        match load_session().await {
+            Ok(user) => {
+                apply_server_preferences(locale, theme, &user);
+                session.set(Some(user));
+            }
             Err(err) if err.code == "unauthorized" => {
                 navigate("/login", Default::default());
             }

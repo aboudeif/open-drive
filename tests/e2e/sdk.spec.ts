@@ -21,7 +21,7 @@ import { csrfHeaders } from './helpers/api';
 //   the union of allow-lists is empty, so nothing is reflected).
 // - the live mint → upload → `complete` flow (the test below), which
 //   needs register / API-key / mint, the tus path, and the
-//   `GET /v1/uploads/{id}` status endpoint — all landed at assembly.
+//   `GET /api/v1/uploads/{id}` status endpoint — all landed at assembly.
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const demoHtml = readFileSync(join(repoRoot, 'sdk', 'demo.html'), 'utf-8');
@@ -109,7 +109,7 @@ test('cors: a non-allow-listed origin gets no cors headers', async ({ request })
 // The live mint → upload → `complete` flow (AC26). Un-skipped at
 // assembly (2026-12-08): all prerequisites landed — Stream 2's
 // register / API-key / mint endpoints, Stream 3's tus path, and the
-// `GET /v1/uploads/{id}` status endpoint (gap G-1) — and the tus
+// `GET /api/v1/uploads/{id}` status endpoint (gap G-1) — and the tus
 // routes accept a minted upload JWT as their credential (see
 // `crates/server/src/routes/tus.rs`, `resolve_tus_caller`).
 test('sdk end-to-end: mint token, upload via sdk, complete fires with file id', async ({
@@ -118,35 +118,35 @@ test('sdk end-to-end: mint token, upload via sdk, complete fires with file id', 
 }) => {
   // 1. Register a user (the session cookie lands in this `request`
   //    context) and create a scoped API key with it.
-  const register = await request.post('/v1/auth/register', {
+  const register = await request.post('/api/v1/auth/register', {
     data: { email: 'sdk-test@example.com', password: 'correct horse battery staple' },
   });
   expect(register.ok()).toBeTruthy();
 
-  const keyResponse = await request.post('/v1/api-keys', {
+  const keyResponse = await request.post('/api/v1/api-keys', {
     headers: await csrfHeaders(request),
     data: { name: 'sdk-e2e', scopes: ['uploads:create'] },
   });
   expect(keyResponse.ok()).toBeTruthy();
-  const { api_key: createdKey } = await keyResponse.json();
+  const { data: { api_key: createdKey } } = await keyResponse.json();
   expect(createdKey.key).toBeTruthy();
 
   // A folder to bind the token to (minting requires a folder id).
-  const folderResponse = await request.post('/v1/files', {
+  const folderResponse = await request.post('/api/v1/folders', {
     headers: await csrfHeaders(request),
     data: { kind: 'folder', name: 'sdk-target' },
   });
   expect(folderResponse.ok()).toBeTruthy();
-  const folder = await folderResponse.json();
+  const { data: folder } = await folderResponse.json();
   expect(folder.id).toBeTruthy();
 
   // 2. Mint a short-lived upload JWT from the API key.
-  const mint = await request.post('/v1/tokens/upload', {
+  const mint = await request.post('/api/v1/tokens/upload', {
     headers: { 'X-API-Key': createdKey.key },
     data: { folder_id: folder.id, operations: ['upload'] },
   });
   expect(mint.ok()).toBeTruthy();
-  const { token } = await mint.json();
+  const { data: { token } } = await mint.json();
   expect(token).toBeTruthy();
 
   // 3. Drive the demo page: paste the token, attach a file, upload.
@@ -168,8 +168,8 @@ test('sdk end-to-end: mint token, upload via sdk, complete fires with file id', 
   const complete = await page.evaluate(() => window.__openDriveTest.lastComplete);
   expect(complete).not.toBeNull();
   expect(complete.fileId).toBeTruthy();
-  const search = await request.get(`/v1/search?q=${encodeURIComponent('hello.txt')}`);
+  const search = await request.get(`/api/v1/search?q=${encodeURIComponent('hello.txt')}`);
   expect(search.ok()).toBeTruthy();
   const searchBody = await search.json();
-  expect(searchBody.items.some((hit: { name: string }) => hit.name === 'hello.txt')).toBe(true);
+  expect(searchBody.data.some((hit: { name: string }) => hit.name === 'hello.txt')).toBe(true);
 });

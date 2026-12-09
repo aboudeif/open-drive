@@ -17,7 +17,7 @@ use leptos::prelude::*;
 use leptos_router::components::A;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{logout, use_session};
+use crate::api::{logout, persist_preferences, use_session};
 use crate::components::icons::{Icon, Logo};
 use crate::components::search::SearchBox;
 use crate::i18n::{Locale, available_locales, set_locale, tr, use_locale};
@@ -92,12 +92,18 @@ pub fn Nav() -> impl IntoView {
                     </Show>
                     // Quick access: language icon cycles the available
                     // locales; the full picker is in the gear menu.
+                    // The choice is persisted to the server (decision
+                    // D-05) so a reload does not revert it.
                     <button
                         type="button"
                         class="btn btn-icon"
                         data-testid="header-language"
                         aria-label=move || tr("settings.language")
-                        on:click=move |_| set_locale(locale, next_locale(locale.get()))
+                        on:click=move |_| {
+                            let next = next_locale(locale.get());
+                            set_locale(locale, next);
+                            persist_preferences(Some(next), None);
+                        }
                     >
                         <Icon kind="language" />
                     </button>
@@ -114,7 +120,11 @@ pub fn Nav() -> impl IntoView {
                             }
                         }
                         aria-pressed=move || (theme.get() == Theme::Dark).to_string()
-                        on:click=move |_| set_theme(theme, theme.get().toggled())
+                        on:click=move |_| {
+                            let next = theme.get().toggled();
+                            set_theme(theme, next);
+                            persist_preferences(None, Some(next));
+                        }
                     >
                         {move || {
                             if theme.get() == Theme::Dark {
@@ -162,6 +172,7 @@ pub fn Nav() -> impl IntoView {
                                                 data-testid=format!("settings-menu-language-{}", choice.code())
                                                 on:click=move |_| {
                                                     set_locale(locale, choice);
+                                                    persist_preferences(Some(choice), None);
                                                     menu_open.set(false);
                                                 }
                                             >{move || tr(&choice.label_key())}</button>
@@ -175,7 +186,11 @@ pub fn Nav() -> impl IntoView {
                                         class="btn btn-icon-text"
                                         data-testid="settings-menu-theme"
                                         aria-pressed=move || (theme.get() == Theme::Dark).to_string()
-                                        on:click=move |_| set_theme(theme, theme.get().toggled())
+                                        on:click=move |_| {
+                                            let next = theme.get().toggled();
+                                            set_theme(theme, next);
+                                            persist_preferences(None, Some(next));
+                                        }
                                     >
                                         {move || {
                                             if theme.get() == Theme::Dark {
@@ -187,9 +202,9 @@ pub fn Nav() -> impl IntoView {
                                         <span>{move || tr("settings.dark_mode")}</span>
                                     </button>
                                     <div class="appearance-options" role="group" aria-label=move || tr("settings.theme")>
-                                        <button type="button" class:locale-active=move || theme.get() == Theme::Light on:click=move |_| set_theme(theme, Theme::Light)>{move || tr("settings.theme_light")}</button>
-                                        <button type="button" class:locale-active=move || theme.get() == Theme::Dark on:click=move |_| set_theme(theme, Theme::Dark)>{move || tr("settings.theme_dark")}</button>
-                                        <button type="button" class:locale-active=move || theme.get() == Theme::System on:click=move |_| set_theme(theme, Theme::System)>{move || tr("settings.theme_system")}</button>
+                                        <button type="button" class:locale-active=move || theme.get() == Theme::Light on:click=move |_| { set_theme(theme, Theme::Light); persist_preferences(None, Some(Theme::Light)); }>{move || tr("settings.theme_light")}</button>
+                                        <button type="button" class:locale-active=move || theme.get() == Theme::Dark on:click=move |_| { set_theme(theme, Theme::Dark); persist_preferences(None, Some(Theme::Dark)); }>{move || tr("settings.theme_dark")}</button>
+                                        <button type="button" class:locale-active=move || theme.get() == Theme::System on:click=move |_| { set_theme(theme, Theme::System); persist_preferences(None, Some(Theme::System)); }>{move || tr("settings.theme_system")}</button>
                                     </div>
                                 </div>
                                 <div class="settings-menu-section" on:click=close_menu>

@@ -51,7 +51,7 @@ only after the server finishes processing the upload (FR-E2).
 
 ## Token flow (read this before embedding)
 
-1. **Server side (your backend):** call `POST /v1/tokens/upload`
+1. **Server side (your backend):** call `POST /api/v1/tokens/upload`
    with your scoped API key in the `X-API-Key` header. The response is
    a JWT valid for 5–15 minutes (default 10), scoped to one folder and
    one operation set (`operations`, e.g. `["upload"]`).
@@ -66,15 +66,17 @@ only after the server finishes processing the upload (FR-E2).
 ## How uploads work
 
 The SDK uploads with **tus 1.0.0 only**, so every upload is resumable
-by construction: `POST /v1/uploads` (creation) → `PATCH` chunks of
+by construction: `POST /api/v1/uploads` (creation) → `PATCH` chunks of
 1 MiB → `HEAD` to resume after a `409` offset mismatch → poll
-`GET /v1/uploads/{id}` until the status is `completed` (with
+`GET /api/v1/uploads/{id}` until the status is `completed` (with
 `file_id`) or `failed`/`expired`. If the server sends an
 `X-OpenDrive-File-Id` header on the final `PATCH`, the SDK completes
-immediately without polling.
+immediately without polling. JSON responses arrive in the
+`{data, meta}` envelope (Phase 1 item 1.1); the SDK unwraps `data`
+for the status poll.
 
 > Contract note (gap G-1 in `API-COVERAGE.md`): the status endpoint
-> `GET /v1/uploads/{id}` is not in the doc 03 §5 sketch and belongs to
+> `GET /api/v1/uploads/{id}` is not in the doc 03 §5 sketch and belongs to
 > Stream 3 (tus). The SDK polls it; until Stream 3 lands it, the
 > `complete` event cannot fire with a file id.
 

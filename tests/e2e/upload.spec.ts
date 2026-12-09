@@ -35,7 +35,7 @@ test('tus upload resumes after a killed connection (API level)', async ({ reques
 
   const content = Buffer.from('tus-resume-test-content-'.repeat(1000));
   const metadata = `filename ${Buffer.from('tus-resume.txt').toString('base64')}`;
-  const created = await request.post('/v1/uploads', {
+  const created = await request.post('/api/v1/uploads', {
     headers: {
       'Tus-Resumable': '1.0.0',
       'Upload-Length': String(content.length),
@@ -46,7 +46,7 @@ test('tus upload resumes after a killed connection (API level)', async ({ reques
   expect(created.status(), 'tus creation').toBe(201);
   const location = created.headers()['location'] as string;
   expect(location).toBeTruthy();
-  const uploadUrl = location.startsWith('/') ? location : `/v1/uploads/${location.split('/').pop()}`;
+  const uploadUrl = location.startsWith('/') ? location : `/api/v1/uploads/${location.split('/').pop()}`;
 
   // Kill the connection mid-upload: PATCH only the first half.
   const half = Math.floor(content.length / 2);
@@ -91,9 +91,9 @@ test('tus upload resumes after a killed connection (API level)', async ({ reques
   // The promoted file appears in the listing with the right size.
   await expect
     .poll(async () => {
-      const listed = await request.get('/v1/files');
-      const body = (await listed.json()) as { items: Array<{ name: string; size_bytes: number }> };
-      return body.items.find((item) => item.name === 'tus-resume.txt')?.size_bytes;
+      const listed = await request.get('/api/v1/nodes');
+      const body = (await listed.json()) as { data: Array<{ name: string; size_bytes: number }> };
+      return body.data.find((item) => item.name === 'tus-resume.txt')?.size_bytes;
     }, { timeout: 30_000 })
     .toBe(content.length);
 });
@@ -104,7 +104,7 @@ test('tus upload in the UI resumes after an aborted chunk', async ({ page }) => 
   await page.goto('/files');
 
   let aborted = false;
-  await page.route('**/v1/uploads/*', async (route) => {
+  await page.route('**/api/v1/uploads/*', async (route) => {
     const request = route.request();
     if (request.method() === 'PATCH' && !aborted) {
       aborted = true;

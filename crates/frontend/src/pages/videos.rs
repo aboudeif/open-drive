@@ -28,7 +28,7 @@ pub fn VideosPage() -> impl IntoView {
         Callback::new(move |(token, reset): (Option<String>, bool)| {
             loading.set(true);
             spawn_local(async move {
-                match list_files(None, Some("video"), false, token.as_deref()).await {
+                match list_files(None, Some("video"), false, token.as_deref(), None, None).await {
                     Ok(list) => {
                         error.set(None);
                         next_token.set(list.next_page_token);
@@ -60,7 +60,7 @@ pub fn VideosPage() -> impl IntoView {
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
             <VideoPlayer videos=videos />

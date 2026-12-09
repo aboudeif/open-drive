@@ -81,7 +81,7 @@ pub fn SharePreviewPage() -> impl IntoView {
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
             <Show when=move || needs_password.get() fallback=|| view! { <></> }>
@@ -167,7 +167,7 @@ fn ShareContent(share: ShareInfo, token: String, uploaded: RwSignal<bool>) -> im
 /// edit affordance (rename affordance is a link to the file in the app;
 /// the share itself never grants listing). Preview and download use the
 /// share-scoped content endpoint (`/s/{token}/content`), not the
-/// authenticated `/v1/files/{id}/content` — anonymous visitors have no
+/// authenticated `/api/v1/files/{id}/content` — anonymous visitors have no
 /// session cookie, so the latter would 401.
 #[component]
 fn ShareFileView(
@@ -275,7 +275,7 @@ fn ShareDrop(token: String, uploaded: RwSignal<bool>, session: Option<String>) -
             </label>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
         </div>

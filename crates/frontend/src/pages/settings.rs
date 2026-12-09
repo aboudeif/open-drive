@@ -1,15 +1,21 @@
 //! Settings page: compression preset + per-format settings, language,
-//! quota display, change password (doc 02 FR-C1/FR-C6, NFR-I2).
+//! storage usage, change password (doc 02 FR-C1/FR-C6, NFR-I2).
 //!
 //! Preset select values are the server preset names (`off`, `lossless`,
 //! `balanced`, `maximum`); the sliders mirror the server ranges
-//! (JPEG 60–95, PNG 0–6) and are clamped to them on save.
+//! (JPEG 60–95, PNG 0–6) and are clamped to them on save. Settings
+//! live on the typed endpoints (`GET/PATCH /api/v1/settings`,
+//! `GET/PUT /api/v1/settings/compression`, Phase 1 item 1.2); the
+//! storage section shows used-only usage (`GET /api/v1/storage/usage`,
+//! item 1.3) — there is no quota, no total, no plan.
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    ApiError, SettingsPatch, change_password, get_me, get_quota, update_me, use_session,
+    ApiError, CompressionPatch, SettingsPatch, apply_server_preferences, change_password,
+    get_compression_settings, get_me, get_settings, get_storage_usage, persist_preferences,
+    update_compression_settings, update_settings, use_session,
 };
 use crate::constants::{
     COMPRESSION_PRESET_DEFAULT, COMPRESSION_PRESETS, JPEG_QUALITY_DEFAULT, JPEG_QUALITY_MAX,
@@ -30,8 +36,7 @@ pub fn SettingsPage() -> impl IntoView {
     let jpeg_quality: RwSignal<u8> = RwSignal::new(JPEG_QUALITY_DEFAULT);
     let png_level: RwSignal<u8> = RwSignal::new(PNG_LEVEL_DEFAULT);
     let strip_metadata: RwSignal<bool> = RwSignal::new(STRIP_METADATA_DEFAULT);
-    let quota_used: RwSignal<u64> = RwSignal::new(0);
-    let quota_total: RwSignal<Option<u64>> = RwSignal::new(None);
+    let storage_used: RwSignal<u64> = RwSignal::new(0);
     let version_storage: RwSignal<u64> = RwSignal::new(0);
     let saved: RwSignal<bool> = RwSignal::new(false);
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
@@ -39,56 +44,55 @@ pub fn SettingsPage() -> impl IntoView {
     let new_password: RwSignal<String> = RwSignal::new(String::new());
     let password_changed: RwSignal<bool> = RwSignal::new(false);
 
-    // Load the current profile + quota once.
+    // Load the current profile (session + server locale/theme) and the
+    // typed settings + storage usage once.
     {
         spawn_local(async move {
             if let Ok(me) = get_me().await {
                 session.set(Some(me.clone()));
-                preset.set(
-                    me.compression_preset
-                        .clone()
-                        .unwrap_or_else(|| COMPRESSION_PRESET_DEFAULT.to_string()),
-                );
-                jpeg_quality.set(
-                    me.jpeg_quality
-                        .or_else(|| me.setting_u8("jpeg_quality"))
-                        .unwrap_or(JPEG_QUALITY_DEFAULT),
-                );
-                png_level.set(
-                    me.png_level
-                        .or_else(|| me.setting_u8("png_level"))
-                        .unwrap_or(PNG_LEVEL_DEFAULT),
-                );
-                strip_metadata.set(
-                    me.strip_metadata
-                        .or_else(|| me.setting_bool("strip_metadata"))
-                        .unwrap_or(STRIP_METADATA_DEFAULT),
-                );
+                apply_server_preferences(locale, theme, &me);
             }
-            if let Ok(quota) = get_quota().await {
-                quota_used.set(quota.used_bytes);
-                quota_total.set(quota.quota_bytes);
-                version_storage.set(quota.version_storage_bytes);
+            if let Ok(settings) = get_settings().await {
+                preset.set(settings.compression_preset);
+            }
+            if let Ok(compression) = get_compression_settings().await {
+                jpeg_quality.set(compression.jpeg_quality);
+                png_level.set(compression.png_level);
+                strip_metadata.set(compression.strip_metadata);
+            }
+            if let Ok(usage) = get_storage_usage().await {
+                storage_used.set(usage.used_bytes);
+                version_storage.set(usage.versions_bytes);
             }
         });
     }
 
+    // Save: the preset goes to both typed endpoints (the account
+    // settings carry it, and the compression endpoint resolves the
+    // effective per-format values); locale/theme are re-sent too so a
+    // failed quick-toggle persist is healed here.
     let save = move |_| {
-        let patch = SettingsPatch {
-            compression_preset: Some(preset.get()),
+        let preset_value = preset.get();
+        let settings_patch = SettingsPatch {
+            locale: Some(locale.get().code().to_string()),
+            theme: Some(theme.get().server_value().to_string()),
+            compression_preset: Some(preset_value.clone()),
+        };
+        let compression_patch = CompressionPatch {
+            preset: Some(preset_value),
             jpeg_quality: Some(jpeg_quality.get().clamp(JPEG_QUALITY_MIN, JPEG_QUALITY_MAX)),
             png_level: Some(png_level.get().clamp(PNG_LEVEL_MIN, PNG_LEVEL_MAX)),
             strip_metadata: Some(strip_metadata.get()),
-            language: Some(locale.get().code().to_string()),
-            display_name: None,
         };
         spawn_local(async move {
-            match update_me(&patch).await {
-                Ok(_) => {
+            let settings_result = update_settings(&settings_patch).await;
+            let compression_result = update_compression_settings(&compression_patch).await;
+            match (settings_result, compression_result) {
+                (Ok(_), Ok(_)) => {
                     saved.set(true);
                     error.set(None);
                 }
-                Err(err) => error.set(Some(err)),
+                (Err(err), _) | (_, Err(err)) => error.set(Some(err)),
             }
         });
     };
@@ -100,6 +104,7 @@ pub fn SettingsPage() -> impl IntoView {
             error.set(Some(ApiError {
                 status: 0,
                 code: "validation_failed".to_string(),
+                request_id: None,
             }));
             return;
         }
@@ -226,16 +231,24 @@ pub fn SettingsPage() -> impl IntoView {
                         type="button"
                         class:locale-active=move || locale.get() == choice
                         aria-pressed=move || (locale.get() == choice).to_string()
-                        on:click=move |_| set_locale(locale, choice)
+                        on:click=move |_| {
+                            // Apply locally and persist to the server
+                            // (decision D-05): a reload must not revert
+                            // the choice to the stored value. Failures
+                            // surface in the page error slot via the
+                            // save flow; the local choice still applies.
+                            set_locale(locale, choice);
+                            persist_preferences(Some(choice), None);
+                        }
                     >{move || tr(&choice.label_key())}</button>
                 </For>
             </div>
 
             <h2>{move || tr("settings.theme")}</h2>
             <div class="appearance-options settings-appearance" role="group" aria-label=move || tr("settings.theme")>
-                <button type="button" class:locale-active=move || theme.get() == Theme::Light on:click=move |_| set_theme(theme, Theme::Light)>{move || tr("settings.theme_light")}</button>
-                <button type="button" class:locale-active=move || theme.get() == Theme::Dark on:click=move |_| set_theme(theme, Theme::Dark)>{move || tr("settings.theme_dark")}</button>
-                <button type="button" class:locale-active=move || theme.get() == Theme::System on:click=move |_| set_theme(theme, Theme::System)>{move || tr("settings.theme_system")}</button>
+                <button type="button" class:locale-active=move || theme.get() == Theme::Light on:click=move |_| { set_theme(theme, Theme::Light); persist_preferences(None, Some(Theme::Light)); }>{move || tr("settings.theme_light")}</button>
+                <button type="button" class:locale-active=move || theme.get() == Theme::Dark on:click=move |_| { set_theme(theme, Theme::Dark); persist_preferences(None, Some(Theme::Dark)); }>{move || tr("settings.theme_dark")}</button>
+                <button type="button" class:locale-active=move || theme.get() == Theme::System on:click=move |_| { set_theme(theme, Theme::System); persist_preferences(None, Some(Theme::System)); }>{move || tr("settings.theme_system")}</button>
             </div>
 
             <h2 id="storage">{move || tr("settings.quota")}</h2>
@@ -243,14 +256,8 @@ pub fn SettingsPage() -> impl IntoView {
                 {move || tr_params(
                     "settings.quota_used",
                     &[
-                        ("used", &format_size(quota_used.get())),
-                        (
-                            "total",
-                            &quota_total
-                                .get()
-                                .map(format_size)
-                                .unwrap_or_else(|| tr("settings.quota_unlimited")),
-                        ),
+                        ("used", &format_size(storage_used.get())),
+                        ("total", &tr("settings.quota_unlimited")),
                     ],
                 )}
             </p>
@@ -290,7 +297,7 @@ pub fn SettingsPage() -> impl IntoView {
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
-                    {move || error.get().map(|err| tr(&err.locale_key())).unwrap_or_default()}
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
         </section>

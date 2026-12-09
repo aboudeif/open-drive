@@ -48,6 +48,18 @@ impl Theme {
         }
     }
 
+    /// The value sent to the typed settings endpoint (`PATCH
+    /// /api/v1/settings`): the same `light` / `dark` / `system`
+    /// string the server validates. Ungated: `persist_preferences`
+    /// (in `api.rs`) calls it from non-wasm code too.
+    pub fn server_value(&self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "system",
+        }
+    }
+
     /// The opposite theme (what the toggle switches to).
     pub fn toggled(&self) -> Self {
         match self {

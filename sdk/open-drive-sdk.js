@@ -15,19 +15,19 @@
  *   </script>
  *
  * The SDK wraps the REST + tus 1.0.0 upload endpoints. It takes ONLY the
- * short-lived JWT minted by `POST /v1/tokens/upload` (FR-E4) — never a
+ * short-lived JWT minted by `POST /api/v1/tokens/upload` (FR-E4) — never a
  * full API key. The token lives in a closure for the lifetime of one
  * uploader; it is never written to storage, never put in a URL, and
  * never logged.
  *
  * Upload path (tus-only, so every upload is resumable by construction):
- *   1. `POST /v1/uploads` (creation) → `201` + `Location` header.
+ *   1. `POST /api/v1/uploads` (creation) → `201` + `Location` header.
  *   2. `PATCH` chunks (`Content-Type: application/offset+octet-stream`)
  *      until `Upload-Offset` equals the file size. A `409` offset
  *      mismatch triggers one `HEAD` to learn the server offset, then the
  *      upload resumes from there.
  *   3. The server processes the upload asynchronously (FR-E2), so the
- *      SDK polls `GET /v1/uploads/{id}` until the status is `completed`
+ *      SDK polls `GET /api/v1/uploads/{id}` until the status is `completed`
  *      (with `file_id`) or `failed`/`expired` — or, if the server sends
  *      an `X-OpenDrive-File-Id` header on the final `PATCH`, the SDK
  *      completes immediately without polling. The status endpoint is a
@@ -97,7 +97,7 @@ function base64EncodeUtf8(text) {
 
 /**
  * Extract the upload id from a tus creation `Location` header, which
- * may be an absolute URL or a bare path (`/v1/uploads/<id>`).
+ * may be an absolute URL or a bare path (`/api/v1/uploads/<id>`).
  *
  * @param {string} location
  * @param {string} baseUrl
@@ -129,7 +129,7 @@ class OpenDriveError extends Error {
 /**
  * @typedef {object} UploaderOptions
  * @property {string} token Short-lived upload JWT from
- *   `POST /v1/tokens/upload`. Required. Never an API key.
+ *   `POST /api/v1/tokens/upload`. Required. Never an API key.
  * @property {HTMLElement|string} [target] Drop target element (or
  *   selector) for drag-and-drop, or an `<iframe>` whose hosted uploader
  *   frame the SDK should accept postMessage completion notices from.
@@ -256,7 +256,7 @@ class OpenDriveUploader extends EventTarget {
   /** @private Create the tus upload session; returns its id and URL. */
   async _createUpload(file, name) {
     this._abort = new AbortController();
-    const response = await fetch(`${this._baseUrl}/v1/uploads`, {
+    const response = await fetch(`${this._baseUrl}/api/v1/uploads`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${this._token}`,
@@ -349,7 +349,7 @@ class OpenDriveUploader extends EventTarget {
       if (Date.now() - started > POLL_TIMEOUT_MS) {
         throw new OpenDriveError('upload_timeout', 'upload processing timed out');
       }
-      const response = await fetch(`${this._baseUrl}/v1/uploads/${uploadId}`, {
+      const response = await fetch(`${this._baseUrl}/api/v1/uploads/${uploadId}`, {
         headers: { Authorization: `Bearer ${this._token}` },
         signal: this._abort.signal,
       });
@@ -359,7 +359,10 @@ class OpenDriveUploader extends EventTarget {
       if (!response.ok) {
         throw new OpenDriveError('upload_failed', `upload status failed (${response.status})`);
       }
-      const status = await response.json();
+      // The status body arrives in the `{data, meta}` envelope
+      // (Phase 1 item 1.1); unwrap it, tolerating a bare body.
+      const body = await response.json();
+      const status = body.data ?? body;
       if (status.status === 'completed' && status.file_id) {
         return status.file_id;
       }
