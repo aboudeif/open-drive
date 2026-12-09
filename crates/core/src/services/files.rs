@@ -1586,9 +1586,12 @@ pub fn write_folder_zip(
     Ok(())
 }
 
-/// Map a `zip`-crate error to [`AppError::Internal`], logging the cause
-/// server-side. The error text never reaches the client (NFR-S6).
-fn map_zip_error(err: zip::result::ZipError) -> AppError {
+/// Map an I/O or `zip`-crate error from folder-ZIP writing to
+/// [`AppError::Internal`], logging the cause server-side. The error text
+/// never reaches the client (NFR-S6). `std::io::copy` yields
+/// `std::io::Error` while `ZipWriter` yields `ZipError`; both implement
+/// `std::error::Error`, so one mapper covers both call sites.
+fn map_zip_error(err: impl std::error::Error) -> AppError {
     tracing::error!(error = %err, "folder zip write failed");
     AppError::Internal
 }
