@@ -17,27 +17,70 @@
 //! takes a value another handler still needs; the reload action is a
 //! `Copy` `Callback<()>`.
 
+use std::collections::HashSet;
+
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{ApiError, FileItem, create_folder, list_files};
+use crate::api::{
+    ApiError, FileItem, add_favorite, create_folder, list_favorites, list_files, remove_favorite,
+};
 use crate::components::comments::CommentsPanel;
 use crate::components::dialogs::{
     DeleteDialog, MoveDialog, RenameDialog, TrashRestoreButton, VersionsDialog,
 };
 use crate::components::icons::Icon;
 use crate::components::lightbox::Lightbox;
-use crate::components::search::SearchBox;
 use crate::components::share_dialog::ShareDialog;
 use crate::components::upload_zone::UploadZone;
 use crate::constants::THUMBNAIL_GRID_PX;
 use crate::format::format_size;
 use crate::i18n::{tr, tr_params};
 
+/// Context supplied only by the Favorites route. It makes the shared
+/// file actions remove a favorite in that view and add one elsewhere.
+#[derive(Clone, Copy)]
+struct FavoriteMode(bool);
+
+/// Persist the file-view density independently of route state. The
+/// preference is intentionally local: it is a presentation choice, not
+/// account data that needs a server round trip.
+fn stored_list_view() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_sys::window()
+            .and_then(|window| window.local_storage().ok().flatten())
+            .and_then(|storage| storage.get_item("open-drive-file-view").ok().flatten())
+            .as_deref()
+            == Some("list")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+fn persist_list_view(list: bool) {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(storage) = web_sys::window().and_then(|window| window.local_storage().ok().flatten()) {
+        let _ = storage.set_item("open-drive-file-view", if list { "list" } else { "grid" });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = list;
+}
+
 /// File browser. `category`: `""` (all files, D1), `"image"` or
 /// `"audio"`. `trash`: render the trash view. `gallery`: grid + lightbox.
 #[component]
-pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl IntoView {
+pub fn FileBrowser(
+    category: &'static str,
+    trash: bool,
+    gallery: bool,
+    #[prop(optional)] favorites: bool,
+) -> impl IntoView {
+    if favorites {
+        provide_context(FavoriteMode(true));
+    }
     let parent_id: RwSignal<Option<String>> = RwSignal::new(None);
     let breadcrumbs: RwSignal<Vec<(String, String)>> = RwSignal::new(Vec::new());
     let items: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
@@ -53,6 +96,37 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
     let share_target: RwSignal<Option<FileItem>> = RwSignal::new(None);
     let comments_target: RwSignal<Option<FileItem>> = RwSignal::new(None);
     let lightbox_index: RwSignal<Option<usize>> = RwSignal::new(None);
+    let view_list: RwSignal<bool> = RwSignal::new(stored_list_view());
+    let filter: RwSignal<String> = RwSignal::new("all".to_string());
+    let sort: RwSignal<String> = RwSignal::new("modified".to_string());
+    let display_items: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
+    // Selection belongs to the current listing, rather than an item card,
+    // so it survives switching between grid and list views.
+    let selected_ids: RwSignal<HashSet<String>> = RwSignal::new(HashSet::new());
+
+    // View controls only transform records already returned by the real
+    // listing endpoint; they never fabricate a category or sort result.
+    Effect::new(move |_| {
+        let filter_value = filter.get();
+        let sort_value = sort.get();
+        let mut visible = items.get();
+        visible.retain(|item| match filter_value.as_str() {
+            "folders" => item.is_folder(),
+            "image" => item.is_image(),
+            "video" => item.is_video(),
+            "audio" => item.is_audio(),
+            "documents" => {
+                !item.is_folder() && !item.is_image() && !item.is_video() && !item.is_audio()
+            }
+            _ => true,
+        });
+        match sort_value.as_str() {
+            "name" => visible.sort_by_cached_key(|item| item.name.to_lowercase()),
+            "size" => visible.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
+            _ => visible.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)),
+        }
+        display_items.set(visible);
+    });
 
     let category_filter = if category.is_empty() {
         None
@@ -68,13 +142,21 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
             let parent = parent_id.get();
             loading.set(true);
             spawn_local(async move {
-                match list_files(parent.as_deref(), category_filter, trash, token.as_deref()).await
-                {
+                let result = if favorites {
+                    list_favorites(token.as_deref()).await
+                } else {
+                    list_files(parent.as_deref(), category_filter, trash, token.as_deref()).await
+                };
+                match result {
                     Ok(list) => {
                         error.set(None);
                         next_token.set(list.next_page_token);
                         if reset {
                             items.set(list.items);
+                            // A new folder, route or explicit refresh has a
+                            // different listing context; selected ids from the
+                            // prior result must not remain actionable.
+                            selected_ids.set(HashSet::new());
                         } else {
                             items.update(|current| current.extend(list.items));
                         }
@@ -148,22 +230,52 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
     let comments_cb: Callback<FileItem> =
         Callback::new(move |file: FileItem| comments_target.set(Some(file)));
     let reload_cb: Callback<()> = Callback::new(move |_| reload.run(()));
+    let apply_favorite_to_selection: Callback<bool> = Callback::new(move |remove: bool| {
+        let ids: Vec<String> = selected_ids.get().into_iter().collect();
+        if ids.is_empty() {
+            return;
+        }
+        spawn_local(async move {
+            // The server endpoints are idempotent. Running the requests one at
+            // a time makes a partial failure harmless to retry, while the next
+            // listing refresh remains the source of truth for the UI.
+            for id in ids {
+                let _ = if remove {
+                    remove_favorite(&id).await
+                } else {
+                    add_favorite(&id).await
+                };
+            }
+            selected_ids.set(HashSet::new());
+            reload.run(());
+        });
+    });
 
     let title_key = if trash {
         "files.trash_title"
+    } else if favorites {
+        "files.favorites_title"
     } else if gallery || category == "image" {
         "images.title"
     } else {
         "files.title"
     };
+    let subtitle_key = if trash {
+        "files.trash_subtitle"
+    } else if favorites {
+        "files.favorites_subtitle"
+    } else if gallery || category == "image" {
+        "images.subtitle"
+    } else {
+        "files.subtitle"
+    };
 
     view! {
         <section class="file-browser" aria-label=move || tr(title_key) data-testid="file-browser">
             <h1>{move || tr(title_key)}</h1>
+            <p class="page-subtitle">{move || tr(subtitle_key)}</p>
 
-            <SearchBox />
-
-            <Show when=move || !trash fallback=|| view! { <></> }>
+            <Show when=move || !trash && !favorites fallback=|| view! { <></> }>
                 <UploadZone
                     parent_id=parent_id
                     on_uploaded=move || reload.run(())
@@ -188,7 +300,7 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
                 </For>
             </nav>
 
-            <Show when=move || !trash && !gallery fallback=|| view! { <></> }>
+            <Show when=move || !trash && !gallery && !favorites fallback=|| view! { <></> }>
                 <div class="browser-actions">
                     <button
                         type="button"
@@ -211,6 +323,68 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
                         </button>
                     </Show>
                 </div>
+                <div class="file-toolbar" role="toolbar" aria-label=move || tr("files.actions")>
+                    <div class="filter-chips">
+                        <button type="button" class:chip-active=move || filter.get() == "all" on:click=move |_| filter.set("all".to_string())>{move || tr("files.filter_all")}</button>
+                        <button type="button" class:chip-active=move || filter.get() == "folders" on:click=move |_| filter.set("folders".to_string())>{move || tr("files.filter_folders")}</button>
+                        <button type="button" class:chip-active=move || filter.get() == "image" on:click=move |_| filter.set("image".to_string())>{move || tr("nav.images")}</button>
+                        <button type="button" class:chip-active=move || filter.get() == "video" on:click=move |_| filter.set("video".to_string())>{move || tr("nav.videos")}</button>
+                        <button type="button" class:chip-active=move || filter.get() == "audio" on:click=move |_| filter.set("audio".to_string())>{move || tr("nav.music")}</button>
+                        <button type="button" class:chip-active=move || filter.get() == "documents" on:click=move |_| filter.set("documents".to_string())>{move || tr("files.filter_documents")}</button>
+                    </div>
+                    <label class="toolbar-sort">
+                        <span class="visually-hidden">{move || tr("files.sort_modified")}</span>
+                        <select prop:value=move || sort.get() on:change=move |ev| sort.set(event_target_value(&ev))>
+                            <option value="modified">{move || tr("files.sort_modified")}</option>
+                            <option value="name">{move || tr("files.sort_name")}</option>
+                            <option value="size">{move || tr("files.sort_size")}</option>
+                        </select>
+                    </label>
+                    <div class="view-toggle">
+                        <button type="button" class:chip-active=move || !view_list.get() aria-label=move || tr("files.grid_view") on:click=move |_| { view_list.set(false); persist_list_view(false); }><Icon kind="grid" /></button>
+                        <button type="button" class:chip-active=move || view_list.get() aria-label=move || tr("files.list_view") on:click=move |_| { view_list.set(true); persist_list_view(true); }><Icon kind="list" /></button>
+                    </div>
+                </div>
+            </Show>
+
+            <Show when=move || gallery fallback=|| view! { <></> }>
+                <div class="media-toolbar" role="toolbar" aria-label=move || tr("files.actions")>
+                    <label class="toolbar-sort">
+                        <span class="visually-hidden">{move || tr("files.sort_modified")}</span>
+                        <select prop:value=move || sort.get() on:change=move |ev| sort.set(event_target_value(&ev))>
+                            <option value="modified">{move || tr("files.sort_modified")}</option>
+                            <option value="name">{move || tr("files.sort_name")}</option>
+                            <option value="size">{move || tr("files.sort_size")}</option>
+                        </select>
+                    </label>
+                    <div class="view-toggle">
+                        <button type="button" class:chip-active=move || !view_list.get() aria-label=move || tr("files.grid_view") on:click=move |_| { view_list.set(false); persist_list_view(false); }><Icon kind="grid" /></button>
+                        <button type="button" class:chip-active=move || view_list.get() aria-label=move || tr("files.list_view") on:click=move |_| { view_list.set(true); persist_list_view(true); }><Icon kind="list" /></button>
+                    </div>
+                </div>
+            </Show>
+
+            <Show when=move || !trash && !selected_ids.get().is_empty() fallback=|| view! { <></> }>
+                <div class="selection-toolbar" role="toolbar" aria-label=move || tr("files.actions")>
+                    <span class="selection-count">
+                        {move || tr_params(
+                            "files.selected_items",
+                            &[("count", &selected_ids.get().len().to_string())],
+                        )}
+                    </span>
+                    <button
+                        type="button"
+                        class="btn"
+                        on:click=move |_| apply_favorite_to_selection.run(favorites)
+                    >
+                        {move || tr(if favorites { "files.favorite_remove" } else { "files.favorite_add" })}
+                    </button>
+                    <button
+                        type="button"
+                        class="btn btn-link"
+                        on:click=move |_| selected_ids.set(HashSet::new())
+                    >{move || tr("files.clear_selection")}</button>
+                </div>
             </Show>
 
             <Show
@@ -223,7 +397,7 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
                 when=move || !loading.get() && items.get().is_empty()
                 fallback=|| view! { <></> }
             >
-                <p>{move || tr(if trash { "files.trash_empty" } else { "files.empty" })}</p>
+                <p>{move || tr(if trash { "files.trash_empty" } else if favorites { "files.favorites_empty" } else { "files.empty" })}</p>
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
@@ -232,10 +406,11 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
             </Show>
 
             <Show when=move || gallery fallback=move || view! {
-                <Show when=move || trash fallback=move || view! {
+                <Show when=move || trash || view_list.get() fallback=move || view! {
                     <FileGrid
-                        items=items
+                        items=display_items
                         trash=false
+                        selected_ids=selected_ids
                         on_open=open_cb
                         on_rename=rename_cb
                         on_move=move_cb
@@ -247,8 +422,10 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
                     />
                 }>
                     <FileTable
-                        items=items
-                        trash=true
+                        items=display_items
+                        trash=trash
+                        selectable=!trash
+                        selected_ids=selected_ids
                         on_open=open_cb
                         on_rename=rename_cb
                         on_move=move_cb
@@ -260,7 +437,28 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
                     />
                 </Show>
             }>
-                <GalleryGrid items=items on_open_lightbox=move |index: usize| lightbox_index.set(Some(index)) />
+                <Show when=move || view_list.get() fallback=move || view! {
+                    <GalleryGrid
+                        items=display_items
+                        selected_ids=selected_ids
+                        on_open_lightbox=move |index: usize| lightbox_index.set(Some(index))
+                    />
+                }>
+                    <FileTable
+                        items=display_items
+                        trash=false
+                        selectable=true
+                        selected_ids=selected_ids
+                        on_open=open_cb
+                        on_rename=rename_cb
+                        on_move=move_cb
+                        on_delete=delete_cb
+                        on_versions=versions_cb
+                        on_share=share_cb
+                        on_comments=comments_cb
+                        on_reload=reload_cb
+                    />
+                </Show>
             </Show>
 
             <Show when=move || next_token.get().is_some() fallback=|| view! { <></> }>
@@ -328,8 +526,8 @@ pub fn FileBrowser(category: &'static str, trash: bool, gallery: bool) -> impl I
             <Show when=move || lightbox_index.get().is_some() fallback=|| view! { <></> }>
                 {move || {
                     let index = lightbox_index.get().unwrap_or(0);
-                    let images: Vec<FileItem> = items
-                        .get()
+                    let source_items = if gallery { display_items.get() } else { items.get() };
+                    let images: Vec<FileItem> = source_items
                         .into_iter()
                         .filter(|item| item.is_image())
                         .collect();
@@ -423,6 +621,7 @@ fn ItemActions(
     #[prop(into)] on_reload: Callback<()>,
 ) -> impl IntoView {
     let is_folder = item.is_folder();
+    let favorite_mode = use_context::<FavoriteMode>().is_some_and(|mode| mode.0);
     let download_href = item.content_url("original");
     let compressed_href = item.content_url("compressed");
     let has_compressed = item
@@ -458,6 +657,22 @@ fn ItemActions(
         let item = item.clone();
         move |_| on_delete.run(item.clone())
     });
+    let favorite_click = Callback::new({
+        let item = item.clone();
+        move |_| {
+            let id = item.id.clone();
+            spawn_local(async move {
+                let result = if favorite_mode {
+                    remove_favorite(&id).await
+                } else {
+                    add_favorite(&id).await
+                };
+                if result.is_ok() {
+                    on_reload.run(());
+                }
+            });
+        }
+    });
     // Clone for the trash view's restore button (borrowed, never moved,
     // by the `Show` children below).
     let restore_item = item.clone();
@@ -474,6 +689,17 @@ fn ItemActions(
             </a>
         </Show>
         <Show when=move || trash fallback=move || view! {
+            <Show when=move || !is_folder fallback=|| view! { <></> }>
+                <button
+                    type="button"
+                    class="btn btn-icon"
+                    data-testid="file-favorite"
+                    aria-label=move || tr(if favorite_mode { "files.favorite_remove" } else { "files.favorite_add" })
+                    on:click=move |_| favorite_click.run(())
+                >
+                    <Icon kind="star" />
+                </button>
+            </Show>
             <button type="button" class="btn btn-icon" data-testid="file-share" aria-label=move || tr("files.share") on:click=move |_| share_click.run(())>
                 <Icon kind="share" />
             </button>
@@ -513,6 +739,7 @@ fn ItemActions(
 fn FileGrid(
     items: RwSignal<Vec<FileItem>>,
     trash: bool,
+    selected_ids: RwSignal<HashSet<String>>,
     #[prop(into)] on_open: Callback<FileItem>,
     #[prop(into)] on_rename: Callback<FileItem>,
     #[prop(into)] on_move: Callback<FileItem>,
@@ -528,6 +755,7 @@ fn FileGrid(
                 <FileTile
                     item=item
                     trash=trash
+                    selected_ids=selected_ids
                     on_open=on_open
                     on_rename=on_rename
                     on_move=on_move
@@ -551,6 +779,7 @@ fn FileGrid(
 fn FileTile(
     item: FileItem,
     trash: bool,
+    selected_ids: RwSignal<HashSet<String>>,
     #[prop(into)] on_open: Callback<FileItem>,
     #[prop(into)] on_rename: Callback<FileItem>,
     #[prop(into)] on_move: Callback<FileItem>,
@@ -571,6 +800,8 @@ fn FileTile(
     let size_text = format_size(item.size_bytes);
     let thumb_src = item.grid_thumbnail_url();
     let alt = item.name.clone();
+    let selected_id_for_check = item.id.clone();
+    let selected_id_for_change = item.id.clone();
     let open_click = Callback::new({
         let item = item.clone();
         move |_| on_open.run(item.clone())
@@ -630,6 +861,19 @@ fn FileTile(
     };
     view! {
         <article class="file-tile" data-testid="file-tile">
+            <label class="tile-select-control">
+                <span class="visually-hidden">{move || tr("files.select_item")}</span>
+                <input
+                    type="checkbox"
+                    aria-label=move || tr("files.select_item")
+                    prop:checked=move || selected_ids.get().contains(&selected_id_for_check)
+                    on:change=move |_| selected_ids.update(|ids| {
+                        if !ids.insert(selected_id_for_change.clone()) {
+                            ids.remove(&selected_id_for_change);
+                        }
+                    })
+                />
+            </label>
             {preview}
             <div class="tile-meta">
                 <Show
@@ -675,6 +919,8 @@ fn FileTile(
 fn FileTable(
     items: RwSignal<Vec<FileItem>>,
     trash: bool,
+    selectable: bool,
+    selected_ids: RwSignal<HashSet<String>>,
     #[prop(into)] on_open: Callback<FileItem>,
     #[prop(into)] on_rename: Callback<FileItem>,
     #[prop(into)] on_move: Callback<FileItem>,
@@ -699,6 +945,8 @@ fn FileTable(
                     <FileRow
                         item=item
                         trash=trash
+                        selectable=selectable
+                        selected_ids=selected_ids
                         on_open=on_open
                         on_rename=on_rename
                         on_move=on_move
@@ -721,6 +969,8 @@ fn FileTable(
 fn FileRow(
     item: FileItem,
     trash: bool,
+    selectable: bool,
+    selected_ids: RwSignal<HashSet<String>>,
     #[prop(into)] on_open: Callback<FileItem>,
     #[prop(into)] on_rename: Callback<FileItem>,
     #[prop(into)] on_move: Callback<FileItem>,
@@ -736,6 +986,8 @@ fn FileRow(
     let name_for_folder = item.name.clone();
     let updated_at = crate::format::format_timestamp_ms(item.updated_at);
     let size_text = format_size(item.size_bytes);
+    let selected_id_for_check = item.id.clone();
+    let selected_id_for_change = item.id.clone();
     let open_click = Callback::new({
         let item = item.clone();
         move |_| on_open.run(item.clone())
@@ -747,6 +999,21 @@ fn FileRow(
     view! {
         <tr data-testid="file-row">
             <td>
+                <Show when=move || selectable fallback=|| view! { <></> }>
+                    <label class="row-select-control">
+                        <span class="visually-hidden">{move || tr("files.select_item")}</span>
+                        <input
+                            type="checkbox"
+                            aria-label=move || tr("files.select_item")
+                            prop:checked=move || selected_ids.get().contains(&selected_id_for_check)
+                            on:change=move |_| selected_ids.update(|ids| {
+                                if !ids.insert(selected_id_for_change.clone()) {
+                                    ids.remove(&selected_id_for_change);
+                                }
+                            })
+                        />
+                    </label>
+                </Show>
                 <Show
                     when=move || is_folder
                     fallback={
@@ -793,6 +1060,7 @@ fn FileRow(
 #[component]
 fn GalleryGrid(
     items: RwSignal<Vec<FileItem>>,
+    selected_ids: RwSignal<HashSet<String>>,
     #[prop(into)] on_open_lightbox: Callback<usize>,
 ) -> impl IntoView {
     view! {
@@ -812,18 +1080,46 @@ fn GalleryGrid(
                     let thumb_id = format!("thumb-{}", image.id);
                     let thumb_src = image.grid_thumbnail_url();
                     let alt = image.name.clone();
+                    let selected_id_for_check = image.id.clone();
+                    let selected_id_for_change = image.id.clone();
+                    let dimensions = match (image.width, image.height) {
+                        (Some(width), Some(height)) => format!("{width} × {height}"),
+                        _ => String::new(),
+                    };
+                    let size = format_size(image.size_bytes);
+                    let metadata = if dimensions.is_empty() {
+                        size
+                    } else {
+                        format!("{dimensions} · {size}")
+                    };
                     view! {
-                        <button
-                            type="button"
-                            class="thumb"
-                            id=thumb_id
-                            data-testid="gallery-thumb"
-                            aria-label=move || tr("images.open_lightbox")
-                            on:click=move |_| on_open_lightbox.run(index)
-                        >
-                            <img src=thumb_src alt=alt loading="lazy" width=THUMBNAIL_GRID_PX.to_string() height=THUMBNAIL_GRID_PX.to_string() />
-                            <span>{image.name.clone()}</span>
-                        </button>
+                        <article class="gallery-card">
+                            <label class="gallery-select-control">
+                                <span class="visually-hidden">{move || tr("files.select_item")}</span>
+                                <input
+                                    type="checkbox"
+                                    aria-label=move || tr("files.select_item")
+                                    prop:checked=move || selected_ids.get().contains(&selected_id_for_check)
+                                    on:change=move |_| selected_ids.update(|ids| {
+                                        if !ids.insert(selected_id_for_change.clone()) {
+                                            ids.remove(&selected_id_for_change);
+                                        }
+                                    })
+                                />
+                            </label>
+                            <button
+                                type="button"
+                                class="thumb"
+                                id=thumb_id
+                                data-testid="gallery-thumb"
+                                aria-label=move || tr("images.open_lightbox")
+                                on:click=move |_| on_open_lightbox.run(index)
+                            >
+                                <img src=thumb_src alt=alt loading="lazy" width=THUMBNAIL_GRID_PX.to_string() height=THUMBNAIL_GRID_PX.to_string() />
+                                <span>{image.name.clone()}</span>
+                                <small>{metadata}</small>
+                            </button>
+                        </article>
                     }
                 }}
             </For>

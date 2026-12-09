@@ -1,4 +1,4 @@
-//! UI theme (light / dark), persisted to localStorage and applied to
+//! UI theme (light / dark / system), persisted to localStorage and applied to
 //! the document element as `data-theme` (NFR-I2: the dark-mode toggle
 //! lives in the settings menu; a quick-access icon stays in the
 //! header). The CSS reads `html[data-theme="dark"]` (`styles.css`);
@@ -7,9 +7,12 @@
 use leptos::prelude::*;
 
 #[cfg(target_arch = "wasm32")]
+use wasm_bindgen::{JsCast, closure::Closure};
+
+#[cfg(target_arch = "wasm32")]
 use crate::constants::THEME_STORAGE_KEY;
 
-/// Light (default) or dark UI theme.
+/// User appearance preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Theme {
     /// Light theme.
@@ -17,6 +20,8 @@ pub enum Theme {
     Light,
     /// Dark theme.
     Dark,
+    /// Follow the operating system's color-scheme preference.
+    System,
 }
 
 impl Theme {
@@ -29,6 +34,7 @@ impl Theme {
         match self {
             Self::Light => "light",
             Self::Dark => "dark",
+            Self::System => "system",
         }
     }
 
@@ -37,6 +43,7 @@ impl Theme {
     pub fn from_str(value: &str) -> Self {
         match value {
             "dark" => Self::Dark,
+            "system" => Self::System,
             _ => Self::Light,
         }
     }
@@ -46,6 +53,7 @@ impl Theme {
         match self {
             Self::Light => Self::Dark,
             Self::Dark => Self::Light,
+            Self::System => Self::Light,
         }
     }
 }
@@ -77,7 +85,20 @@ pub fn apply_theme_to_document(theme: Theme) {
         if let Some(document) = web_sys::window().and_then(|window| window.document())
             && let Some(element) = document.document_element()
         {
-            let _ = element.set_attribute("data-theme", theme.as_str());
+            let resolved = match theme {
+                Theme::System => web_sys::window()
+                    .and_then(|window| {
+                        window
+                            .match_media("(prefers-color-scheme: dark)")
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some_and(|media| media.matches())
+                    .then_some("dark")
+                    .unwrap_or("light"),
+                _ => theme.as_str(),
+            };
+            let _ = element.set_attribute("data-theme", resolved);
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -92,7 +113,31 @@ pub fn provide_theme() -> RwSignal<Theme> {
     let theme = RwSignal::new(stored_theme());
     provide_context(theme);
     apply_theme_to_document(theme.get_untracked());
+    #[cfg(target_arch = "wasm32")]
+    install_system_theme_listener(theme);
     theme
+}
+
+/// Update a System preference when the operating-system appearance changes
+/// while the app remains open. The closure is intentionally retained for the
+/// life of the page; it is attached to the browser-owned media query list.
+#[cfg(target_arch = "wasm32")]
+fn install_system_theme_listener(theme: RwSignal<Theme>) {
+    let Some(media) = web_sys::window().and_then(|window| {
+        window
+            .match_media("(prefers-color-scheme: dark)")
+            .ok()
+            .flatten()
+    }) else {
+        return;
+    };
+    let listener = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+        if theme.get_untracked() == Theme::System {
+            apply_theme_to_document(Theme::System);
+        }
+    });
+    let _ = media.add_event_listener_with_callback("change", listener.as_ref().unchecked_ref());
+    listener.forget();
 }
 
 /// Read the theme signal from context. Panics when called outside the

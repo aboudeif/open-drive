@@ -110,6 +110,10 @@ fn tables() -> &'static HashMap<&'static str, HashMap<String, String>> {
     static TABLES: OnceLock<HashMap<&'static str, HashMap<String, String>>> = OnceLock::new();
     TABLES.get_or_init(|| {
         let mut tables = HashMap::new();
+        let additions: HashMap<String, HashMap<String, String>> = serde_json::from_str(include_str!(
+            "../locales/redesign.json"
+        ))
+        .expect("redesign locale file must be valid JSON");
         for (code, raw) in [
             ("en", include_str!("../locales/en.json")),
             ("ar", include_str!("../locales/ar.json")),
@@ -121,8 +125,11 @@ fn tables() -> &'static HashMap<&'static str, HashMap<String, String>> {
             ("ru", include_str!("../locales/ru.json")),
             ("hi", include_str!("../locales/hi.json")),
         ] {
-            let parsed: HashMap<String, String> =
+            let mut parsed: HashMap<String, String> =
                 serde_json::from_str(raw).expect("locale file must be valid JSON");
+            if let Some(extra) = additions.get(code) {
+                parsed.extend(extra.clone());
+            }
             tables.insert(code, parsed);
         }
         tables
@@ -136,6 +143,38 @@ pub fn t(key: &str, locale: Locale) -> String {
         .get(locale.code())
         .and_then(|table| table.get(key))
         .cloned()
+        // New API-backed actions fall back to concise English until a
+        // locale bundle carries its translation. This is preferable to
+        // rendering an implementation key in a visible control.
+        .or_else(|| match key {
+            "files.favorites_title" => Some("Favorites".to_string()),
+            "files.favorites_empty" => Some("No favorites yet.".to_string()),
+            "files.favorite_add" => Some("Add to favorites".to_string()),
+            "files.favorite_remove" => Some("Remove from favorites".to_string()),
+            "settings.theme_light" => Some("Light".to_string()),
+            "settings.theme_dark" => Some("Dark".to_string()),
+            "settings.theme_system" => Some("System".to_string()),
+            "files.filter_all" => Some("All".to_string()),
+            "files.filter_folders" => Some("Folders".to_string()),
+            "files.filter_documents" => Some("Documents".to_string()),
+            "files.sort_modified" => Some("Last modified".to_string()),
+            "files.sort_name" => Some("Name".to_string()),
+            "files.sort_size" => Some("Size".to_string()),
+            "files.grid_view" => Some("Grid view".to_string()),
+            "files.list_view" => Some("List view".to_string()),
+            "activity.details" => Some("Activity details".to_string()),
+            "activity.detail_time" => Some("Time".to_string()),
+            "activity.detail_target" => Some("Target".to_string()),
+            "activity.detail_action" => Some("Action".to_string()),
+            "settings.general" => Some("General".to_string()),
+            "settings.security" => Some("Security".to_string()),
+            "settings.storage" => Some("Storage".to_string()),
+            "activity.file.favorited" => Some("{actor} added {file} to favorites".to_string()),
+            "activity.file.unfavorited" => {
+                Some("{actor} removed {file} from favorites".to_string())
+            }
+            _ => None,
+        })
         .unwrap_or_else(|| key.to_string())
 }
 

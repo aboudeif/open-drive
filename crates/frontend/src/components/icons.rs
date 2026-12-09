@@ -65,6 +65,25 @@ fn icon_paths(kind: &str) -> (&'static str, bool) {
         "chevron-down" => ("M6 9l6 6 6-6", false),
         "chevron-up" => ("M6 15l6-6 6 6", false),
         "close" => ("M6 6l12 12M18 6L6 18", false),
+        "trash" => (
+            "M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m3 0l-1 13a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1L6 7",
+            false,
+        ),
+        "activity" => ("M3 12h4l2.5-6 4 12 2.5-6H21", false),
+        "storage" => (
+            "M4 6a8 3 0 0 1 16 0v12a8 3 0 0 1-16 0V6zm0 6a8 3 0 0 0 16 0",
+            false,
+        ),
+        "upload" => ("M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 14v5h14v-5", false),
+        "star" => (
+            "M12 3.5l2.6 5.3 5.9.9-4.3 4.2 1 5.9-5.2-2.8-5.2 2.8 1-5.9-4.3-4.2 5.9-.9L12 3.5z",
+            false,
+        ),
+        "grid" => (
+            "M4 4h6v6H4V4zm10 0h6v6h-6V4zM4 14h6v6H4v-6zm10 0h6v6h-6v-6z",
+            false,
+        ),
+        "list" => ("M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01", false),
         _ => ("M12 5v14M5 12h14", false),
     }
 }
@@ -108,8 +127,8 @@ pub fn Logo() -> impl IntoView {
         >
             <defs>
                 <linearGradient id="od-logo-gradient" x1="0" y1="0" x2="1" y2="1">
-                    <stop offset="0" stop-color="#2f7de1" />
-                    <stop offset="1" stop-color="#1a5fb4" />
+                    <stop offset="0" stop-color="#ffc928" />
+                    <stop offset="1" stop-color="#ffae00" />
                 </linearGradient>
             </defs>
             <rect width="48" height="48" rx="11" fill="url(#od-logo-gradient)" />

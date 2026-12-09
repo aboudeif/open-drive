@@ -29,6 +29,7 @@ pub fn ActivityTimeline(file_id: Option<String>) -> impl IntoView {
     let actor: RwSignal<String> = RwSignal::new(String::new());
     let from: RwSignal<String> = RwSignal::new(String::new());
     let to: RwSignal<String> = RwSignal::new(String::new());
+    let selected: RwSignal<Option<ActivityEvent>> = RwSignal::new(None);
     let file_id_for_load = file_id.clone();
 
     // `Callback` (Copy, `Send + Sync`) so the `Show` children closures
@@ -148,7 +149,26 @@ pub fn ActivityTimeline(file_id: Option<String>) -> impl IntoView {
                     <p>{move || tr("activity.empty")}</p>
                 }
             >
-                <ActivityGroups events=events locale=locale />
+                <div class="activity-layout">
+                    <ActivityGroups events=events locale=locale selected=selected />
+                    <Show when=move || selected.get().is_some() fallback=|| view! { <></> }>
+                        {move || selected.get().map(|event| view! {
+                            <aside class="activity-details" aria-label=move || tr("activity.details")>
+                                <div class="activity-details-heading">
+                                    <h2>{move || tr("activity.details")}</h2>
+                                    <button type="button" class="btn btn-icon" aria-label=move || tr("common.close") on:click=move |_| selected.set(None)>"×"</button>
+                                </div>
+                                <dl>
+                                    <div><dt>{move || tr("activity.detail_action")}</dt><dd>{render_activity_event(&event, locale.get())}</dd></div>
+                                    <div><dt>{move || tr("activity.detail_time")}</dt><dd>{format_timestamp_ms(event.occurred_at)}</dd></div>
+                                    <Show when=move || event.file_name_snapshot.is_some() fallback=|| view! { <></> }>
+                                        <div><dt>{move || tr("activity.detail_target")}</dt><dd>{event.file_name_snapshot.clone().unwrap_or_default()}</dd></div>
+                                    </Show>
+                                </dl>
+                            </aside>
+                        })}
+                    </Show>
+                </div>
             </Show>
             <Show when=move || loading.get() fallback=|| view! { <></> }>
                 <p>{move || tr("common.loading")}</p>
@@ -215,7 +235,11 @@ fn group_events(events: &[ActivityEvent]) -> Vec<(String, Vec<ActivityEvent>)> {
 /// span; the actor appeared twice the same way). The day is the group
 /// header above the rows.
 #[component]
-fn ActivityGroups(events: RwSignal<Vec<ActivityEvent>>, locale: RwSignal<Locale>) -> impl IntoView {
+fn ActivityGroups(
+    events: RwSignal<Vec<ActivityEvent>>,
+    locale: RwSignal<Locale>,
+    selected: RwSignal<Option<ActivityEvent>>,
+) -> impl IntoView {
     view! {
         <div class="timeline" data-testid="activity-list">
             <For each=move || group_events(&events.get()) key=|group| group.0.clone() let:group>
@@ -231,12 +255,17 @@ fn ActivityGroups(events: RwSignal<Vec<ActivityEvent>>, locale: RwSignal<Locale>
                             let:event
                         >
                             <li class="timeline-row" data-testid="activity-event">
-                                <time datetime=format_timestamp_ms(event.occurred_at)>
-                                    {format_time_hhmm_ms(event.occurred_at)}
-                                </time>
-                                <span class="timeline-text">
-                                    {render_activity_event(&event, locale.get())}
-                                </span>
+                                <button type="button" class="activity-event-button" on:click={
+                                    let event = event.clone();
+                                    move |_| selected.set(Some(event.clone()))
+                                }>
+                                    <time datetime=format_timestamp_ms(event.occurred_at)>
+                                        {format_time_hhmm_ms(event.occurred_at)}
+                                    </time>
+                                    <span class="timeline-text">
+                                        {render_activity_event(&event, locale.get())}
+                                    </span>
+                                </button>
                             </li>
                         </For>
                     </ul>

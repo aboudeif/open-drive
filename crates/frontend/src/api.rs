@@ -756,6 +756,39 @@ pub async fn list_files(
     fetch_json::<ListResponse<FileItem>>("GET", &format!("{API_BASE}/files?{query}"), None).await
 }
 
+/// Cursor-paginated live files marked favorite by the signed-in user.
+pub async fn list_favorites(page_token: Option<&str>) -> Result<ListResponse<FileItem>, ApiError> {
+    let query = match page_token {
+        Some(token) => format!(
+            "page_size={PAGE_SIZE_DEFAULT}&page_token={}",
+            url_encode(token)
+        ),
+        None => format!("page_size={PAGE_SIZE_DEFAULT}"),
+    };
+    fetch_json::<ListResponse<FileItem>>("GET", &format!("{API_BASE}/favorites?{query}"), None)
+        .await
+}
+
+/// Mark a file as favorite. The server operation is idempotent.
+pub async fn add_favorite(file_id: &str) -> Result<(), ApiError> {
+    fetch_empty(
+        "PUT",
+        &format!("{API_BASE}/files/{}/favorite", url_encode(file_id)),
+        None,
+    )
+    .await
+}
+
+/// Remove a favorite. The server operation is idempotent.
+pub async fn remove_favorite(file_id: &str) -> Result<(), ApiError> {
+    fetch_empty(
+        "DELETE",
+        &format!("{API_BASE}/files/{}/favorite", url_encode(file_id)),
+        None,
+    )
+    .await
+}
+
 /// Fetch one file's metadata.
 pub async fn get_file(id: &str) -> Result<FileItem, ApiError> {
     fetch_json::<FileItem>("GET", &format!("{API_BASE}/files/{}", url_encode(id)), None).await

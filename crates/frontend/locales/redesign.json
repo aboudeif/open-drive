@@ -1,0 +1,29 @@
+{
+  "en": {
+    "files.select_item": "Select item", "files.selected_items": "{count} selected", "files.clear_selection": "Clear selection", "files.subtitle": "Manage and access your files in one place.", "files.trash_subtitle": "Review and restore files you moved to Trash.", "files.favorites_subtitle": "Quick access to files you marked as favorites.", "images.subtitle": "Browse and preview your image library.", "music.subtitle": "Listen to, organize, and manage your audio files.", "video.subtitle": "Browse and play your video library.", "upload.retry": "Retry"
+  },
+  "ar": {
+    "files.select_item": "تحديد العنصر", "files.selected_items": "تم تحديد {count}", "files.clear_selection": "مسح التحديد", "files.subtitle": "إدارة ملفاتك والوصول إليها من مكان واحد.", "files.trash_subtitle": "راجع الملفات التي نقلتها إلى سلة المهملات واستعدها.", "files.favorites_subtitle": "وصول سريع إلى الملفات التي أضفتها إلى المفضلة.", "images.subtitle": "تصفح مكتبة صورك وعاينها.", "music.subtitle": "استمع إلى ملفاتك الصوتية ونظّمها وأدرها.", "video.subtitle": "تصفح مكتبة الفيديوهات وشغّلها.", "upload.retry": "إعادة المحاولة"
+  },
+  "fr": {
+    "files.select_item": "Sélectionner l’élément", "files.selected_items": "{count} sélectionné(s)", "files.clear_selection": "Effacer la sélection", "files.subtitle": "Gérez vos fichiers et accédez-y au même endroit.", "files.trash_subtitle": "Examinez et restaurez les fichiers déplacés vers la corbeille.", "files.favorites_subtitle": "Accès rapide aux fichiers ajoutés aux favoris.", "images.subtitle": "Parcourez et prévisualisez votre bibliothèque d’images.", "music.subtitle": "Écoutez, organisez et gérez vos fichiers audio.", "video.subtitle": "Parcourez et lisez votre bibliothèque vidéo.", "upload.retry": "Réessayer"
+  },
+  "es": {
+    "files.select_item": "Seleccionar elemento", "files.selected_items": "{count} seleccionados", "files.clear_selection": "Borrar selección", "files.subtitle": "Gestiona y accede a tus archivos desde un solo lugar.", "files.trash_subtitle": "Revisa y restaura los archivos movidos a la papelera.", "files.favorites_subtitle": "Acceso rápido a los archivos marcados como favoritos.", "images.subtitle": "Explora y previsualiza tu biblioteca de imágenes.", "music.subtitle": "Escucha, organiza y administra tus archivos de audio.", "video.subtitle": "Explora y reproduce tu biblioteca de vídeos.", "upload.retry": "Reintentar"
+  },
+  "de": {
+    "files.select_item": "Element auswählen", "files.selected_items": "{count} ausgewählt", "files.clear_selection": "Auswahl aufheben", "files.subtitle": "Verwalten Sie Ihre Dateien an einem Ort.", "files.trash_subtitle": "Prüfen und stellen Sie Dateien aus dem Papierkorb wieder her.", "files.favorites_subtitle": "Schnellzugriff auf Ihre Favoriten.", "images.subtitle": "Durchsuchen und betrachten Sie Ihre Bildbibliothek.", "music.subtitle": "Hören, organisieren und verwalten Sie Ihre Audiodateien.", "video.subtitle": "Durchsuchen und spielen Sie Ihre Videobibliothek ab.", "upload.retry": "Erneut versuchen"
+  },
+  "pt": {
+    "files.select_item": "Selecionar item", "files.selected_items": "{count} selecionados", "files.clear_selection": "Limpar seleção", "files.subtitle": "Gira e aceda aos seus ficheiros num só lugar.", "files.trash_subtitle": "Reveja e restaure os ficheiros movidos para o lixo.", "files.favorites_subtitle": "Acesso rápido aos ficheiros marcados como favoritos.", "images.subtitle": "Navegue e pré-visualize a sua biblioteca de imagens.", "music.subtitle": "Ouça, organize e gira os seus ficheiros de áudio.", "video.subtitle": "Navegue e reproduza a sua biblioteca de vídeos.", "upload.retry": "Tentar novamente"
+  },
+  "tr": {
+    "files.select_item": "Öğeyi seç", "files.selected_items": "{count} öğe seçildi", "files.clear_selection": "Seçimi temizle", "files.subtitle": "Dosyalarınızı tek bir yerden yönetin ve erişin.", "files.trash_subtitle": "Çöp kutusuna taşıdığınız dosyaları inceleyin ve geri yükleyin.", "files.favorites_subtitle": "Favorilere eklediğiniz dosyalara hızlı erişim.", "images.subtitle": "Görüntü kitaplığınıza göz atın ve önizleyin.", "music.subtitle": "Ses dosyalarınızı dinleyin, düzenleyin ve yönetin.", "video.subtitle": "Video kitaplığınıza göz atın ve oynatın.", "upload.retry": "Yeniden dene"
+  },
+  "ru": {
+    "files.select_item": "Выбрать элемент", "files.selected_items": "Выбрано: {count}", "files.clear_selection": "Снять выделение", "files.subtitle": "Управляйте файлами и получайте к ним доступ в одном месте.", "files.trash_subtitle": "Просмотрите и восстановите файлы из корзины.", "files.favorites_subtitle": "Быстрый доступ к избранным файлам.", "images.subtitle": "Просматривайте библиотеку изображений.", "music.subtitle": "Слушайте, упорядочивайте и управляйте аудиофайлами.", "video.subtitle": "Просматривайте и воспроизводите видеотеку.", "upload.retry": "Повторить"
+  },
+  "hi": {
+    "files.select_item": "आइटम चुनें", "files.selected_items": "{count} चयनित", "files.clear_selection": "चयन साफ़ करें", "files.subtitle": "अपनी फ़ाइलों को एक ही जगह से प्रबंधित करें और उन तक पहुँचें।", "files.trash_subtitle": "ट्रैश में भेजी गई फ़ाइलों की समीक्षा करें और उन्हें पुनर्स्थापित करें।", "files.favorites_subtitle": "पसंदीदा के रूप में चिह्नित फ़ाइलों तक त्वरित पहुँच।", "images.subtitle": "अपनी इमेज लाइब्रेरी ब्राउज़ और प्रीव्यू करें।", "music.subtitle": "अपनी ऑडियो फ़ाइलें सुनें, व्यवस्थित करें और प्रबंधित करें।", "video.subtitle": "अपनी वीडियो लाइब्रेरी ब्राउज़ और चलाएँ।", "upload.retry": "फिर से प्रयास करें"
+  }
+}

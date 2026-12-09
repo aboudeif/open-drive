@@ -16,3 +16,9 @@ pub fn FilesPage() -> impl IntoView {
 pub fn TrashPage() -> impl IntoView {
     view! { <FileBrowser category="" trash=true gallery=false /> }
 }
+
+/// Favorites is backed by the Favorites API, rather than a placeholder.
+#[component]
+pub fn FavoritesPage() -> impl IntoView {
+    view! { <FileBrowser category="" trash=false gallery=false favorites=true /> }
+}

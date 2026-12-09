@@ -16,8 +16,9 @@
 //!
 //! Every entry reports progress and a locale-mapped error; nothing is
 //! logged to the console and no file content ever leaves the upload
-//! requests. There is no cancel per upload today (none existed before
-//! this round); finished entries can be dismissed.
+//! requests. Failed rows retain their browser file handle and destination
+//! for a user-initiated retry during the current app session; finished rows
+//! can be dismissed.
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -29,7 +30,7 @@ use crate::i18n::{tr, tr_params};
 use crate::tus::{TusStatus, tus_upload};
 
 /// One in-flight or finished upload, rendered as a progress row.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UploadEntry {
     /// Stable id (entries are looked up by id, never by index, so a
     /// dismiss cannot shift another entry's updates).
@@ -46,10 +47,19 @@ pub struct UploadEntry {
     pub error_key: Option<String>,
     /// Whether the upload finished successfully.
     pub done: bool,
+    /// The browser-owned file handle is retained for a user-initiated retry
+    /// during this app session. It is deliberately never persisted: browsers
+    /// cannot safely restore a file handle after a full reload.
+    pub file: web_sys::File,
+    /// Destination captured when the upload was started, so retry does not
+    /// accidentally send a file to whichever folder is currently open.
+    pub parent_id: Option<String>,
+    /// Refreshes the originating listing after a successful retry.
+    pub on_uploaded: Callback<()>,
 }
 
 /// Shared upload state, provided once at the app root.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct UploadStore {
     /// All entries, newest last.
     pub entries: RwSignal<Vec<UploadEntry>>,
@@ -75,6 +85,87 @@ pub fn use_uploads() -> UploadStore {
     expect_context::<UploadStore>()
 }
 
+/// Start one upload and add its durable-in-session queue entry. Keeping this
+/// logic outside the picker component lets the floating manager retry an
+/// upload using the same file and destination.
+fn enqueue_upload(
+    store: UploadStore,
+    file: web_sys::File,
+    parent_id: Option<String>,
+    on_uploaded: Callback<()>,
+) {
+    let name = file.name();
+    let size = file.size() as u64;
+    let entries = store.entries;
+    let id = store.next_id.get_untracked();
+    store.next_id.set(id + 1);
+    entries.update(|list| {
+        list.push(UploadEntry {
+            id,
+            name: name.clone(),
+            progress: None,
+            status_key: Some("upload.uploading".to_string()),
+            error_key: None,
+            done: false,
+            file: file.clone(),
+            parent_id: parent_id.clone(),
+            on_uploaded,
+        });
+    });
+
+    // The tus progress/status signals are mirrored from real transport
+    // events; multipart remains indeterminate until it has a result.
+    let progress: RwSignal<f64> = RwSignal::new(0.0);
+    let status: RwSignal<TusStatus> = RwSignal::new(TusStatus::Creating);
+    let finished: RwSignal<bool> = RwSignal::new(false);
+    let entries_for_mirror = entries;
+    spawn_local(async move {
+        loop {
+            sleep_ms(UPLOAD_PROGRESS_POLL_INTERVAL_MS).await;
+            if finished.get_untracked() {
+                break;
+            }
+            let value = progress.get_untracked();
+            entries_for_mirror.update(|list| {
+                if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                    entry.progress = Some(value);
+                    if status.get_untracked() == TusStatus::Failed {
+                        entry.status_key = Some("upload.failed".to_string());
+                    }
+                }
+            });
+        }
+    });
+    let entries_for_upload = entries;
+    spawn_local(async move {
+        let result = upload_one(&file, size, parent_id.as_deref(), progress, status).await;
+        finished.set(true);
+        match result {
+            Ok(_) => {
+                entries_for_upload.update(|list| {
+                    if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                        entry.progress = Some(1.0);
+                        entry.status_key = Some("upload.complete".to_string());
+                        entry.error_key = None;
+                        entry.done = true;
+                    }
+                });
+                on_uploaded.run(());
+            }
+            Err(err) => {
+                entries_for_upload.update(|list| {
+                    if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                        entry.progress = None;
+                        entry.status_key = Some("upload.failed".to_string());
+                        entry.error_key = Some(err.locale_key());
+                        entry.done = false;
+                    }
+                });
+            }
+        }
+    });
+}
+
 /// Props: destination folder signal (`None` = root; read at upload
 /// time so navigating folders updates the destination) and a callback
 /// fired whenever an upload completes, so the browser refreshes.
@@ -91,75 +182,9 @@ pub fn UploadZone(
     // closures can own a handle to it.
     let start_upload = std::rc::Rc::new(move |files: Vec<web_sys::File>| {
         for file in files {
-            let name = file.name();
-            let size = file.size() as u64;
             // Read the destination at upload time, not at render time.
             let parent_id = parent_id.get();
-            let on_uploaded = on_uploaded;
-            let entries = store.entries;
-            let id = store.next_id.get_untracked();
-            store.next_id.set(id + 1);
-            entries.update(|list| {
-                list.push(UploadEntry {
-                    id,
-                    name: name.clone(),
-                    progress: None,
-                    status_key: Some("upload.uploading".to_string()),
-                    error_key: None,
-                    done: false,
-                });
-            });
-            // The tus progress/status signals, mirrored into the
-            // entry by a poll loop below (real tus events only).
-            let progress: RwSignal<f64> = RwSignal::new(0.0);
-            let status: RwSignal<TusStatus> = RwSignal::new(TusStatus::Creating);
-            let finished: RwSignal<bool> = RwSignal::new(false);
-            let entries_for_mirror = entries;
-            spawn_local(async move {
-                loop {
-                    sleep_ms(UPLOAD_PROGRESS_POLL_INTERVAL_MS).await;
-                    if finished.get_untracked() {
-                        break;
-                    }
-                    let value = progress.get_untracked();
-                    entries_for_mirror.update(|list| {
-                        if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
-                            entry.progress = Some(value);
-                            if status.get_untracked() == TusStatus::Failed {
-                                entry.status_key = Some("upload.failed".to_string());
-                            }
-                        }
-                    });
-                }
-            });
-            let entries_for_upload = entries;
-            spawn_local(async move {
-                let result = upload_one(&file, size, parent_id.as_deref(), progress, status).await;
-                finished.set(true);
-                match result {
-                    Ok(_) => {
-                        entries_for_upload.update(|list| {
-                            if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
-                                entry.progress = Some(1.0);
-                                entry.status_key = Some("upload.complete".to_string());
-                                entry.error_key = None;
-                                entry.done = true;
-                            }
-                        });
-                        on_uploaded.run(());
-                    }
-                    Err(err) => {
-                        entries_for_upload.update(|list| {
-                            if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
-                                entry.progress = None;
-                                entry.status_key = Some("upload.failed".to_string());
-                                entry.error_key = Some(err.locale_key());
-                                entry.done = false;
-                            }
-                        });
-                    }
-                }
-            });
+            enqueue_upload(store, file, parent_id, on_uploaded);
         }
     });
 
@@ -255,6 +280,19 @@ pub fn UploadsPanel() -> impl IntoView {
             .entries
             .update(|list| list.retain(|entry| entry.id != id));
     });
+    let retry: Callback<u64> = Callback::new(move |id: u64| {
+        let failed = store
+            .entries
+            .get_untracked()
+            .into_iter()
+            .find(|entry| entry.id == id && entry.error_key.is_some());
+        if let Some(entry) = failed {
+            // Replace the failed row with a fresh transport attempt. The file
+            // handle, original folder and refresh callback remain unchanged.
+            store.entries.update(|list| list.retain(|candidate| candidate.id != id));
+            enqueue_upload(store, entry.file, entry.parent_id, entry.on_uploaded);
+        }
+    });
     let toggle = move |_| store.collapsed.update(|collapsed| *collapsed = !*collapsed);
 
     view! {
@@ -270,8 +308,15 @@ pub fn UploadsPanel() -> impl IntoView {
                                 .get()
                                 .iter()
                                 .any(|entry| !entry.done && entry.error_key.is_none());
+                            let has_failure = store
+                                .entries
+                                .get()
+                                .iter()
+                                .any(|entry| entry.error_key.is_some());
                             if any_active {
                                 tr("upload.uploading")
+                            } else if has_failure {
+                                tr("upload.failed")
                             } else {
                                 tr("upload.complete")
                             }
@@ -307,7 +352,7 @@ pub fn UploadsPanel() -> impl IntoView {
                             key=|entry| entry.id
                             let:entry
                         >
-                            <UploadRow entry=entry on_dismiss=dismiss />
+                            <UploadRow entry=entry on_dismiss=dismiss on_retry=retry />
                         </For>
                     </ul>
                 </Show>
@@ -318,7 +363,11 @@ pub fn UploadsPanel() -> impl IntoView {
 
 /// One upload's progress row.
 #[component]
-fn UploadRow(entry: UploadEntry, #[prop(into)] on_dismiss: Callback<u64>) -> impl IntoView {
+fn UploadRow(
+    entry: UploadEntry,
+    #[prop(into)] on_dismiss: Callback<u64>,
+    #[prop(into)] on_retry: Callback<u64>,
+) -> impl IntoView {
     let percent = entry
         .progress
         .map(|progress| (progress * PERCENT_SCALE) as u64);
@@ -337,6 +386,8 @@ fn UploadRow(entry: UploadEntry, #[prop(into)] on_dismiss: Callback<u64>) -> imp
     let is_finished = entry.done || has_error;
     let dismiss_id = entry.id;
     let dismiss = move |_| on_dismiss.run(dismiss_id);
+    let retry_id = entry.id;
+    let retry = move |_| on_retry.run(retry_id);
     view! {
         <li class="upload-row" data-testid="upload-row">
             <span class="upload-name">{name}</span>
@@ -354,6 +405,9 @@ fn UploadRow(entry: UploadEntry, #[prop(into)] on_dismiss: Callback<u64>) -> imp
             </span>
             <Show when=move || has_error fallback=|| view! { <></> }>
                 <span class="error" role="alert">{error_text.clone()}</span>
+                <button type="button" class="btn" on:click=retry>
+                    {move || tr("upload.retry")}
+                </button>
             </Show>
             <Show when=move || is_finished fallback=|| view! { <></> }>
                 <button

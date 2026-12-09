@@ -19,11 +19,13 @@ use crate::constants::{
 };
 use crate::format::format_size;
 use crate::i18n::{available_locales, set_locale, tr, tr_params, use_locale};
+use crate::theme::{Theme, set_theme, use_theme};
 
 /// Settings page.
 #[component]
 pub fn SettingsPage() -> impl IntoView {
     let locale = use_locale();
+    let theme = use_theme();
     let session = use_session();
     let preset: RwSignal<String> = RwSignal::new(COMPRESSION_PRESET_DEFAULT.to_string());
     let jpeg_quality: RwSignal<u8> = RwSignal::new(JPEG_QUALITY_DEFAULT);
@@ -131,8 +133,14 @@ pub fn SettingsPage() -> impl IntoView {
     view! {
         <section class="settings" data-testid="settings-page">
             <h1>{move || tr("settings.title")}</h1>
+            <nav class="settings-section-nav" aria-label=move || tr("settings.title")>
+                <a href="#general">{move || tr("settings.general")}</a>
+                <a href="#compression">{move || tr("settings.compression")}</a>
+                <a href="#storage">{move || tr("settings.storage")}</a>
+                <a href="#security">{move || tr("settings.security")}</a>
+            </nav>
 
-            <h2>{move || tr("settings.compression")}</h2>
+            <h2 id="compression">{move || tr("settings.compression")}</h2>
             <label class="form-field">
                 <span>{move || tr("settings.compression_preset")}</span>
                 <select
@@ -222,7 +230,7 @@ pub fn SettingsPage() -> impl IntoView {
                 <p class="success" role="status">{move || tr("settings.saved")}</p>
             </Show>
 
-            <h2>{move || tr("settings.language")}</h2>
+            <h2 id="general">{move || tr("settings.language")}</h2>
             <div class="locale-switcher" role="group" aria-label=move || tr("settings.language")>
                 <For
                     each=move || available_locales().to_vec()
@@ -238,7 +246,14 @@ pub fn SettingsPage() -> impl IntoView {
                 </For>
             </div>
 
-            <h2>{move || tr("settings.quota")}</h2>
+            <h2>{move || tr("settings.theme")}</h2>
+            <div class="appearance-options settings-appearance" role="group" aria-label=move || tr("settings.theme")>
+                <button type="button" class:locale-active=move || theme.get() == Theme::Light on:click=move |_| set_theme(theme, Theme::Light)>{move || tr("settings.theme_light")}</button>
+                <button type="button" class:locale-active=move || theme.get() == Theme::Dark on:click=move |_| set_theme(theme, Theme::Dark)>{move || tr("settings.theme_dark")}</button>
+                <button type="button" class:locale-active=move || theme.get() == Theme::System on:click=move |_| set_theme(theme, Theme::System)>{move || tr("settings.theme_system")}</button>
+            </div>
+
+            <h2 id="storage">{move || tr("settings.quota")}</h2>
             <p>
                 {move || tr_params(
                     "settings.quota_used",
@@ -261,7 +276,7 @@ pub fn SettingsPage() -> impl IntoView {
                 )}
             </p>
 
-            <h2>{move || tr("auth.change_password.title")}</h2>
+            <h2 id="security">{move || tr("auth.change_password.title")}</h2>
             <label class="form-field">
                 <span>{move || tr("auth.change_password.current")}</span>
                 <input

@@ -15,6 +15,7 @@
 use leptos::prelude::*;
 
 use crate::api::FileItem;
+use crate::components::icons::Icon;
 use crate::format::{format_duration, format_size};
 use crate::i18n::tr;
 
@@ -22,6 +23,9 @@ use crate::i18n::tr;
 #[component]
 pub fn VideoPlayer(videos: RwSignal<Vec<FileItem>>) -> impl IntoView {
     let selected: RwSignal<Option<String>> = RwSignal::new(None);
+    let grid_view: RwSignal<bool> = RwSignal::new(true);
+    let sort: RwSignal<String> = RwSignal::new("modified".to_string());
+    let display_videos: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
     // `None` = not checked yet; `Some(true)` = the browser can play it.
     let playable: RwSignal<Option<bool>> = RwSignal::new(None);
 
@@ -43,14 +47,38 @@ pub fn VideoPlayer(videos: RwSignal<Vec<FileItem>>) -> impl IntoView {
             }
         }
     });
+    Effect::new(move |_| {
+        let mut entries = videos.get();
+        match sort.get().as_str() {
+            "name" => entries.sort_by_cached_key(|video| video.name.to_lowercase()),
+            "size" => entries.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
+            _ => entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at)),
+        }
+        display_videos.set(entries);
+    });
 
     view! {
         <section class="videos" aria-label=move || tr("video.title")>
+            <div class="media-toolbar" role="toolbar" aria-label=move || tr("files.actions")>
+                <label class="toolbar-sort">
+                    <span class="visually-hidden">{move || tr("files.sort_modified")}</span>
+                    <select prop:value=move || sort.get() on:change=move |ev| sort.set(event_target_value(&ev))>
+                        <option value="modified">{move || tr("files.sort_modified")}</option>
+                        <option value="name">{move || tr("files.sort_name")}</option>
+                        <option value="size">{move || tr("files.sort_size")}</option>
+                    </select>
+                </label>
+                <div class="view-toggle">
+                    <button type="button" class:chip-active=move || grid_view.get() aria-label=move || tr("files.grid_view") on:click=move |_| grid_view.set(true)><Icon kind="grid" /></button>
+                    <button type="button" class:chip-active=move || !grid_view.get() aria-label=move || tr("files.list_view") on:click=move |_| grid_view.set(false)><Icon kind="list" /></button>
+                </div>
+            </div>
             <Show
-                when=move || !videos.get().is_empty()
+                when=move || !display_videos.get().is_empty()
                 fallback=|| view! { <p>{move || tr("video.empty")}</p> }
             >
-                <table class="video-list">
+                <Show when=move || grid_view.get() fallback=move || view! {
+                    <table class="video-list">
                     <thead>
                         <tr>
                             <th>{move || tr("video.title_col")}</th>
@@ -61,14 +89,17 @@ pub fn VideoPlayer(videos: RwSignal<Vec<FileItem>>) -> impl IntoView {
                     </thead>
                     <tbody>
                         <For
-                            each=move || videos.get()
+                            each=move || display_videos.get()
                             key=|video| video.id.clone()
                             let:video
                         >
                             <VideoRow video=video selected=selected />
                         </For>
                     </tbody>
-                </table>
+                    </table>
+                }>
+                    <VideoGrid videos=display_videos selected=selected />
+                </Show>
             </Show>
             <Show when=move || selected.get().is_some() fallback=|| view! { <></> }>
                 <div class="player" data-testid="video-player">
@@ -114,6 +145,40 @@ pub fn VideoPlayer(videos: RwSignal<Vec<FileItem>>) -> impl IntoView {
                 </div>
             </Show>
         </section>
+    }
+}
+
+/// Purpose-built gallery cards when a generated video thumbnail is not
+/// available yet. Metadata comes directly from the API; no duration or
+/// artwork is invented.
+#[component]
+fn VideoGrid(videos: RwSignal<Vec<FileItem>>, selected: RwSignal<Option<String>>) -> impl IntoView {
+    view! {
+        <div class="video-grid">
+            <For each=move || videos.get() key=|video| video.id.clone() let:video>
+                <VideoCard video=video selected=selected />
+            </For>
+        </div>
+    }
+}
+
+#[component]
+fn VideoCard(video: FileItem, selected: RwSignal<Option<String>>) -> impl IntoView {
+    let id = video.id.clone();
+    let title = video.name.clone();
+    let duration = video.duration_secs.map(format_duration).unwrap_or_default();
+    let size = format_size(video.size_bytes);
+    let select_id = id.clone();
+    view! {
+        <article class:selected=move || selected.get().as_deref() == Some(id.as_str()) class="video-card">
+            <button type="button" class="video-card-preview" on:click=move |_| selected.set(Some(select_id.clone())) aria-label=move || tr("video.play")>
+                <Icon kind="video" /><span class="video-card-play"><Icon kind="play" /></span>
+            </button>
+            <div class="video-card-meta">
+                <strong>{title}</strong>
+                <span>{duration} " · " {size}</span>
+            </div>
+        </article>
     }
 }
 

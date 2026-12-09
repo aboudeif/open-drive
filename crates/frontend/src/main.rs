@@ -25,12 +25,13 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{get_me, provide_session};
 use crate::components::nav::Nav;
+use crate::components::music_player::{PersistentMusicPlayer, provide_audio_player};
 use crate::components::upload_zone::{UploadsPanel, provide_uploads};
 use crate::i18n::{provide_locale, tr};
 use crate::theme::provide_theme;
 use pages::activity_page::ActivityPage;
 use pages::auth::{LoginPage, RegisterPage};
-use pages::files::{FilesPage, TrashPage};
+use pages::files::{FavoritesPage, FilesPage, TrashPage};
 use pages::images::ImagesPage;
 use pages::music::MusicPage;
 use pages::settings::SettingsPage;
@@ -54,11 +55,14 @@ fn Shell() -> impl IntoView {
         }
     });
     view! {
-        <Nav />
-        <main class="page">
-            <Outlet />
-        </main>
-        <UploadsPanel />
+        <div class="app-shell">
+            <Nav />
+            <main class="page">
+                <Outlet />
+            </main>
+            <UploadsPanel />
+            <PersistentMusicPlayer />
+        </div>
     }
 }
 
@@ -80,6 +84,7 @@ fn App() -> impl IntoView {
     provide_theme();
     provide_session();
     provide_uploads();
+    provide_audio_player();
     view! {
         <Router>
             <Routes fallback=|| view! { <NotFoundPage /> }>
@@ -87,6 +92,7 @@ fn App() -> impl IntoView {
                     <Route path=path!("") view=FilesPage />
                     <Route path=path!("files") view=FilesPage />
                     <Route path=path!("trash") view=TrashPage />
+                    <Route path=path!("favorites") view=FavoritesPage />
                     <Route path=path!("images") view=ImagesPage />
                     <Route path=path!("music") view=MusicPage />
                     <Route path=path!("videos") view=VideosPage />

@@ -10,7 +10,6 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{ApiError, FileItem, list_files};
-use crate::components::search::SearchBox;
 use crate::components::video_player::VideoPlayer;
 use crate::i18n::tr;
 
@@ -55,7 +54,7 @@ pub fn VideosPage() -> impl IntoView {
     view! {
         <section class="videos-page" data-testid="videos-page">
             <h1>{move || tr("video.title")}</h1>
-            <SearchBox />
+            <p class="page-subtitle">{move || tr("video.subtitle")}</p>
             <Show when=move || loading.get() fallback=|| view! { <></> }>
                 <p>{move || tr("common.loading")}</p>
             </Show>

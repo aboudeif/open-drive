@@ -19,6 +19,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{logout, use_session};
 use crate::components::icons::{Icon, Logo};
+use crate::components::search::SearchBox;
 use crate::i18n::{Locale, available_locales, set_locale, tr, use_locale};
 use crate::theme::{Theme, set_theme, use_theme};
 
@@ -56,15 +57,28 @@ pub fn Nav() -> impl IntoView {
     };
 
     view! {
-        <header class="app-header">
-            <nav class="nav" aria-label=move || tr("nav.label")>
-                <A href="/" attr:class="brand"><Logo /><span>{move || tr("app.title")}</span></A>
+        <aside class="app-sidebar">
+            <A href="/" attr:class="brand"><Logo /><span>{move || tr("app.title")}</span></A>
+            <nav class="sidebar-nav" aria-label=move || tr("nav.label")>
                 <ul class="nav-links">
-                    <li><A href="/files">{move || tr("nav.files")}</A></li>
-                    <li><A href="/images">{move || tr("nav.images")}</A></li>
-                    <li><A href="/music">{move || tr("nav.music")}</A></li>
-                    <li><A href="/videos">{move || tr("nav.videos")}</A></li>
+                    <li><A href="/files"><Icon kind="folder" /><span>{move || tr("nav.files")}</span></A></li>
+                    <li><A href="/images"><Icon kind="image" /><span>{move || tr("nav.images")}</span></A></li>
+                    <li><A href="/music"><Icon kind="audio" /><span>{move || tr("nav.music")}</span></A></li>
+                    <li><A href="/videos"><Icon kind="video" /><span>{move || tr("nav.videos")}</span></A></li>
+                    <li class="nav-divider"></li>
+                    <li><A href="/activity"><Icon kind="activity" /><span>{move || tr("nav.activity")}</span></A></li>
+                    <li><A href="/favorites"><Icon kind="star" /><span>{move || tr("files.favorites_title")}</span></A></li>
+                    <li><A href="/trash"><Icon kind="trash" /><span>{move || tr("files.trash_title")}</span></A></li>
                 </ul>
+            </nav>
+            <div class="sidebar-footer">
+                <A href="/settings" attr:class="sidebar-settings"><Icon kind="storage" /><span>{move || tr("settings.quota")}</span></A>
+            </div>
+        </aside>
+        <header class="app-header" on:click=close_menu>
+            <nav class="nav" aria-label=move || tr("nav.label")>
+                <SearchBox />
+                <div class="header-spacer"></div>
                 <div class="nav-end">
                     <Show
                         when=move || session.get().is_some()
@@ -110,17 +124,17 @@ pub fn Nav() -> impl IntoView {
                             }
                         }}
                     </button>
-                    <div class="settings-menu-wrap">
+                    <div class="settings-menu-wrap" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
                         <button
                             type="button"
-                            class="btn btn-icon"
+                            class="account-trigger"
                             data-testid="settings-menu-toggle"
                             aria-label=move || tr("nav.settings_menu")
                             aria-haspopup="true"
                             aria-expanded=move || menu_open.get().to_string()
                             on:click=toggle_menu
                         >
-                            <Icon kind="gear" />
+                            <span class="account-initial">{move || session.get().and_then(|user| user.email.chars().next()).unwrap_or('?').to_uppercase().to_string()}</span>
                         </button>
                         <Show when=move || menu_open.get() fallback=|| view! { <></> }>
                             <div
@@ -172,6 +186,11 @@ pub fn Nav() -> impl IntoView {
                                         }}
                                         <span>{move || tr("settings.dark_mode")}</span>
                                     </button>
+                                    <div class="appearance-options" role="group" aria-label=move || tr("settings.theme")>
+                                        <button type="button" class:locale-active=move || theme.get() == Theme::Light on:click=move |_| set_theme(theme, Theme::Light)>{move || tr("settings.theme_light")}</button>
+                                        <button type="button" class:locale-active=move || theme.get() == Theme::Dark on:click=move |_| set_theme(theme, Theme::Dark)>{move || tr("settings.theme_dark")}</button>
+                                        <button type="button" class:locale-active=move || theme.get() == Theme::System on:click=move |_| set_theme(theme, Theme::System)>{move || tr("settings.theme_system")}</button>
+                                    </div>
                                 </div>
                                 <div class="settings-menu-section" on:click=close_menu>
                                     <A href="/activity" attr:class="settings-menu-link">
