@@ -34,7 +34,7 @@ use super::auth::CurrentUser;
 /// Build the search router. Takes the shared state for the
 /// `Router<AppState>` type; handlers read state from the extractor.
 pub fn routes(_state: AppState) -> Router<AppState> {
-    Router::new().route("/v1/search", get(search_handler))
+    Router::new().route("/search", get(search_handler))
 }
 
 /// Query string for `GET /v1/search`: the raw user query plus the
@@ -252,7 +252,7 @@ mod tests {
 
     fn test_app(state: AppState) -> axum::Router {
         Router::new()
-            .merge(routes(state.clone()))
+            .nest("/v1", routes(state.clone()))
             .layer(axum::middleware::from_fn(test_auth_middleware))
             .with_state(state)
     }

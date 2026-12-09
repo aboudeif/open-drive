@@ -5,10 +5,12 @@
 //! a service in `open-drive-core`. No business rule lives in a handler.
 
 pub mod activity;
+pub mod api_v1;
 pub mod auth;
 pub mod auth_api;
 pub mod comments;
 pub mod compression;
+pub mod envelope;
 pub mod favorites;
 pub mod files;
 pub mod media;

@@ -68,22 +68,22 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .saturating_add(MULTIPART_FORM_OVERHEAD_BYTES);
     Router::new()
         .route(
-            "/v1/files",
+            "/files",
             get(list_files_handler)
                 .post(create_handler)
                 .layer(DefaultBodyLimit::max(multipart_limit)),
         )
         .route(
-            "/v1/files/{id}",
+            "/files/{id}",
             get(get_item_handler)
                 .patch(patch_handler)
                 .delete(delete_handler),
         )
-        .route("/v1/files/{id}/content", get(download_handler))
-        .route("/v1/files/{id}/restore", post(restore_handler))
-        .route("/v1/files/{id}/versions", get(list_versions_handler))
+        .route("/files/{id}/content", get(download_handler))
+        .route("/files/{id}/restore", post(restore_handler))
+        .route("/files/{id}/versions", get(list_versions_handler))
         .route(
-            "/v1/files/{id}/versions/{version_id}/restore",
+            "/files/{id}/versions/{version_id}/restore",
             post(restore_version_handler),
         )
 }
@@ -172,10 +172,15 @@ async fn get_item_handler(
 
 /// Download query: `?variant=original|compressed` (FR-F7). `original`
 /// is the default; `compressed` serves the latest compression report's
-/// derived blob when one exists, else the original.
+/// derived blob when one exists, else the original. `?download=1` marks
+/// the request as a download: the response carries
+/// `Content-Disposition: attachment`; without it the response is inline
+/// (no `Content-Disposition` header), so media preview and playback
+/// keep working on the same endpoint.
 #[derive(Debug, Deserialize)]
 pub struct DownloadQuery {
     pub variant: Option<String>,
+    pub download: Option<bool>,
 }
 
 async fn download_handler(
@@ -222,7 +227,14 @@ async fn download_handler(
                     let _ = tx.commit().await;
                 }
             });
-            serve_download(&state, &target, &headers, &content_type).await
+            serve_download(
+                &state,
+                &target,
+                &headers,
+                &content_type,
+                query.download.unwrap_or(false),
+            )
+            .await
         }
         // Not a downloadable file: it may be a folder, whose download
         // is a ZIP archive (FR-F10) — or nothing at all. A folder used
@@ -324,13 +336,12 @@ async fn serve_folder_zip(
     Ok((StatusCode::OK, response_headers, Body::from_stream(stream)).into_response())
 }
 
-/// `Content-Disposition` for a folder ZIP: `attachment` with the
-/// archive named `<folder-name>.zip`. The `filename` fallback is the
-/// name sanitised to printable ASCII; `filename*` carries the exact
-/// name percent-encoded per RFC 5987, so non-ASCII names survive.
-fn zip_content_disposition(folder_name: &str) -> String {
-    let archive_name = format!("{folder_name}.zip");
-    let fallback: String = archive_name
+/// `Content-Disposition: attachment` for a file name. The `filename`
+/// fallback is the name sanitised to printable ASCII; `filename*`
+/// carries the exact name percent-encoded per RFC 5987, so non-ASCII
+/// names survive.
+pub(crate) fn attachment_disposition(file_name: &str) -> String {
+    let fallback: String = file_name
         .chars()
         .map(|c| {
             if c.is_ascii_graphic() && c != '"' && c != '\\' {
@@ -341,7 +352,7 @@ fn zip_content_disposition(folder_name: &str) -> String {
         })
         .collect();
     let mut encoded = String::new();
-    for byte in archive_name.as_bytes() {
+    for byte in file_name.as_bytes() {
         let byte = *byte;
         if byte.is_ascii_alphanumeric()
             || matches!(
@@ -355,6 +366,12 @@ fn zip_content_disposition(folder_name: &str) -> String {
         }
     }
     format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+/// `Content-Disposition` for a folder ZIP: `attachment` with the
+/// archive named `<folder-name>.zip`.
+fn zip_content_disposition(folder_name: &str) -> String {
+    attachment_disposition(&format!("{folder_name}.zip"))
 }
 
 /// A folder ZIP streamed from its temp file, deleting the temp file
@@ -410,12 +427,15 @@ impl Drop for ZipFileStream {
 /// unsatisfiable (416) from one resolved [`DownloadTarget`]. Reused by
 /// the share-content endpoint (`routes::shares`), which serves the same
 /// bytes without recording a `file.downloaded` event — that audit spawn
-/// lives in [`download_handler`], NOT here.
+/// lives in [`download_handler`], NOT here. `attachment` adds
+/// `Content-Disposition: attachment` (a download); without it the
+/// response is inline and carries no `Content-Disposition` header.
 pub(crate) async fn serve_download(
     state: &AppState,
     target: &DownloadTarget,
     headers: &HeaderMap,
     content_type: &str,
+    attachment: bool,
 ) -> AppResult<Response> {
     // `If-Range` honoured: only a matching ETag (or `*`) keeps the
     // range; anything else falls back to the full response (FR-F4).
@@ -444,6 +464,13 @@ pub(crate) async fn serve_download(
             );
             set_header(&mut response_headers, ACCEPT_RANGES, "bytes");
             set_header(&mut response_headers, ETAG, &target.etag);
+            if attachment {
+                set_header(
+                    &mut response_headers,
+                    CONTENT_DISPOSITION,
+                    &attachment_disposition(&target.name),
+                );
+            }
             Ok((StatusCode::OK, response_headers, Body::from_stream(stream)).into_response())
         }
         RangeOutcome::Ranged { start, end } => {
@@ -463,6 +490,13 @@ pub(crate) async fn serve_download(
             );
             set_header(&mut response_headers, ACCEPT_RANGES, "bytes");
             set_header(&mut response_headers, ETAG, &target.etag);
+            if attachment {
+                set_header(
+                    &mut response_headers,
+                    CONTENT_DISPOSITION,
+                    &attachment_disposition(&target.name),
+                );
+            }
             Ok((
                 StatusCode::PARTIAL_CONTENT,
                 response_headers,

@@ -78,9 +78,12 @@ pub async fn stream4_app() -> Stream4App {
     let db = Db::connect(&config).await.expect("migrations must apply");
     let blobs = LocalBlobStore::new(dir.join("blobs"));
     let state = AppState::new(config.clone(), db.clone(), blobs.clone());
-    let app: Router<AppState> = Router::new()
-        .merge(compression_routes(state.clone()))
-        .merge(media_routes(state.clone()));
+    let app: Router<AppState> = Router::new().nest(
+        "/v1",
+        Router::new()
+            .merge(compression_routes(state.clone()))
+            .merge(media_routes(state.clone())),
+    );
     let app = app
         .layer(axum::middleware::from_fn(test_auth_middleware))
         .with_state(state);

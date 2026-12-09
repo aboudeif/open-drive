@@ -36,24 +36,24 @@ use super::auth::{CurrentUser, request_meta};
 pub fn routes(_state: AppState) -> Router<AppState> {
     Router::new()
         .route(
-            "/v1/files/{id}/comments",
+            "/files/{id}/comments",
             get(list_comments_handler).post(create_comment_handler),
         )
         .route(
-            "/v1/files/{id}/comments/{comment_id}/replies",
+            "/files/{id}/comments/{comment_id}/replies",
             post(create_reply_handler),
         )
         .route(
-            "/v1/files/{id}/comments/read",
+            "/files/{id}/comments/read",
             post(mark_comments_read_handler),
         )
         .route(
-            "/v1/files/{id}/comments/{comment_id}",
+            "/files/{id}/comments/{comment_id}",
             patch(edit_comment_handler).delete(delete_comment_handler),
         )
-        .route("/v1/notifications", get(list_notifications_handler))
-        .route("/v1/notifications/{id}/read", post(mark_read_handler))
-        .route("/v1/notifications/read-all", post(mark_all_read_handler))
+        .route("/notifications", get(list_notifications_handler))
+        .route("/notifications/{id}/read", post(mark_read_handler))
+        .route("/notifications/read-all", post(mark_all_read_handler))
 }
 
 /// Listing query: cursor pagination plus the tombstone flag.

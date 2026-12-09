@@ -70,15 +70,15 @@ const API_KEY_HEADER_NAME: &str = "x-api-key";
 pub fn routes(state: AppState) -> Router<AppState> {
     let _ = state;
     Router::new()
-        .route("/v1/auth/register", post(register))
-        .route("/v1/auth/login", post(login))
-        .route("/v1/auth/logout", post(logout))
-        .route("/v1/auth/change-password", post(change_password))
-        .route("/v1/users/me", get(get_me).patch(update_me))
-        .route("/v1/users/me/quota", get(get_quota))
-        .route("/v1/tokens/upload", post(mint_upload_token))
-        .route("/v1/api-keys", post(create_api_key).get(list_api_keys))
-        .route("/v1/api-keys/{id}", delete(revoke_api_key))
+        .route("/auth/register", post(register))
+        .route("/auth/login", post(login))
+        .route("/auth/logout", post(logout))
+        .route("/auth/change-password", post(change_password))
+        .route("/users/me", get(get_me).patch(update_me))
+        .route("/users/me/quota", get(get_quota))
+        .route("/tokens/upload", post(mint_upload_token))
+        .route("/api-keys", post(create_api_key).get(list_api_keys))
+        .route("/api-keys/{id}", delete(revoke_api_key))
 }
 
 /// Auth middleware for the other streams (see the module docs).

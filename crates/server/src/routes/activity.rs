@@ -32,9 +32,9 @@ const DEFAULT_EXPORT_FORMAT: &str = "csv";
 /// Build the activity router.
 pub fn routes(_state: AppState) -> Router<AppState> {
     Router::new()
-        .route("/v1/files/{id}/activity", get(file_timeline_handler))
-        .route("/v1/activity", get(log_handler))
-        .route("/v1/activity/export", get(export_handler))
+        .route("/files/{id}/activity", get(file_timeline_handler))
+        .route("/activity", get(log_handler))
+        .route("/activity/export", get(export_handler))
 }
 
 /// Timeline query: filter chips + cursor pagination.

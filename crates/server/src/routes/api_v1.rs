@@ -1,0 +1,148 @@
+//! `/api/v1`-only routes (Phase 1).
+//!
+//! The shared API routes (files, favorites, search, activity, …) are
+//! mounted under both `/v1` and `/api/v1` by `app::build_router` with
+//! the same resource paths; this module holds only the endpoints that
+//! exist under `/api/v1` and have no `/v1` counterpart:
+//!
+//! - `POST /api/v1/nodes/{id}/move` — move a file or folder (1.6).
+//! - `GET /api/v1/nodes/{id}/path` — breadcrumb path, root first (1.6).
+//! - `GET /api/v1/activity/{id}` — one log event (1.7).
+//! - `GET /api/v1/shares` — the caller's own share links (1.8).
+//!
+//! Responses here are bare JSON like everywhere else; the
+//! `{data, meta}` / `{error}` envelope is applied by the
+//! [`envelope::api_envelope`] middleware that layers over the
+//! `/api/v1` nest.
+
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+
+use crate::state::AppState;
+use open_drive_core::error::{AppError, AppResult};
+use open_drive_core::services::activity::get_log_event;
+use open_drive_core::services::files::{
+    ListItem, enrich_file_favorites, enrich_folder_aggregates, move_node, node_path,
+};
+use open_drive_core::services::shares::list_shares_for_user;
+use open_drive_core::types::{Cursor, PageParams, SortOrder};
+
+use super::auth::{CurrentUser, request_meta};
+
+/// Build the `/api/v1`-only router. Paths are relative; the router
+/// is merged into the `/api/v1` nest by `app::build_router`.
+pub fn routes(_state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/nodes/{id}/move", post(move_node_handler))
+        .route("/nodes/{id}/path", get(node_path_handler))
+        .route("/activity/{id}", get(activity_event_handler))
+        .route("/shares", get(list_own_shares_handler))
+}
+
+/// Move body: `{"parent_id": <folder id | null>, "base_version": n}`.
+/// The `parent_id` key is required; `null` moves the node to the root
+/// folder. `base_version` is the optimistic-concurrency guard (the
+/// same value `PATCH /files/{id}` takes).
+#[derive(Debug, Deserialize)]
+pub struct MoveRequest {
+    pub parent_id: Option<Option<String>>,
+    pub base_version: i64,
+}
+
+/// `POST /api/v1/nodes/{id}/move` — move a file or folder to another
+/// folder (1.6). Moving to the node's current parent is a no-op that
+/// returns the node unchanged (no version bump). The response is the
+/// moved node, enriched like `GET /files/{id}`.
+async fn move_node_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MoveRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let meta = request_meta(&headers);
+    let parent_id = match req.parent_id {
+        Some(parent_id) => parent_id,
+        None => return Err(AppError::validation_failed("node.invalid_move")),
+    };
+    let mut item = move_node(
+        &state.db,
+        &user.as_actor(),
+        &meta,
+        &id,
+        parent_id.as_deref(),
+        req.base_version,
+    )
+    .await?;
+    match &mut item {
+        ListItem::File(file) => {
+            enrich_file_favorites(&state.db, &user.id, std::slice::from_mut(file)).await?;
+        }
+        ListItem::Folder(folder) => {
+            enrich_folder_aggregates(&state.db, &user.id, std::slice::from_mut(folder), false)
+                .await?;
+        }
+    }
+    Ok(Json(serde_json::to_value(item)?))
+}
+
+/// `GET /api/v1/nodes/{id}/path` — breadcrumb path for a file or
+/// folder (1.6): the root folder first, the node itself last.
+async fn node_path_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let segments = node_path(&state.db, &user.as_actor(), &id).await?;
+    Ok(Json(serde_json::to_value(segments)?))
+}
+
+/// `GET /api/v1/activity/{id}` — one log event by id (1.7).
+/// Non-admin callers see only their own rows; any other id is
+/// `NotFound` (no existence oracle).
+async fn activity_event_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let event = get_log_event(&state.db, &user.as_actor(), &id).await?;
+    Ok(Json(serde_json::to_value(event)?))
+}
+
+/// Own-shares query: cursor pagination plus sort direction
+/// (`asc` / `desc`, default). The only sort key is `created_at`.
+#[derive(Debug, Deserialize)]
+pub struct OwnSharesQuery {
+    /// Sort direction: `asc` / `desc` (default).
+    pub order: Option<String>,
+    pub page_size: Option<u32>,
+    pub page_token: Option<String>,
+}
+
+/// `GET /api/v1/shares` — the caller's own share links (1.8),
+/// newest first by default. Even an admin sees only the links they
+/// created.
+async fn list_own_shares_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Query(query): Query<OwnSharesQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let params = PageParams {
+        page_size: query.page_size,
+        page_token: query.page_token,
+    };
+    let page_size = params.page_size();
+    let cursor = match &params.page_token {
+        Some(token) => Some(Cursor::decode(token)?),
+        None => None,
+    };
+    let order = match query.order.as_deref() {
+        Some(value) => SortOrder::parse(value)?,
+        None => SortOrder::Desc,
+    };
+    let page = list_shares_for_user(&state.db, &user.as_actor(), page_size, order, cursor).await?;
+    Ok(Json(serde_json::to_value(page)?))
+}

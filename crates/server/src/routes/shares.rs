@@ -63,17 +63,18 @@ use super::files::{FALLBACK_CONTENT_TYPE, serve_download, upload_multipart_as};
 /// Build the shares router. Takes the shared state for the
 /// `Router<AppState>` type; handlers read state from the extractor.
 /// The file-drop upload route carries the same multipart body limit as
-/// `POST /v1/files`.
+/// `POST /v1/files`. Paths are relative: the router is mounted under
+/// both `/v1` and `/api/v1` by `app::build_router`.
 pub fn routes(state: AppState) -> Router<AppState> {
     let multipart_limit = usize::try_from(state.config.small_upload_max_bytes)
         .unwrap_or(usize::MAX)
         .saturating_add(MULTIPART_FORM_OVERHEAD_BYTES);
     Router::new()
-        .route("/v1/shares", post(create_share_handler))
-        .route("/v1/shares/{token}", get(public_metadata_handler))
-        .route("/v1/shares/{token}/unlock", post(unlock_share_handler))
+        .route("/shares", post(create_share_handler))
+        .route("/shares/{token}", get(public_metadata_handler))
+        .route("/shares/{token}/unlock", post(unlock_share_handler))
         .route(
-            "/v1/shares/{token}/upload",
+            "/shares/{token}/upload",
             post(share_upload_handler).layer(DefaultBodyLimit::max(multipart_limit)),
         )
         .route(
@@ -81,10 +82,17 @@ pub fn routes(state: AppState) -> Router<AppState> {
             // axum/matchit rejects two routes of the same shape with
             // different parameter names (`{id}` vs `{token}`). The
             // handlers read the segment positionally as the share id.
-            "/v1/shares/{token}",
+            "/shares/{token}",
             patch(update_share_handler).delete(revoke_share_handler),
         )
-        .route("/v1/files/{id}/shares", get(list_file_shares_handler))
+        .route("/files/{id}/shares", get(list_file_shares_handler))
+}
+
+/// Public share-embed routes. These live at the top level (`/s/...`),
+/// outside both API prefixes, so they are registered separately by
+/// `app::build_router` and never nested under `/v1` or `/api/v1`.
+pub fn public_routes(_state: AppState) -> Router<AppState> {
+    Router::new()
         .route("/s/{token}/preview", get(preview_handler))
         .route("/s/{token}/content", get(share_content_handler))
 }
@@ -310,10 +318,13 @@ async fn share_upload_handler(
 /// Query for the share content endpoint: the file to download
 /// (required) plus an optional session, for password-protected links
 /// (the `X-Share-Session` header wins when both are present).
+/// `?download=1` marks the request as a download (`Content-Disposition:
+/// attachment`); without it the response is inline.
 #[derive(Debug, Deserialize)]
 pub struct ShareContentQuery {
     pub file_id: String,
     pub session: Option<String>,
+    pub download: Option<bool>,
 }
 
 /// `GET /s/{token}/content` — download one file through a link
@@ -370,5 +381,12 @@ async fn share_content_handler(
         .detected_mime
         .clone()
         .unwrap_or_else(|| FALLBACK_CONTENT_TYPE.to_string());
-    serve_download(&state, &target, &headers, &content_type).await
+    serve_download(
+        &state,
+        &target,
+        &headers,
+        &content_type,
+        query.download.unwrap_or(false),
+    )
+    .await
 }

@@ -33,7 +33,7 @@ use crate::state::AppState;
 /// `app.rs` applies the state (axum merges sub-routers before the
 /// single top-level `with_state` call).
 pub fn routes(_state: AppState) -> Router<AppState> {
-    Router::new().route("/v1/files/{id}/compression", get(get_compression_report))
+    Router::new().route("/files/{id}/compression", get(get_compression_report))
 }
 
 /// Latest compression report for a file, or 404 when no compression

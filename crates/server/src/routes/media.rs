@@ -40,7 +40,7 @@ pub struct ThumbnailQuery {
 /// state (axum merges sub-routers before the single top-level
 /// `with_state` call).
 pub fn routes(_state: AppState) -> Router<AppState> {
-    Router::new().route("/v1/files/{id}/thumbnail", get(get_thumbnail))
+    Router::new().route("/files/{id}/thumbnail", get(get_thumbnail))
 }
 
 /// Serve one derived thumbnail PNG, or 404 when it was never generated

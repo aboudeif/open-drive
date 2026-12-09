@@ -22,6 +22,7 @@ use open_drive::routes::auth::test_auth_middleware;
 use open_drive::routes::comments::routes as comments_routes;
 use open_drive::routes::favorites::routes as favorites_routes;
 use open_drive::routes::shares::routes as shares_routes;
+use open_drive::routes::shares::public_routes as shares_public_routes;
 use open_drive::state::AppState;
 use open_drive_core::config::Config;
 use open_drive_core::db::{Db, now_epoch_ms};
@@ -68,10 +69,17 @@ pub async fn test_app() -> TestApp {
         LocalBlobStore::new(dir.join("blobs")),
     );
     let app: Router<AppState> = Router::new()
-        .merge(shares_routes(state.clone()))
-        .merge(comments_routes(state.clone()))
-        .merge(favorites_routes(state.clone()))
-        .merge(activity_routes(state.clone()));
+        .nest(
+            "/v1",
+            Router::new()
+                .merge(shares_routes(state.clone()))
+                .merge(comments_routes(state.clone()))
+                .merge(favorites_routes(state.clone()))
+                .merge(activity_routes(state.clone())),
+        )
+        // The public share-embed routes live outside both API
+        // prefixes, like in production (`app::build_router`).
+        .merge(shares_public_routes(state.clone()));
     let app = app
         .layer(axum::middleware::from_fn(test_auth_middleware))
         .with_state(state);

@@ -15,12 +15,10 @@ use super::auth::CurrentUser;
 use crate::state::AppState;
 
 pub fn routes(_state: AppState) -> Router<AppState> {
-    Router::new()
-        .route("/v1/favorites", get(list_handler))
-        .route(
-            "/v1/files/{id}/favorite",
-            put(add_handler).delete(remove_handler),
-        )
+    Router::new().route("/favorites", get(list_handler)).route(
+        "/files/{id}/favorite",
+        put(add_handler).delete(remove_handler),
+    )
 }
 
 #[derive(Debug, Deserialize)]

@@ -73,7 +73,8 @@ async fn test_app() -> (Router, AppState) {
                 state.clone(),
                 auth_middleware,
             ));
-    let app = routes(state.clone())
+    let app = Router::new()
+        .nest("/v1", routes(state.clone()))
         .merge(probe_router)
         .with_state(state.clone());
     (app, state)

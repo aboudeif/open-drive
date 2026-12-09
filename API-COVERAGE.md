@@ -211,7 +211,73 @@ tree, all covered by the frontend/E2E): `GET /v1/uploads/{id}`,
 `GET /s/{token}/content`, `POST /v1/files/{id}/comments/read`,
 `GET /v1/files?trash=true`, `GET /v1/files/{id}/content?variant=`.
 All route modules register full `/v1/...` paths and are merged at the
-top level of the router (no `/v1` nest).
+top level of the router (no `/v1` nest). — *Superseded by the Phase 1
+dual mount below (2026-12-09): route modules now register relative
+paths and are mounted under both `/v1` and `/api/v1`.*
+
+## Phase 1 — `/api/v1` mount, envelope, and new endpoints (2026-12-09)
+
+The API is mounted twice (`app::build_router`): under `/v1` with the
+current bare-body responses untouched, and under `/api/v1` with the
+`{data, meta}` / `{error}` envelope applied by
+`routes::envelope::api_envelope` (Phase 1 item 1.1). Every shared
+route exists under both prefixes with the same resource paths
+(`files`, `favorites`, `search`, `activity`, `shares`, `uploads`, …);
+the full rename to the spec's resource names (`files` → `nodes`,
+`users/me` → `me`) is deferred to the frontend-switch batch. The
+public share-embed routes (`/s/{token}/preview`, `/s/{token}/content`)
+live outside both prefixes. The tus creation `Location` header uses
+the prefix the client called (`/api/v1/uploads/{id}` vs
+`/v1/uploads/{id}`).
+
+Envelope (on `/api/v1` only): success `{data: <body>, meta:
+{request_id, …}}`; paginated bodies unwrap into `data` (items/rows)
+with the pagination keys in `meta` (`next_cursor`/`has_more` come
+from the paginated shape). Error `{error: {code, message, details,
+request_id}}` — `details` only for `validation_failed`, carrying
+`{"detail": <message_key>}`. `X-Request-Id` is echoed on every
+`/api/v1` response (incoming header, or generated). Non-JSON bodies
+(downloads, thumbnails, folder ZIPs, CSV export, tus bodies), 204s
+and `Content-Disposition: attachment` responses pass through
+unchanged. `/v1` responses are byte-identical to before.
+
+New `/api/v1`-only endpoints (`routes::api_v1`):
+
+| Endpoint | Item | Notes |
+|---|---|---|
+| `POST /api/v1/nodes/{id}/move` | 1.6 | Body `{"parent_id": <folder id \| null>, "base_version": n}`; `null` = root. No-op when already in the target folder. Returns the moved node, enriched like `GET /files/{id}`. |
+| `GET /api/v1/nodes/{id}/path` | 1.6 | Breadcrumb: root folder first, the node itself last. |
+| `GET /api/v1/activity/{id}` | 1.7 | One log event; non-admins see only their own rows, otherwise `NotFound`. |
+| `GET /api/v1/shares` | 1.8 | The caller's own share links only (even for admins), newest first by default; cursor-paginated, `order=asc\|desc`. |
+
+Other Phase 1 behaviour changes (both prefixes):
+
+- Node DTOs (1.4): `FileDto` gains `kind: "file"`, canonical
+  `mime_type` (legacy `detected_mime`/`extension_mime` kept),
+  `checksum` + `checksum_algorithm: "blake3"`, `thumbnail_url`
+  (relative `files/{id}/thumbnail?size=256`, images only),
+  `is_favorite`, and `capabilities` (8 booleans). `FolderDto` gains
+  `kind: "folder"`, `child_count` (direct live children), `size_bytes`
+  (subtree aggregate of live files' current versions), and
+  `capabilities`. Listings and single-item responses are enriched.
+- Sort/order (1.5): `sort`/`order` on the files listing
+  (`created_at`/`updated_at`/`name`/`size`), favorites
+  (`favorited_at`/`created_at`/`updated_at`/`name`/`size`), activity
+  log and per-file timeline (`occurred_at`), comments, notifications,
+  API keys and per-file shares (`created_at`), versions (`version`).
+  Search gains `scope` (`all` / `folder`, `parent_id` alone implies
+  folder scope), `kind` (`image`/`audio`/`video`/`other`), and `sort`
+  (`relevance` default / `updated_at` / `name` / `created_at`). Search
+  results are files only (folders are Phase 3). Activity log and
+  export gain `category`/`target_type` filters (1.7; `category` was
+  silently ignored before).
+- Downloads (1.12): `GET /files/{id}/content?download=1` (and
+  `GET /s/{token}/content?download=1`) returns
+  `Content-Disposition: attachment`; without it the response stays
+  inline with no `Content-Disposition` header, so media preview and
+  playback are unaffected. Folder ZIPs are always attachments.
+- Favorites (1.13): the list orders by `favorites.created_at DESC`
+  (was file creation order).
 
 **Upload-JWT tus auth (coordinator fix, found while un-skipping the
 SDK test).** No tus handler accepted a minted upload JWT: all five

@@ -129,9 +129,9 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
 /// past it). All other routes keep the default body limit.
 pub fn routes(_state: AppState) -> Router<AppState> {
     Router::new()
-        .route("/v1/uploads", post(create_handler).options(options_handler))
+        .route("/uploads", post(create_handler).options(options_handler))
         .route(
-            "/v1/uploads/{id}",
+            "/uploads/{id}",
             get(get_upload_handler)
                 .head(head_handler)
                 .patch(patch_handler)
@@ -250,7 +250,15 @@ async fn create_handler(
         }
         (requested, bound) => requested.or_else(|| bound.clone()),
     };
-    let result = create_inner(&state, &caller, &headers, folder_id, request).await;
+    let result = create_inner(
+        &state,
+        &caller,
+        &headers,
+        folder_id,
+        request.uri().path().to_string(),
+        request,
+    )
+    .await;
     match result {
         Ok(response) => response,
         Err(err) => tus_error_response(err),
@@ -262,6 +270,7 @@ async fn create_inner(
     caller: &TusCaller,
     headers: &HeaderMap,
     folder_id: Option<String>,
+    request_path: String,
     request: Request,
 ) -> AppResult<Response> {
     let upload_length: u64 = header_str(headers, "upload-length")
@@ -321,9 +330,20 @@ async fn create_inner(
         completed_file_id = outcome.completed.map(|completed| completed.file_id);
     }
     let mut response_headers = tus_headers();
+    // The `Location` is built from the configured public URL, but the
+    // API prefix must match the one the client used: a creation under
+    // `/api/v1/uploads` must point at `/api/v1/uploads/{id}`, not
+    // `/v1/uploads/{id}` (the nested router strips the prefix, so the
+    // handler reads it from the request path before it is consumed).
+    let api_prefix = if request_path.starts_with("/api/v1/") {
+        "/api/v1"
+    } else {
+        "/v1"
+    };
     let location = format!(
-        "{}/v1/uploads/{}",
+        "{}{}/uploads/{}",
         state.config.public_url.trim_end_matches('/'),
+        api_prefix,
         session.id
     );
     set_header(&mut response_headers, LOCATION.as_str(), &location);

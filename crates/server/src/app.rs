@@ -1,9 +1,23 @@
 //! Router construction (doc 03 §5).
 //!
-//! Every route module registers FULL paths (`/v1/...`, plus the share
-//! preview embed `/s/{token}/preview`), so all routers merge at the
-//! top level — there is no `/v1` nest. The auth middleware (permissive:
-//! it only inserts `CurrentUser` when a valid credential is present)
+//! Every route module registers RELATIVE paths (`/files`, `/search`,
+//! …) and the modules are merged into one API router, which is then
+//! mounted twice:
+//!
+//! - under `/v1` — the legacy mount, with the current bare-body
+//!   responses untouched (the frontend still calls it until the
+//!   frontend-switch batch);
+//! - under `/api/v1` — the new mount, layered with the
+//!   [`envelope::api_envelope`] middleware, which re-wraps JSON bodies
+//!   in the `{data, meta}` / `{error}` envelope (Phase 1 item 1.1),
+//!   and merged with the `/api/v1`-only routes
+//!   (`routes::api_v1`: node move/path, single activity event, own
+//!   shares list).
+//!
+//! The public share-embed routes (`/s/{token}/preview`,
+//! `/s/{token}/content`) live outside both prefixes and are
+//! registered at the top level. The auth middleware (permissive: it
+//! only inserts `CurrentUser` when a valid credential is present)
 //! layers over the whole router; dynamic per-key CORS and the
 //! app-wide security headers wrap everything, including the static
 //! frontend fallback. No fake/stub handlers are registered — an
@@ -21,14 +35,11 @@ use crate::state::AppState;
 
 /// Build the application router from shared state.
 ///
-/// Every route module registers FULL paths (`/v1/...`, plus the share
-/// preview embed `/s/{token}/preview`), so all routers merge at the
-/// TOP LEVEL — there is no `/v1` nest (nesting would produce
-/// `/v1/v1/...` paths).
+/// The API modules register relative paths and are merged into one
+/// router, mounted under both `/v1` (bare bodies) and `/api/v1`
+/// (enveloped bodies, plus the `/api/v1`-only routes).
 pub fn build_router(state: AppState) -> Router {
-    let mut router = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
+    let api = Router::new()
         .merge(crate::routes::auth_api::routes(state.clone()))
         .merge(crate::routes::files::routes(state.clone()))
         .merge(crate::routes::favorites::routes(state.clone()))
@@ -38,7 +49,17 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::routes::shares::routes(state.clone()))
         .merge(crate::routes::compression::routes(state.clone()))
         .merge(crate::routes::media::routes(state.clone()))
-        .merge(crate::routes::search::routes(state.clone()))
+        .merge(crate::routes::search::routes(state.clone()));
+    let api_v1 = api
+        .clone()
+        .merge(crate::routes::api_v1::routes(state.clone()))
+        .layer(from_fn(crate::routes::envelope::api_envelope));
+    let mut router = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .nest("/v1", api)
+        .nest("/api/v1", api_v1)
+        .merge(crate::routes::shares::public_routes(state.clone()))
         // The auth middleware only inserts `CurrentUser` when a valid
         // credential is present and never rejects, so it can sit on the
         // whole router: `/healthz`, public share routes and the static

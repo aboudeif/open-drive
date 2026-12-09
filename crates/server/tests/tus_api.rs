@@ -75,9 +75,12 @@ async fn test_app() -> TestApp {
         db.clone(),
         LocalBlobStore::new(dir.join("blobs")),
     );
-    let app: Router<AppState> = Router::new()
-        .merge(files_routes(state.clone()))
-        .merge(tus_routes(state.clone()));
+    let app: Router<AppState> = Router::new().nest(
+        "/v1",
+        Router::new()
+            .merge(files_routes(state.clone()))
+            .merge(tus_routes(state.clone())),
+    );
     let app = app
         .layer(axum::middleware::from_fn(test_auth_middleware))
         .with_state(state);
