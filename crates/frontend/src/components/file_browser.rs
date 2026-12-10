@@ -1275,7 +1275,8 @@ pub fn NodeContextMenu(
 ) -> impl IntoView {
     let item_id = item.id.clone();
     let toggle_id = item.id.clone();
-    let is_open = Signal::derive(move || open_context_id.get().as_deref() == Some(item_id.as_str()));
+    let is_open =
+        Signal::derive(move || open_context_id.get().as_deref() == Some(item_id.as_str()));
     let is_folder = item.is_folder();
     let is_fav = item.is_favorite || use_context::<FavoriteMode>().is_some_and(|mode| mode.0);
     let caps = item.capabilities.clone();

@@ -56,9 +56,8 @@ use open_drive_core::services::files::{
     collect_folder_zip_entries, create_folder, enrich_file_favorites, enrich_folder_aggregates,
     finalize_upload, get_file, get_file_including_deleted, get_folder, get_item, list_all_files,
     list_children, load_download_variant, parse_range, permanently_delete_file,
-    permanently_delete_folder,
-    rename_or_move_file, rename_or_move_folder, restore_file, restore_folder, trash_file,
-    trash_folder, write_folder_zip,
+    permanently_delete_folder, rename_or_move_file, rename_or_move_folder, restore_file,
+    restore_folder, trash_file, trash_folder, write_folder_zip,
 };
 use open_drive_core::services::media::ThumbnailStore;
 use open_drive_core::services::versions::{list_versions, restore_version};

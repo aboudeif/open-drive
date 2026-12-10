@@ -67,11 +67,7 @@ pub fn use_audio_player() -> AudioPlayer {
 impl AudioPlayer {
     pub fn play_in_queue(&self, tracks: Vec<FileItem>, index: usize) {
         if let Some(track) = tracks.get(index).cloned() {
-            let same_track = self
-                .current
-                .get_untracked()
-                .as_ref()
-                .map(|c| c.id.as_str())
+            let same_track = self.current.get_untracked().as_ref().map(|c| c.id.as_str())
                 == Some(track.id.as_str());
             let dur = track.duration_secs.unwrap_or(0.0);
             self.queue.set(tracks);
@@ -92,13 +88,7 @@ impl AudioPlayer {
     }
 
     pub fn play_track_or_toggle(&self, track: FileItem, tracks: Vec<FileItem>) {
-        if self
-            .current
-            .get_untracked()
-            .as_ref()
-            .map(|c| c.id.as_str())
-            == Some(track.id.as_str())
-        {
+        if self.current.get_untracked().as_ref().map(|c| c.id.as_str()) == Some(track.id.as_str()) {
             self.toggle_play();
         } else if let Some(idx) = tracks.iter().position(|t| t.id == track.id) {
             self.play_in_queue(tracks, idx);

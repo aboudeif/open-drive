@@ -16,12 +16,7 @@ pub fn FilesPage() -> impl IntoView {
 #[component]
 pub fn FolderPage() -> impl IntoView {
     let params = use_params_map();
-    let folder_id = Signal::derive(move || {
-        params
-            .get()
-            .get("id")
-            .filter(|id| !id.is_empty())
-    });
+    let folder_id = Signal::derive(move || params.get().get("id").filter(|id| !id.is_empty()));
     view! {
         <FileBrowser
             category=""

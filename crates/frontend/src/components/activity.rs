@@ -149,11 +149,7 @@ pub fn ActivityTimeline(file_id: Option<String>) -> AnyView {
         {
             spawn_local(async move {
                 if let Ok(file) = get_file(&fid).await
-                    && selected
-                        .get()
-                        .and_then(|e| e.file_id)
-                        .as_deref()
-                        == Some(fid.as_str())
+                    && selected.get().and_then(|e| e.file_id).as_deref() == Some(fid.as_str())
                 {
                     selected_file.set(Some(file));
                 }

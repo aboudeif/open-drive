@@ -109,10 +109,7 @@ fn icon_paths(kind: &str) -> (&'static str, bool) {
         "pause" => ("M8 5h3v14H8zM13 5h3v14h-3z", true),
         "skip-back" => ("M19 5l-9 7 9 7V5zM5 5h2v14H5z", true),
         "skip-forward" => ("M5 5l9 7-9 7V5zM17 5h2v14h-2z", true),
-        "shuffle" => (
-            "M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5",
-            false,
-        ),
+        "shuffle" => ("M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5", false),
         "repeat" => (
             "M17 1l4 4-4 4M3 11V9a4 4 0 0 1 4-4h14M7 23l-4-4 4-4M21 13v2a4 4 0 0 1-4 4H3",
             false,
@@ -122,18 +119,12 @@ fn icon_paths(kind: &str) -> (&'static str, bool) {
             false,
         ),
         "volume-mute" => ("M11 5L6 9H2v6h4l5 4V5zM22 9l-6 6M16 9l6 6", false),
-        "refresh" => (
-            "M21 12a9 9 0 1 1-2.64-6.36M21 4v5h-5",
-            false,
-        ),
+        "refresh" => ("M21 12a9 9 0 1 1-2.64-6.36M21 4v5h-5", false),
         "zoom-in" => (
             "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5M11 8v6M8 11h6",
             false,
         ),
-        "maximize" => (
-            "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7",
-            false,
-        ),
+        "maximize" => ("M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7", false),
         "monitor" => ("M3 4h18v12H3V4zm5 16h8m-4-4v4", false),
         "check" => ("M5 12l5 5L20 7", false),
         "filter" => ("M3 5h18l-7 8v6l-4-2v-4L3 5z", false),
@@ -150,7 +141,10 @@ fn icon_paths(kind: &str) -> (&'static str, bool) {
             "M21 2l-2 2m-7.6 7.6a5.5 5.5 0 1 1-7.8 7.8 5.5 5.5 0 0 1 7.8-7.8zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4",
             false,
         ),
-        "clock" => ("M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 6v6l4 2", false),
+        "clock" => (
+            "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 6v6l4 2",
+            false,
+        ),
         "info" => (
             "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 16v-4M12 8h.01",
             false,

@@ -517,10 +517,7 @@ pub fn NodeInspectorTabs(file: FileItem) -> impl IntoView {
         let file_id = file_id.clone();
         spawn_local(async move {
             if let Ok(segments) = get_node_path(&file_id).await {
-                let mut names: Vec<String> = segments
-                    .into_iter()
-                    .map(|seg| seg.name)
-                    .collect();
+                let mut names: Vec<String> = segments.into_iter().map(|seg| seg.name).collect();
                 if names.len() > 1 {
                     names.pop();
                 }
@@ -930,10 +927,7 @@ pub fn NodeDialogs(
 
 /// Modal dialog showing full node Details / Activity / Comments.
 #[component]
-pub fn DetailsDialog(
-    file: FileItem,
-    #[prop(into)] on_close: Callback<()>,
-) -> AnyView {
+pub fn DetailsDialog(file: FileItem, #[prop(into)] on_close: Callback<()>) -> AnyView {
     let name = file.name.clone();
     view! {
         <Dialog title_key="inspector.details" on_close=on_close>

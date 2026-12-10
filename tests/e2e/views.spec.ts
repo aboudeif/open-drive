@@ -29,7 +29,9 @@ test('filtered views show only their category; Files shows everything as a grid'
 
   await page.goto('/images');
   await expect(page.getByTestId('gallery-thumb')).toHaveCount(1);
-  await expect(page.getByText('view-photo.png')).toBeVisible();
+  // His refinement auto-opens the image preview panel, which shows the
+  // same filename — scope the assertion to the gallery thumb itself.
+  await expect(page.getByTestId('gallery-thumb').getByText('view-photo.png')).toBeVisible();
 
   await page.goto('/music');
   await expect(page.getByTestId('track-row').filter({ hasText: 'view-song.wav' })).toBeVisible();

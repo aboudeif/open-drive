@@ -83,10 +83,8 @@ pub fn SearchBox() -> impl IntoView {
                     }
                 },
             );
-            let _ = window.add_event_listener_with_callback(
-                "keydown",
-                listener.as_ref().unchecked_ref(),
-            );
+            let _ = window
+                .add_event_listener_with_callback("keydown", listener.as_ref().unchecked_ref());
             listener.forget();
         }
     }

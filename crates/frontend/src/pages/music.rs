@@ -41,7 +41,14 @@ pub fn MusicPage() -> impl IntoView {
         Callback::new(move |(token, reset): (Option<String>, bool)| {
             loading.set(true);
             spawn_local(async move {
-                match list_files_all(Some("audio"), token.as_deref(), Some("updated_at"), Some("desc")).await {
+                match list_files_all(
+                    Some("audio"),
+                    token.as_deref(),
+                    Some("updated_at"),
+                    Some("desc"),
+                )
+                .await
+                {
                     Ok(list) => {
                         error.set(None);
                         next_token.set(list.next_page_token);
