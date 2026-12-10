@@ -507,6 +507,28 @@ fn optional_u64(body: &Value, key: &str, invalid_key: &'static str) -> AppResult
     }
 }
 
+/// Read a tri-state unsigned field from a typed-settings body (FL-57
+/// `quota_bytes`): absent means "leave the stored value alone"
+/// (`None`); explicit `null` means "reset to the deployment default"
+/// (`Some(None)`); a number means "set this override"
+/// (`Some(Some(bytes))`). A non-number (or a negative number, which
+/// JSON cannot express as `u64`) is a 422 naming the field.
+fn optional_nullable_u64(
+    body: &Value,
+    key: &str,
+    invalid_key: &'static str,
+) -> AppResult<Option<Option<u64>>> {
+    match body.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::Number(value)) => value
+            .as_u64()
+            .map(|value| Some(Some(value)))
+            .ok_or_else(|| AppError::validation_failed(invalid_key)),
+        Some(_) => Err(AppError::validation_failed(invalid_key)),
+    }
+}
+
 /// Read an optional boolean field from a typed-compression body.
 fn optional_bool(body: &Value, key: &str, invalid_key: &'static str) -> AppResult<Option<bool>> {
     match body.get(key) {
@@ -575,9 +597,13 @@ async fn get_settings_api_v1(
 /// `PATCH /api/v1/settings` — partial typed settings update. Session
 /// or API JWT only. Invalid values are 422 with a field detail
 /// (`settings.invalid_locale`, `settings.invalid_theme`,
-/// `settings.invalid_compression_preset`); `keep_original` is rejected
-/// (item 1.15). Unknown keys are ignored (forward compatibility, the
-/// same rule as the legacy profile patch).
+/// `settings.invalid_compression_preset`, `settings.invalid_quota`);
+/// `keep_original` is rejected (item 1.15). `quota_bytes` is tri-state
+/// (FL-57): absent leaves the override alone, `null` resets it to the
+/// deployment default, a positive integer sets it; a change when the
+/// deployment flag forbids user edits is 422
+/// (`settings.quota_not_editable`). Unknown keys are ignored (forward
+/// compatibility, the same rule as the legacy profile patch).
 async fn patch_settings_api_v1(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -592,8 +618,15 @@ async fn patch_settings_api_v1(
         "compression_preset",
         "settings.invalid_compression_preset",
     )?;
+    let quota_bytes = optional_nullable_u64(&body, "quota_bytes", "settings.invalid_quota")?;
     let settings = service(&state)
-        .update_settings(&context.user_id, locale, theme, compression_preset)
+        .update_settings(
+            &context.user_id,
+            locale,
+            theme,
+            compression_preset,
+            quota_bytes,
+        )
         .await?;
     Ok(Json(json!({ "settings": settings })))
 }
@@ -649,9 +682,11 @@ async fn put_compression_settings_api_v1(
     Ok(Json(json!({ "compression": settings })))
 }
 
-/// `GET /api/v1/storage/usage` — used-only storage usage (Phase 1,
-/// item 1.3): live aggregates, no quota, no total, no plan. Replaces
-/// the removed `GET /v1/users/me/quota`.
+/// `GET /api/v1/storage/usage` — storage usage (Phase 1, item 1.3;
+/// FL-57 adds the effective cap): live aggregates plus `total_bytes`
+/// (the effective cap: stored override, or the 100 GB deployment
+/// default) and `quota_user_editable` (the deployment flag). No plan.
+/// Replaces the removed `GET /v1/users/me/quota`.
 async fn get_storage_usage_api_v1(
     State(state): State<AppState>,
     headers: HeaderMap,

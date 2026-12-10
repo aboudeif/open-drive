@@ -11,6 +11,8 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::api::FileItem;
+use crate::components::file_name::FileName;
+use crate::components::icons::Icon;
 use crate::constants::{FOCUSABLE_SELECTOR, LIGHTBOX_SWIPE_THRESHOLD_PX, THUMBNAIL_LIGHTBOX_PX};
 use crate::i18n::{tr, tr_params};
 
@@ -203,7 +205,7 @@ pub fn Lightbox(
                         data-testid="lightbox-close"
                         aria-label=move || tr("images.lightbox_close")
                         on:click=move |_| close_for_button()
-                    >"×"</button>
+                    ><Icon kind="close" /></button>
                 </div>
                 <div class="lightbox-image-wrap">
                     <button
@@ -212,7 +214,7 @@ pub fn Lightbox(
                         data-testid="lightbox-prev"
                         aria-label=move || tr("images.lightbox_previous")
                         on:click=move |_| prev_for_button()
-                    >"‹"</button>
+                    ><Icon kind="chevron-left" /></button>
                     <Show
                         when={
                             let images = images.clone();
@@ -242,10 +244,10 @@ pub fn Lightbox(
                         data-testid="lightbox-next"
                         aria-label=move || tr("images.lightbox_next")
                         on:click=move |_| next_for_button()
-                    >"›"</button>
+                    ><Icon kind="chevron-right" /></button>
                 </div>
                 <p class="lightbox-name">
-                    {let images_for_name = images_for_name.clone(); move || images_for_name.get(index.get()).map(|image| image.name.clone()).unwrap_or_default()}
+                    {let images_for_name = images_for_name.clone(); move || images_for_name.get(index.get()).map(|image| view! { <FileName name=image.name.clone() /> }.into_any()).unwrap_or_else(|| ().into_any())}
                 </p>
             </div>
         </div>

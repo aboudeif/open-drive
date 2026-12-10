@@ -8,6 +8,9 @@
 //!   Users see only their own rows; admins see all (enforced in SQL).
 //! - `GET /api/v1/activity/export?format=csv|json` — admin-only export.
 //!   Exporting writes a `system.log_exported` audit event.
+//! - `GET /api/v1/activity/categories` — the event categories with at
+//!   least one visible event for the caller (FL-36 "final look"), so
+//!   the frontend only offers filters that match something.
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, header};
@@ -20,7 +23,7 @@ use crate::state::AppState;
 use open_drive_core::error::AppResult;
 use open_drive_core::services::activity::{
     ActivityCursor, ExportFormat, LogFilters, TimelineFilters, export_log, list_file_timeline,
-    list_log,
+    list_log, list_present_categories,
 };
 use open_drive_core::types::{PageParams, SortOrder};
 
@@ -35,6 +38,19 @@ pub fn routes(_state: AppState) -> Router<AppState> {
         .route("/files/{id}/activity", get(file_timeline_handler))
         .route("/activity", get(log_handler))
         .route("/activity/export", get(export_handler))
+        .route("/activity/categories", get(categories_handler))
+}
+
+/// `GET /api/v1/activity/categories` — the event categories with at
+/// least one visible event for the caller (FL-36). Same scoping as
+/// the log list: non-admin callers see only categories of their own
+/// events. Response: `{"categories": [...]}` (sorted).
+async fn categories_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+) -> AppResult<Json<serde_json::Value>> {
+    let categories = list_present_categories(&state.db, &user.as_actor()).await?;
+    Ok(Json(serde_json::json!({ "categories": categories })))
 }
 
 /// Timeline query: filter chips + cursor pagination.

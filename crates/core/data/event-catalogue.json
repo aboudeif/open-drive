@@ -47,7 +47,9 @@
       "folder.renamed",
       "folder.moved",
       "folder.deleted",
-      "folder.restored"
+      "folder.restored",
+      "folder.favorited",
+      "folder.unfavorited"
     ],
     "sharing": [
       "share.created",
@@ -62,7 +64,8 @@
       "system.access_denied",
       "system.bulk_download",
       "system.log_exported",
-      "system.log_archived"
+      "system.log_archived",
+      "system.trash_purged"
     ]
   },
   "description": "Event catalogue for the comprehensive activity log (doc 02 FR-L2). The single source of truth for valid action names (resource.verb). audit::record rejects any action not listed here. Categories follow FR-L2; denied and failed attempts are events too."

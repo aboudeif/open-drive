@@ -19,7 +19,7 @@ use open_drive_core::services::RequestMeta;
 use open_drive_core::services::activity::{ArchiveLogHandler, enqueue_archive_log};
 use open_drive_core::services::job_handlers::{
     CompressionJobHandler, ExtractTextJobHandler, JobCtx, PruneThumbnailsHandler,
-    ThumbnailJobHandler,
+    PurgeTrashHandler, ThumbnailJobHandler,
 };
 use open_drive_core::services::shares::expire_due_shares;
 use open_drive_core::services::tus::expire_uploads;
@@ -28,6 +28,21 @@ use open_drive_core::storage::LocalBlobStore;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
+
+/// Restrict a data directory to the server user (FL-49). A failure
+/// is logged, never fatal: startup must not fail because the
+/// filesystem refused a permission change on an existing directory.
+#[cfg(unix)]
+fn restrict_data_dir_permissions(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "could not restrict data directory permissions"
+        );
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -51,6 +66,28 @@ async fn main() -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&config.blob_root).await?;
     tokio::fs::create_dir_all(&config.staging_dir).await?;
 
+    // FL-49 hardening: file bytes live on disk (blob store) and
+    // metadata in SQLite — never in the database, never under a
+    // web-served path. Restrict the data directories to the server
+    // user (0o700, Unix only) at startup so other local users cannot
+    // read blobs, staged uploads, or the database file. This is an
+    // access boundary, not ransomware-proofing: only backups protect
+    // against that.
+    #[cfg(unix)]
+    {
+        restrict_data_dir_permissions(&config.blob_root);
+        restrict_data_dir_permissions(&config.staging_dir);
+        if let Some(path) = config
+            .database_url
+            .strip_prefix("sqlite://")
+            .filter(|path| *path != ":memory:")
+            .and_then(|path| std::path::Path::new(path).parent())
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            restrict_data_dir_permissions(path);
+        }
+    }
+
     let db = Db::connect(&config)
         .await
         .context("failed to open database and run migrations")?;
@@ -66,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(ThumbnailJobHandler::new(job_ctx.clone())),
         Arc::new(ExtractTextJobHandler::new(job_ctx.clone())),
         Arc::new(PruneThumbnailsHandler::new(job_ctx.clone())),
+        Arc::new(PurgeTrashHandler::new(job_ctx.clone())),
         Arc::new(PruneVersionsHandler::new(state.db.clone())),
         Arc::new(GcBlobsHandler::new(
             state.db.clone(),
@@ -112,6 +150,14 @@ async fn main() -> anyhow::Result<()> {
                 .await
             {
                 tracing::error!(error = %err, "maintenance: failed to enqueue prune_thumbnails");
+            }
+            // FL-25 "final look": hourly purge of trashed items past
+            // the retention window.
+            if let Err(err) = maintenance_queue
+                .enqueue(JobKind::PurgeTrash, json!({}))
+                .await
+            {
+                tracing::error!(error = %err, "maintenance: failed to enqueue purge_trash");
             }
             match expire_uploads(&maintenance_db, now_ms).await {
                 Ok(swept) => {

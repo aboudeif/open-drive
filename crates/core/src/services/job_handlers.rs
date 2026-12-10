@@ -9,9 +9,9 @@
 //!   it is dispatched here to [`handle_extract_text`] (Stream 6), so a
 //!   text job runs the real extraction instead of failing closed.
 //! - [`CompressionJobHandler`] / [`ThumbnailJobHandler`] /
-//!   [`PruneThumbnailsHandler`] — the [`JobHandler`] trait adapters
-//!   the worker loop registers (see the wiring snippet
-//!   `snippets/compression-jobs-patch.md`).
+//!   [`PruneThumbnailsHandler`] / [`PurgeTrashHandler`] — the
+//!   [`JobHandler`] trait adapters the worker loop registers (see the
+//!   wiring snippet `snippets/compression-jobs-patch.md`).
 //!
 //! Both jobs run after upload completes, never on the request path
 //! (FR-C8, NFR-P3). CPU-heavy encodes run inside
@@ -48,13 +48,14 @@ use crate::services::compression::{
     resolve_preset, store_report_tx,
 };
 use crate::services::extraction::{ExtractCtx, ExtractPayload, handle_extract_text};
+use crate::services::files::purge_expired_trash;
 use crate::services::media::{
     Detection, FileCategory, ThumbnailStore, detect, extract_metadata, file_extension,
     generate_thumbnails, to_classification,
 };
 use crate::storage::{BlobStore, LocalBlobStore};
 
-use super::Actor;
+use super::{Actor, RequestMeta};
 
 /// Everything a compression/media job handler needs: the database, the
 /// blob store, the resolved config, and the encode semaphore. Built
@@ -600,6 +601,43 @@ impl JobHandler for PruneThumbnailsHandler {
             dirs_scanned = stats.dirs_scanned,
             orphans_removed = stats.orphans_removed,
             "prune_thumbnails job finished"
+        );
+        Ok(())
+    }
+}
+
+/// [`JobHandler`] adapter for kind `purge_trash` (FL-25 "final look"):
+/// the hourly purge of trashed items past the retention window.
+/// Runs with a default (empty) request meta — a background job has
+/// no caller IP, user agent or correlation id.
+pub struct PurgeTrashHandler {
+    ctx: JobCtx,
+}
+
+impl PurgeTrashHandler {
+    /// Build a handler sharing the given context.
+    pub fn new(ctx: JobCtx) -> Self {
+        Self { ctx }
+    }
+}
+
+#[async_trait]
+impl JobHandler for PurgeTrashHandler {
+    fn kind(&self) -> JobKind {
+        JobKind::PurgeTrash
+    }
+
+    async fn handle(&self, _job: &Job) -> AppResult<()> {
+        let (files_purged, folders_purged) = purge_expired_trash(
+            &self.ctx.db,
+            &RequestMeta::default(),
+            &self.ctx.thumbnail_store(),
+        )
+        .await?;
+        tracing::info!(
+            files_purged = files_purged,
+            folders_purged = folders_purged,
+            "purge_trash job finished"
         );
         Ok(())
     }

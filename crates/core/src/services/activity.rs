@@ -30,7 +30,7 @@ use std::sync::{Arc, OnceLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{Actor, RequestMeta, require_file_access};
+use super::{Actor, RequestMeta, require_file_read_access};
 use crate::audit::{ActivityEvent, ActorKind, Outcome, is_known_action, record as audit_record};
 use crate::config::{
     ACTIVITY_ARCHIVE_MAX_ROWS_PER_RUN, ACTIVITY_EXPORT_MAX_ROWS, Config, MILLIS_PER_DAY,
@@ -43,7 +43,7 @@ use crate::types::SortOrder;
 
 /// Columns of the activity export (FR-L7). Data, not code (NFR-C5):
 /// the CSV header and the JSON objects both use this order.
-pub const EXPORT_COLUMNS: [&str; 12] = [
+pub const EXPORT_COLUMNS: [&str; 14] = [
     "seq",
     "id",
     "occurred_at",
@@ -56,7 +56,22 @@ pub const EXPORT_COLUMNS: [&str; 12] = [
     "outcome",
     "correlation_id",
     "details",
+    "file_size_bytes",
+    "file_category",
 ];
+
+/// The activity read shape (FL-01 "final look"): every
+/// `activity_events` column plus the resolved file size/category
+/// from a LEFT JOIN on the file's current version (`files` has no
+/// size column — size lives on `versions`). A deleted file yields
+/// NULLs, which the view layer falls back to `details.size_bytes`
+/// (upload events only). Kept as one fragment so every query
+/// returns the same shape; the `ae` alias is required because
+/// `file_id` also exists on `versions`.
+const LOG_SELECT: &str = "ae.*, v.size_bytes AS file_size_bytes, f.category AS file_category \
+    FROM activity_events ae \
+    LEFT JOIN files f ON f.id = ae.file_id \
+    LEFT JOIN versions v ON v.id = f.current_version_id";
 
 /// SQL that recreates the append-only DELETE trigger (migration 0007).
 /// The archiver drops and recreates exactly this trigger inside its
@@ -88,6 +103,15 @@ pub struct LogRow {
     pub target_type: Option<String>,
     pub target_id: Option<String>,
     pub outcome: String,
+    /// Current-version size of the event's file (FL-01), resolved by
+    /// the read query's LEFT JOIN; `None` when the file is gone.
+    /// `#[sqlx(default)]` so a query that does not select the column
+    /// still maps (the archiver selects it; see [`LOG_SELECT`]).
+    #[sqlx(default)]
+    pub file_size_bytes: Option<i64>,
+    /// Current category of the event's file (FL-01), same join.
+    #[sqlx(default)]
+    pub file_category: Option<String>,
 }
 
 impl LogRow {
@@ -95,6 +119,19 @@ impl LogRow {
     /// (a data defect — never a reason to fail the read).
     pub fn details_value(&self) -> Value {
         serde_json::from_str(&self.details).unwrap_or(Value::Null)
+    }
+
+    /// The file size for display (FL-01): the joined current-version
+    /// size, else the size recorded in the event details (upload
+    /// events carry `size_bytes` — the only events that record one),
+    /// else `None`. A deleted file with no recorded size renders no
+    /// subline: the value is never fabricated.
+    pub fn display_file_size(&self) -> Option<i64> {
+        self.file_size_bytes.or_else(|| {
+            self.details_value()
+                .get("size_bytes")
+                .and_then(Value::as_i64)
+        })
     }
 }
 
@@ -117,11 +154,17 @@ pub struct LogRowView {
     pub outcome: String,
     pub details: Value,
     pub correlation_id: Option<String>,
+    /// Current file size in bytes (FL-01), for the Activity row
+    /// "size · category" subline; `None` renders no subline.
+    pub file_size_bytes: Option<i64>,
+    /// Current file category (FL-01), same resolution as the size.
+    pub file_category: Option<String>,
 }
 
 impl From<LogRow> for LogRowView {
     fn from(row: LogRow) -> Self {
         let details = row.details_value();
+        let file_size_bytes = row.display_file_size();
         Self {
             seq: row.seq,
             id: row.id,
@@ -138,6 +181,8 @@ impl From<LogRow> for LogRowView {
             outcome: row.outcome,
             details,
             correlation_id: row.correlation_id,
+            file_size_bytes,
+            file_category: row.file_category,
         }
     }
 }
@@ -166,6 +211,11 @@ pub struct TimelineRow {
     pub target_type: Option<String>,
     pub target_id: Option<String>,
     pub outcome: String,
+    /// Current file size in bytes (FL-01), for the Activity row
+    /// "size · category" subline; `None` renders no subline.
+    pub file_size_bytes: Option<i64>,
+    /// Current file category (FL-01), same resolution as the size.
+    pub file_category: Option<String>,
 }
 
 impl From<LogRow> for TimelineRow {
@@ -183,6 +233,7 @@ impl From<LogRow> for TimelineRow {
             }
         }
         let day = day_string(row.occurred_at);
+        let file_size_bytes = row.display_file_size();
         Self {
             seq: row.seq,
             id: row.id,
@@ -198,6 +249,8 @@ impl From<LogRow> for TimelineRow {
             target_type: row.target_type,
             target_id: row.target_id,
             outcome: row.outcome,
+            file_size_bytes,
+            file_category: row.file_category,
         }
     }
 }
@@ -321,6 +374,39 @@ pub fn event_categories() -> Vec<String> {
     catalogue_categories().keys().cloned().collect()
 }
 
+/// The event categories with at least one visible event for the
+/// caller (FL-36 "final look", `GET /api/v1/activity/categories`):
+/// distinct event types visible under the same scoping as
+/// [`list_log`] (non-admin: own `actor_id` rows only), mapped
+/// through the catalogue to category names, sorted. Categories with
+/// no visible event are absent, so the frontend only offers filters
+/// that match something. An event type in no catalogue category
+/// contributes no category.
+pub async fn list_present_categories(db: &Db, actor: &Actor) -> AppResult<Vec<String>> {
+    let mut query =
+        sqlx::QueryBuilder::new("SELECT DISTINCT event_type FROM activity_events WHERE 1 = 1");
+    if !actor.is_admin {
+        query.push(" AND actor_id = ");
+        query.push_bind(&actor.user_id);
+    }
+    let types: Vec<String> = query.build_query_scalar().fetch_all(db.pool()).await?;
+    let mut present: Vec<String> = Vec::new();
+    for (category, actions) in catalogue_categories() {
+        let has_visible = actions.as_array().is_some_and(|array| {
+            array.iter().any(|action| {
+                action
+                    .as_str()
+                    .is_some_and(|action| types.iter().any(|seen| seen == action))
+            })
+        });
+        if has_visible {
+            present.push(category.clone());
+        }
+    }
+    present.sort();
+    Ok(present)
+}
+
 /// The event types in one catalogue category. Unknown categories are a
 /// validation error.
 pub fn category_actions(category: &str) -> AppResult<Vec<String>> {
@@ -388,8 +474,10 @@ pub async fn list_file_timeline(
     page_size: u32,
     cursor: Option<ActivityCursor>,
 ) -> AppResult<TimelinePage> {
-    require_file_access(db, actor, file_id).await?;
-    let mut query = sqlx::QueryBuilder::new("SELECT * FROM activity_events WHERE file_id = ");
+    require_file_read_access(db, actor, file_id).await?;
+    let mut query = sqlx::QueryBuilder::new("SELECT ");
+    query.push(LOG_SELECT);
+    query.push(" WHERE ae.file_id = ");
     query.push_bind(file_id);
     if let Some(category) = filters.category {
         let actions = category_actions(category)?;
@@ -450,7 +538,9 @@ pub async fn list_log(
     order: SortOrder,
     cursor: Option<ActivityCursor>,
 ) -> AppResult<LogPage> {
-    let mut query = sqlx::QueryBuilder::new("SELECT * FROM activity_events WHERE 1 = 1");
+    let mut query = sqlx::QueryBuilder::new("SELECT ");
+    query.push(LOG_SELECT);
+    query.push(" WHERE 1 = 1");
     if actor.is_admin {
         if let Some(actor_id) = &filters.actor_id {
             query.push(" AND (actor_id = ");
@@ -497,9 +587,9 @@ pub async fn list_log(
         query.push_bind(target_type);
     }
     if let Some(resource_id) = &filters.resource_id {
-        query.push(" AND (target_id = ");
+        query.push(" AND (ae.target_id = ");
         query.push_bind(resource_id);
-        query.push(" OR file_id = ");
+        query.push(" OR ae.file_id = ");
         query.push_bind(resource_id);
         query.push(")");
     }
@@ -530,10 +620,12 @@ pub async fn list_log(
 /// Non-admin callers see only their own rows; any other id is
 /// `NotFound` (no existence oracle).
 pub async fn get_log_event(db: &Db, actor: &Actor, id: &str) -> AppResult<LogRowView> {
-    let mut query = sqlx::QueryBuilder::new("SELECT * FROM activity_events WHERE id = ");
+    let mut query = sqlx::QueryBuilder::new("SELECT ");
+    query.push(LOG_SELECT);
+    query.push(" WHERE ae.id = ");
     query.push_bind(id);
     if !actor.is_admin {
-        query.push(" AND actor_id = ");
+        query.push(" AND ae.actor_id = ");
         query.push_bind(&actor.user_id);
     }
     let row: Option<LogRow> = query.build_query_as().fetch_optional(db.pool()).await?;
@@ -608,7 +700,7 @@ pub fn rows_to_csv(rows: &[LogRowView]) -> String {
     );
     out.push('\n');
     for row in rows {
-        let fields: [String; 12] = [
+        let fields: [String; 14] = [
             row.seq.to_string(),
             row.id.clone(),
             row.occurred_at_ms.to_string(),
@@ -621,6 +713,10 @@ pub fn rows_to_csv(rows: &[LogRowView]) -> String {
             row.outcome.clone(),
             row.correlation_id.clone().unwrap_or_default(),
             serde_json::to_string(&row.details).unwrap_or_default(),
+            row.file_size_bytes
+                .map(|size| size.to_string())
+                .unwrap_or_default(),
+            row.file_category.clone().unwrap_or_default(),
         ];
         out.push_str(
             &fields
@@ -635,7 +731,9 @@ pub fn rows_to_csv(rows: &[LogRowView]) -> String {
 }
 
 async fn fetch_log_rows_for_export(db: &Db, filters: &LogFilters) -> AppResult<Vec<LogRowView>> {
-    let mut query = sqlx::QueryBuilder::new("SELECT * FROM activity_events WHERE 1 = 1");
+    let mut query = sqlx::QueryBuilder::new("SELECT ");
+    query.push(LOG_SELECT);
+    query.push(" WHERE 1 = 1");
     if let Some(actor_id) = &filters.actor_id {
         query.push(" AND actor_id = ");
         query.push_bind(actor_id);
@@ -661,9 +759,9 @@ async fn fetch_log_rows_for_export(db: &Db, filters: &LogFilters) -> AppResult<V
         query.push_bind(target_type);
     }
     if let Some(resource_id) = &filters.resource_id {
-        query.push(" AND (target_id = ");
+        query.push(" AND (ae.target_id = ");
         query.push_bind(resource_id);
-        query.push(" OR file_id = ");
+        query.push(" OR ae.file_id = ");
         query.push_bind(resource_id);
         query.push(")");
     }
@@ -762,14 +860,14 @@ pub async fn archive_expired_activity(
     let now_ms = now_epoch_ms();
     let cutoff = cutoff_ms
         .unwrap_or_else(|| now_ms - (config.activity_retention_days as i64) * MILLIS_PER_DAY);
-    let rows: Vec<LogRow> = sqlx::query_as(
-        "SELECT * FROM activity_events WHERE occurred_at < ? \
-         ORDER BY seq ASC LIMIT ?",
-    )
-    .bind(cutoff)
-    .bind(i64::from(ACTIVITY_ARCHIVE_MAX_ROWS_PER_RUN))
-    .fetch_all(db.pool())
-    .await?;
+    // LOG_SELECT is a compile-time constant; no request data enters this
+    // SQL string, so `AssertSqlSafe` records that audit (same pattern as db.rs).
+    let sql = format!("SELECT {LOG_SELECT} WHERE ae.occurred_at < ? ORDER BY ae.seq ASC LIMIT ?");
+    let rows: Vec<LogRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(cutoff)
+        .bind(i64::from(ACTIVITY_ARCHIVE_MAX_ROWS_PER_RUN))
+        .fetch_all(db.pool())
+        .await?;
     if rows.is_empty() {
         return Ok(ArchiveReport {
             archived_count: 0,
@@ -993,16 +1091,111 @@ mod tests {
             outcome: "success".to_string(),
             details: json!({}),
             correlation_id: None,
+            file_size_bytes: Some(2048),
+            file_category: Some("image".to_string()),
         };
         let csv = rows_to_csv(std::slice::from_ref(&view));
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "seq,id,occurred_at,actor_kind,actor_id,action,target_type,target_id,file_name,outcome,correlation_id,details"
+            "seq,id,occurred_at,actor_kind,actor_id,action,target_type,target_id,file_name,outcome,correlation_id,details,file_size_bytes,file_category"
         );
         let row_line = lines.next().expect("row");
         assert!(row_line.contains("\"photo, 1.jpg\""));
         assert!(row_line.starts_with("1,evt-1,1700000000000,user,user-1,file.uploaded"));
+        assert!(row_line.ends_with(",2048,image"));
+    }
+
+    fn log_row_fixture() -> LogRow {
+        LogRow {
+            seq: 1,
+            id: "evt-1".to_string(),
+            file_id: Some("file-1".to_string()),
+            event_type: "file.uploaded".to_string(),
+            actor_id: Some("user-1".to_string()),
+            actor_kind: "user".to_string(),
+            actor_label: None,
+            actor_ip: None,
+            user_agent: None,
+            occurred_at: 1_700_000_000_000,
+            file_name_snapshot: Some("photo.jpg".to_string()),
+            file_path_snapshot: None,
+            version_id: None,
+            details: "{}".to_string(),
+            correlation_id: None,
+            target_type: Some("file".to_string()),
+            target_id: Some("file-1".to_string()),
+            outcome: "success".to_string(),
+            file_size_bytes: None,
+            file_category: None,
+        }
+    }
+
+    #[test]
+    fn log_row_view_carries_size_and_category_and_falls_back_to_details() {
+        // Joined values win.
+        let mut row = log_row_fixture();
+        row.file_size_bytes = Some(2048);
+        row.file_category = Some("image".to_string());
+        let view = LogRowView::from(row);
+        assert_eq!(view.file_size_bytes, Some(2048));
+        assert_eq!(view.file_category.as_deref(), Some("image"));
+        // No joined size, but the upload event recorded one: the
+        // fallback applies.
+        let mut row = log_row_fixture();
+        row.details = "{\"size_bytes\": 99}".to_string();
+        let view = LogRowView::from(row);
+        assert_eq!(view.file_size_bytes, Some(99));
+        assert_eq!(view.file_category, None);
+        // No joined size and no recorded size: never fabricated.
+        let row = log_row_fixture();
+        let view = LogRowView::from(row.clone());
+        assert_eq!(view.file_size_bytes, None);
+        let timeline = TimelineRow::from(row);
+        assert_eq!(timeline.file_size_bytes, None);
+        assert_eq!(timeline.file_category, None);
+    }
+
+    #[tokio::test]
+    async fn present_categories_lists_only_categories_with_visible_events() {
+        use sqlx::SqlitePool;
+        let pool = SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("in-memory pool");
+        sqlx::migrate!("../../migrations")
+            .run(&pool)
+            .await
+            .expect("migrations must apply");
+        let db = Db::from_pool(pool);
+        for (id, event_type, actor_id) in [
+            ("evt-1", "file.uploaded", "user-1"),
+            ("evt-2", "file.deleted", "user-1"),
+            ("evt-3", "share.permission_granted", "user-2"),
+        ] {
+            sqlx::query(
+                "INSERT INTO activity_events (id, event_type, actor_id, actor_kind, occurred_at, details) \
+                 VALUES (?, ?, ?, 'user', 1_700_000_000_000, '{}')",
+            )
+            .bind(id)
+            .bind(event_type)
+            .bind(actor_id)
+            .execute(db.pool())
+            .await
+            .expect("seed event");
+        }
+        // user-1 sees only their own events: the file category.
+        let actor = Actor::new("user-1", false);
+        let categories = list_present_categories(&db, &actor)
+            .await
+            .expect("categories");
+        assert_eq!(categories, vec!["file".to_string()]);
+        // An admin sees every event's category.
+        let admin = Actor::new("admin-1", true);
+        let categories = list_present_categories(&db, &admin)
+            .await
+            .expect("categories");
+        assert!(categories.contains(&"file".to_string()));
+        assert!(categories.contains(&"sharing".to_string()));
     }
 
     #[test]

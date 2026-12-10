@@ -1,30 +1,46 @@
 //! Settings page (`settings.png`, redesign §11):
-//! - Categorized navigation (`Compression`, `General`, `Storage`, `Security`, `API Keys`)
+//! - Categorized navigation (`Compression`, `General`, `Storage`, `Security`, `API Keys`, `Notifications`)
 //! - 2-column desktop layout:
 //!   - Left: File Compression card (preset + yellow hint box + JPEG/PNG sliders
-//!     with value badges + strip metadata + Save/Reset), Change Password card,
-//!     and API Keys management card
-//!   - Right: Factual Storage Usage card (total used + category breakdown, NO
-//!     Upgrade Plan / NO fake quota), Language card, Appearance card (Light/Dark/System)
+//!     with value badges + strip metadata + Save/Reset), Notifications card
+//!     (per-kind toggles), Change Password card, and API Keys management card
+//!   - Right: Factual Storage Usage card (real used vs the real cap —
+//!     FL-57 default 100 GB, adjustable when the deployment allows it;
+//!     NO Upgrade Plan), Language card, Appearance card (Light/Dark/System)
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::{
-    ApiError, ApiKeyCreatedItem, ApiKeyItem, CompressionPatch, SettingsPatch, StorageUsage,
-    apply_server_preferences, change_password, create_api_key, get_compression_settings, get_me,
-    get_settings, get_storage_usage, list_api_keys, persist_preferences, revoke_api_key,
-    update_compression_settings, update_settings, use_session,
+    ApiError, ApiKeyCreatedItem, ApiKeyItem, CompressionPatch, NotificationPreference,
+    SettingsPatch, StorageUsage, apply_server_preferences, change_password, create_api_key,
+    get_compression_settings, get_me, get_notification_preferences, get_settings,
+    get_storage_usage, list_api_keys, persist_preferences, revoke_api_key,
+    set_notification_preferences, update_compression_settings, update_settings, use_session,
 };
 use crate::components::icons::Icon;
 use crate::constants::{
-    COMPRESSION_PRESET_DEFAULT, COMPRESSION_PRESETS, JPEG_QUALITY_DEFAULT, JPEG_QUALITY_MAX,
-    JPEG_QUALITY_MAXIMUM_MAX, JPEG_QUALITY_MAXIMUM_MIN, JPEG_QUALITY_MIN, PASSWORD_MIN_CHARS,
-    PNG_LEVEL_DEFAULT, PNG_LEVEL_MAX, PNG_LEVEL_MAXIMUM, PNG_LEVEL_MIN, STRIP_METADATA_DEFAULT,
+    BYTES_PER_GIB, COMPRESSION_PRESET_DEFAULT, COMPRESSION_PRESETS, JPEG_QUALITY_DEFAULT,
+    JPEG_QUALITY_MAX, JPEG_QUALITY_MAXIMUM_MAX, JPEG_QUALITY_MAXIMUM_MIN, JPEG_QUALITY_MIN,
+    PASSWORD_MIN_CHARS, PERCENT_SCALE, PNG_LEVEL_DEFAULT, PNG_LEVEL_MAX, PNG_LEVEL_MAXIMUM,
+    PNG_LEVEL_MIN, STRIP_METADATA_DEFAULT,
 };
 use crate::format::{format_short_date_ms, format_size};
 use crate::i18n::{Locale, available_locales, set_locale, tr, tr_params, use_locale};
 use crate::theme::{Theme, set_theme, use_theme};
+
+/// Locale key for a notification kind (FL-34). Unknown kinds fall
+/// back to the raw kind string so a new server kind never renders
+/// as a blank label.
+fn notif_kind_label(kind: &str) -> String {
+    match kind {
+        "comment.reply" => tr("notifications.kind_comment_reply"),
+        "comment.mention" => tr("notifications.kind_comment_mention"),
+        "comment.top_level" => tr("notifications.kind_comment_top_level"),
+        "share.granted" => tr("notifications.kind_share_granted"),
+        _ => kind.to_string(),
+    }
+}
 
 /// Settings page.
 #[component]
@@ -51,6 +67,20 @@ pub fn SettingsPage() -> AnyView {
     let created_key: RwSignal<Option<ApiKeyCreatedItem>> = RwSignal::new(None);
     let key_copied: RwSignal<bool> = RwSignal::new(false);
 
+    // FL-34: per-kind notification preferences, rendered from the
+    // GET response itself (no hardcoded kind list).
+    let notif_prefs: RwSignal<Vec<NotificationPreference>> = RwSignal::new(Vec::new());
+    let notif_saved: RwSignal<bool> = RwSignal::new(false);
+
+    // FL-57: storage-cap editor. `quota_input_gb` holds the stored
+    // per-user override in GB (empty = no override, i.e. the
+    // deployment default); `quota_editable` is the deployment flag —
+    // when false the control is disabled with an honest explanation
+    // and the server rejects any quota PATCH anyway.
+    let quota_input_gb: RwSignal<String> = RwSignal::new(String::new());
+    let quota_editable: RwSignal<bool> = RwSignal::new(true);
+    let quota_saved: RwSignal<bool> = RwSignal::new(false);
+
     {
         spawn_local(async move {
             if let Ok(me) = get_me().await {
@@ -59,6 +89,13 @@ pub fn SettingsPage() -> AnyView {
             }
             if let Ok(settings) = get_settings().await {
                 preset.set(settings.compression_preset);
+                quota_editable.set(settings.quota_user_editable);
+                quota_input_gb.set(
+                    settings
+                        .quota_bytes
+                        .map(|bytes| format!("{}", bytes as f64 / BYTES_PER_GIB as f64))
+                        .unwrap_or_default(),
+                );
             }
             if let Ok(compression) = get_compression_settings().await {
                 jpeg_quality.set(compression.jpeg_quality);
@@ -71,6 +108,9 @@ pub fn SettingsPage() -> AnyView {
             if let Ok(keys) = list_api_keys().await {
                 api_keys.set(keys.items);
             }
+            if let Ok(prefs) = get_notification_preferences().await {
+                notif_prefs.set(prefs);
+            }
         });
     }
 
@@ -80,6 +120,7 @@ pub fn SettingsPage() -> AnyView {
             locale: Some(locale.get().code().to_string()),
             theme: Some(theme.get().server_value().to_string()),
             compression_preset: Some(preset_value.clone()),
+            quota_bytes: None,
         };
         let compression_patch = CompressionPatch {
             preset: Some(preset_value),
@@ -107,6 +148,91 @@ pub fn SettingsPage() -> AnyView {
         strip_metadata.set(STRIP_METADATA_DEFAULT);
         saved.set(false);
     };
+
+    // FL-57: apply the quota override from the GB input (positive
+    // number only; anything else is a validation error, never a
+    // silent no-op). Refreshes the usage card so the meter follows
+    // the new cap immediately.
+    let quota_apply = move |_| {
+        let parsed = quota_input_gb.get().trim().parse::<f64>();
+        let bytes = match parsed {
+            Ok(gb) if gb > 0.0 => Some((gb * BYTES_PER_GIB as f64).round() as u64),
+            _ => None,
+        };
+        let Some(bytes) = bytes.filter(|b| *b > 0) else {
+            error.set(Some(ApiError {
+                status: 0,
+                code: "settings.invalid_quota".to_string(),
+                request_id: None,
+            }));
+            return;
+        };
+        spawn_local(async move {
+            let patch = SettingsPatch {
+                quota_bytes: Some(Some(bytes)),
+                ..Default::default()
+            };
+            match update_settings(&patch).await {
+                Ok(settings) => {
+                    quota_input_gb.set(format!("{}", bytes as f64 / BYTES_PER_GIB as f64));
+                    quota_editable.set(settings.quota_user_editable);
+                    quota_saved.set(true);
+                    error.set(None);
+                    if let Ok(usage) = get_storage_usage().await {
+                        storage_usage.set(usage);
+                    }
+                }
+                Err(err) => error.set(Some(err)),
+            }
+        });
+    };
+
+    // FL-57: reset the override to NULL — the effective cap returns
+    // to the deployment default (100 GB).
+    let quota_reset = move |_| {
+        spawn_local(async move {
+            let patch = SettingsPatch {
+                quota_bytes: Some(None),
+                ..Default::default()
+            };
+            match update_settings(&patch).await {
+                Ok(_) => {
+                    quota_input_gb.set(String::new());
+                    quota_saved.set(true);
+                    error.set(None);
+                    if let Ok(usage) = get_storage_usage().await {
+                        storage_usage.set(usage);
+                    }
+                }
+                Err(err) => error.set(Some(err)),
+            }
+        });
+    };
+
+    // FL-34: toggling a kind saves immediately; on failure the
+    // toggle reverts to the last saved state and the error shows.
+    let notif_toggle: Callback<(String, bool)> =
+        Callback::new(move |(kind, enabled): (String, bool)| {
+            let previous = notif_prefs.get();
+            let mut next = previous.clone();
+            if let Some(pref) = next.iter_mut().find(|p| p.kind == kind) {
+                pref.enabled = enabled;
+            }
+            notif_prefs.set(next.clone());
+            spawn_local(async move {
+                match set_notification_preferences(&next).await {
+                    Ok(saved_prefs) => {
+                        notif_prefs.set(saved_prefs);
+                        notif_saved.set(true);
+                        error.set(None);
+                    }
+                    Err(err) => {
+                        notif_prefs.set(previous);
+                        error.set(Some(err));
+                    }
+                }
+            });
+        });
 
     let change_password_submit = move |_| {
         let current = current_password.get();
@@ -178,6 +304,7 @@ pub fn SettingsPage() -> AnyView {
     let show_general = move || matches!(active_tab.get(), "all" | "general");
     let show_storage = move || matches!(active_tab.get(), "all" | "storage");
     let show_security = move || matches!(active_tab.get(), "all" | "security");
+    let show_notifications = move || matches!(active_tab.get(), "all" | "notifications");
 
     view! {
         <section class="settings" data-testid="settings-page">
@@ -212,6 +339,10 @@ pub fn SettingsPage() -> AnyView {
                 <button type="button" class="chip" class:chip-active=move || active_tab.get() == "security" on:click=move |_| active_tab.set("security")>
                     <Icon kind="shield" />
                     <span>{move || tr("settings.security")}</span>
+                </button>
+                <button type="button" class="chip" class:chip-active=move || active_tab.get() == "notifications" on:click=move |_| active_tab.set("notifications")>
+                    <Icon kind="bell" />
+                    <span>{move || tr("settings.notifications")}</span>
                 </button>
             </nav>
 
@@ -447,10 +578,73 @@ pub fn SettingsPage() -> AnyView {
                         </div>
                         }.into_any()}
                     </Show>
+
+                    // Notifications Card (FL-34): per-kind toggles
+                    // rendered from the GET response itself — no
+                    // hardcoded kind list, so a new server kind
+                    // appears here automatically.
+                    <Show when=show_notifications fallback=|| view! { <></> }>
+                        {move || view! {
+                        <article class="settings-card" id="notifications">
+                            <div class="settings-card-header">
+                                <span class="settings-card-icon"><Icon kind="bell" /></span>
+                                <div>
+                                    <h2>{move || tr("settings.notifications")}</h2>
+                                    <p class="hint">{move || tr("settings.notifications_hint")}</p>
+                                </div>
+                            </div>
+                            <Show
+                                when=move || !notif_prefs.get().is_empty()
+                                fallback=|| view! {
+                                    <p class="hint">{move || tr("common.loading")}</p>
+                                }
+                            >
+                                <ul class="notif-prefs-list">
+                                    <For each=move || notif_prefs.get() key=|pref| pref.kind.clone() let:pref>
+                                        {move || {
+                                            let kind = pref.kind.clone();
+                                            let kind_label = notif_kind_label(&kind);
+                                            let kind_toggle = kind.clone();
+                                            let enabled = pref.enabled;
+                                            view! {
+                                                <li class="notif-pref-row">
+                                                    <span>{kind_label}</span>
+                                                    <label class="form-field checkbox-field">
+                                                        <input
+                                                            type="checkbox"
+                                                            prop:checked=move || {
+                                                                notif_prefs
+                                                                    .get()
+                                                                    .iter()
+                                                                    .find(|p| p.kind == kind_toggle)
+                                                                    .map(|p| p.enabled)
+                                                                    .unwrap_or(enabled)
+                                                            }
+                                                            on:change=move |ev| {
+                                                                notif_toggle.run((kind.clone(), event_target_checked(&ev)));
+                                                            }
+                                                        />
+                                                        <span class="visually-hidden">{move || tr("settings.notifications")}</span>
+                                                    </label>
+                                                </li>
+                                            }
+                                        }}
+                                    </For>
+                                </ul>
+                            </Show>
+                            <Show when=move || notif_saved.get() fallback=|| view! { <></> }>
+                                <p class="success" role="status">{move || tr("settings.saved")}</p>
+                            </Show>
+                        </article>
+                        }.into_any()}
+                    </Show>
                 </div>
 
                 <div class="settings-side-col">
-                    // Factual Storage Usage Card (NO Upgrade Plan, NO fake quota)
+                    // Storage Usage Card (FL-57): real used vs the
+                    // real effective cap (`total_bytes` from the usage
+                    // endpoint — default 100 GB, or the stored
+                    // per-user override). NO Upgrade Plan.
                     <Show when=show_storage fallback=|| view! { <></> }>
                         {move || view! {
                         <article class="settings-card" id="storage">
@@ -461,17 +655,91 @@ pub fn SettingsPage() -> AnyView {
                             <p class="storage-total-line">
                                 <strong>
                                     {move || {
-                                        let used = storage_usage.get().used_bytes;
-                                        match session.get().and_then(|u| u.quota_bytes) {
-                                            Some(total) if total > 0 => tr_params(
-                                                "settings.quota_used",
-                                                &[("used", &format_size(used)), ("total", &format_size(total))],
-                                            ),
-                                            _ => tr_params("storage.used_only", &[("used", &format_size(used))]),
-                                        }
+                                        let usage = storage_usage.get();
+                                        tr_params(
+                                            "settings.quota_used",
+                                            &[("used", &format_size(usage.used_bytes)), ("total", &format_size(usage.total_bytes))],
+                                        )
                                     }}
                                 </strong>
                             </p>
+                            <div
+                                class="storage-meter"
+                                role="progressbar"
+                                aria-valuemin="0"
+                                aria-valuemax=PERCENT_SCALE.to_string()
+                                aria-valuenow=move || {
+                                    let usage = storage_usage.get();
+                                    if usage.total_bytes == 0 {
+                                        0
+                                    } else {
+                                        ((usage.used_bytes as f64 / usage.total_bytes as f64) * PERCENT_SCALE).round() as u32
+                                    }
+                                }
+                            >
+                                <div
+                                    class="storage-meter-fill"
+                                    style=move || {
+                                        let usage = storage_usage.get();
+                                        let pct = if usage.total_bytes == 0 {
+                                            0.0
+                                        } else {
+                                            (usage.used_bytes as f64 / usage.total_bytes as f64) * PERCENT_SCALE
+                                        };
+                                        format!("width:{}%", pct.clamp(0.0, PERCENT_SCALE))
+                                    }
+                                />
+                            </div>
+                            <p class="hint">
+                                {move || {
+                                    let usage = storage_usage.get();
+                                    let remaining = usage.total_bytes.saturating_sub(usage.used_bytes);
+                                    tr_params("settings.quota_remaining", &[("remaining", &format_size(remaining))])
+                                }}
+                            </p>
+                            <div class="quota-editor">
+                                <label class="form-field">
+                                    <span>{move || tr("settings.quota_cap")}</span>
+                                    <input
+                                        type="number"
+                                        min="0"
+                                        step="1"
+                                        data-testid="quota-cap-gb"
+                                        prop:disabled=move || !quota_editable.get()
+                                        prop:value=move || quota_input_gb.get()
+                                        on:input=move |ev| quota_input_gb.set(event_target_value(&ev))
+                                    />
+                                </label>
+                                <div class="settings-card-actions">
+                                    <button
+                                        type="button"
+                                        class="btn btn-primary"
+                                        data-testid="quota-apply"
+                                        prop:disabled=move || !quota_editable.get()
+                                        on:click=quota_apply
+                                    >
+                                        {move || tr("settings.quota_apply")}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="btn"
+                                        data-testid="quota-reset"
+                                        prop:disabled=move || !quota_editable.get()
+                                        on:click=quota_reset
+                                    >
+                                        {move || tr("settings.quota_reset_default")}
+                                    </button>
+                                </div>
+                                <Show when=move || !quota_editable.get() fallback=|| view! { <></> }>
+                                    <p class="hint">{move || tr("settings.quota_not_editable")}</p>
+                                </Show>
+                                <Show when=move || quota_input_gb.get().is_empty() && quota_editable.get() fallback=|| view! { <></> }>
+                                    <p class="hint">{move || tr("settings.quota_uses_default")}</p>
+                                </Show>
+                                <Show when=move || quota_saved.get() fallback=|| view! { <></> }>
+                                    <p class="success" role="status">{move || tr("settings.saved")}</p>
+                                </Show>
+                            </div>
                             <dl class="storage-breakdown">
                                 <div>
                                     <dt><Icon kind="image" /><span>{move || tr("nav.images")}</span></dt>

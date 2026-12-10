@@ -15,6 +15,19 @@
 //! - `DELETE /api/v1/shares/{token}` — instant revoke (creator or admin);
 //!   same shared segment name, same reason as `PATCH` above.
 //! - `GET /api/v1/files/{id}/shares` — the caller's own links on a file.
+//! - `POST /api/v1/nodes/{id}/shares` — create a recipient grant on a
+//!   file or folder (FL-20 "final look"; owner only). Recipient
+//!   identity is a user id, never an email.
+//! - `GET /api/v1/nodes/{id}/shares` — the grants on one node (owner
+//!   only), so the owner can discover grant ids to change or revoke.
+//! - `GET /api/v1/shared-with-me` — nodes shared with the caller
+//!   (FL-20), cursor-paginated, same envelope as the other lists.
+//! - `PATCH / DELETE /api/v1/shares/{token}` — when the id is a grant
+//!   id, these update / revoke the grant instead of a link (FL-20):
+//!   the handler dispatches on the grants table first (a link-share
+//!   id passed to a grant path is 404 in the grants table and vice
+//!   versa; both ids are UUIDs, so a collision is negligible and the
+//!   grant-first order is documented, never silent).
 //! - `POST /api/v1/shares/{token}/upload` — file-drop upload into an
 //!   `uploader` link (no auth; the link itself authorises).
 //! - `GET /s/{token}/preview` — preview-embed JSON for the frontend
@@ -50,12 +63,16 @@ use open_drive_core::db::now_epoch_ms;
 use open_drive_core::error::{AppError, AppResult};
 use open_drive_core::services::Actor;
 use open_drive_core::services::files::{ensure_root_folder, load_download};
+use open_drive_core::services::grants::{
+    CreateGrantRequest, UpdateGrantRequest, create_grant, grant_exists, list_grants_for_node,
+    list_shared_with_me, revoke_grant, update_grant,
+};
 use open_drive_core::services::shares::{
     CreateShareRequest, ShareRole, UpdateShareRequest, check_download_allowed, create_share,
     find_share_by_token, increment_download_count_tx, list_shares_for_file, preview_content,
     public_metadata, revoke_share, unlock_share, update_share, validate_share_session,
 };
-use open_drive_core::types::SortOrder;
+use open_drive_core::types::{PageParams, SortOrder};
 
 use super::auth::{CurrentUser, request_meta};
 use super::files::{
@@ -88,6 +105,11 @@ pub fn routes(state: AppState) -> Router<AppState> {
             patch(update_share_handler).delete(revoke_share_handler),
         )
         .route("/files/{id}/shares", get(list_file_shares_handler))
+        .route("/shared-with-me", get(list_shared_with_me_handler))
+        .route(
+            "/nodes/{id}/shares",
+            post(create_grant_handler).get(list_node_grants_handler),
+        )
 }
 
 /// Public share-embed routes. These live at the top level (`/s/...`),
@@ -154,9 +176,24 @@ async fn update_share_handler(
     user: CurrentUser,
     Path(share_id): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<UpdateShareRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> AppResult<Json<serde_json::Value>> {
     let meta = request_meta(&headers);
+    // FL-20 dispatch: a grant id updates the grant (role change);
+    // a link-share id updates the link. The two updates take
+    // different bodies, so the JSON is parsed per branch. Grant ids
+    // and link-share ids are both UUIDs; a link id is 404 in the
+    // grants table, so the grant-first lookup can never misroute a
+    // link.
+    if grant_exists(&state.db, &share_id).await? {
+        let grant_req: UpdateGrantRequest = serde_json::from_value(body)
+            .map_err(|_| AppError::validation_failed("share.invalid_update"))?;
+        let updated =
+            update_grant(&state.db, &user.as_actor(), &meta, &share_id, &grant_req).await?;
+        return Ok(Json(serde_json::to_value(updated)?));
+    }
+    let req: UpdateShareRequest = serde_json::from_value(body)
+        .map_err(|_| AppError::validation_failed("share.invalid_update"))?;
     let updated = update_share(
         &state.db,
         &state.config,
@@ -176,8 +213,75 @@ async fn revoke_share_handler(
     headers: HeaderMap,
 ) -> AppResult<Json<serde_json::Value>> {
     let meta = request_meta(&headers);
+    // FL-20 dispatch, same rule as the PATCH handler: a grant id
+    // revokes the grant (no notification on revoke); a link-share
+    // id revokes the link.
+    if grant_exists(&state.db, &share_id).await? {
+        let revoked = revoke_grant(&state.db, &user.as_actor(), &meta, &share_id).await?;
+        return Ok(Json(serde_json::to_value(revoked)?));
+    }
     let revoked = revoke_share(&state.db, &user.as_actor(), &share_id, &meta).await?;
     Ok(Json(serde_json::to_value(revoked)?))
+}
+
+/// `POST /api/v1/nodes/{id}/shares` — create a recipient grant on a
+/// file or folder (FL-20; owner or admin only). Re-granting the same
+/// node to the same user updates the role (upsert). Emits
+/// `share.permission_granted` and a `share.granted` notification to
+/// the grantee. The response is the grant.
+async fn create_grant_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(node_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<CreateGrantRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let meta = request_meta(&headers);
+    let created = create_grant(&state.db, &user.as_actor(), &meta, &node_id, &req).await?;
+    Ok(Json(serde_json::to_value(created)?))
+}
+
+/// `GET /api/v1/nodes/{id}/shares` — the grants on one node (FL-20;
+/// owner or admin only). No cursor: a node's grant list is short.
+async fn list_node_grants_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(node_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let items = list_grants_for_node(&state.db, &user.as_actor(), &node_id).await?;
+    Ok(Json(json!({ "items": items, "next_page_token": null })))
+}
+
+/// `GET /api/v1/shared-with-me` — nodes shared with the caller
+/// (FL-20), cursor-paginated, same envelope as the other lists.
+/// `order` is `asc` / `desc` (default `desc`, newest grants first).
+async fn list_shared_with_me_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Query(page): Query<PageParams>,
+    Query(order_query): Query<SharedWithMeQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let order = match order_query.order.as_deref() {
+        Some(value) => SortOrder::parse(value)?,
+        None => SortOrder::Desc,
+    };
+    let page_result = list_shared_with_me(
+        &state.db,
+        &user.as_actor(),
+        page.page_size(),
+        order,
+        page.cursor()?,
+    )
+    .await?;
+    Ok(Json(json!({
+        "items": page_result.items,
+        "next_page_token": page_result.next_page_token,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SharedWithMeQuery {
+    pub order: Option<String>,
 }
 
 async fn preview_handler(

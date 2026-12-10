@@ -7,7 +7,8 @@ use serde::Deserialize;
 
 use open_drive_core::error::AppResult;
 use open_drive_core::services::favorites::{
-    FavoriteSortKey, add_favorite, list_favorites, remove_favorite,
+    FavoriteSortKey, add_favorite, add_favorite_folder, list_favorites, remove_favorite,
+    remove_favorite_folder,
 };
 use open_drive_core::types::{PageParams, SortOrder, SortedCursor};
 
@@ -15,10 +16,16 @@ use super::auth::CurrentUser;
 use crate::state::AppState;
 
 pub fn routes(_state: AppState) -> Router<AppState> {
-    Router::new().route("/favorites", get(list_handler)).route(
-        "/files/{id}/favorite",
-        put(add_handler).delete(remove_handler),
-    )
+    Router::new()
+        .route("/favorites", get(list_handler))
+        .route(
+            "/files/{id}/favorite",
+            put(add_handler).delete(remove_handler),
+        )
+        .route(
+            "/folders/{id}/favorite",
+            put(add_folder_handler).delete(remove_folder_handler),
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,5 +84,29 @@ async fn remove_handler(
     remove_favorite(&state.db, &user.as_actor(), &file_id).await?;
     Ok(Json(
         serde_json::json!({ "file_id": file_id, "is_favorite": false }),
+    ))
+}
+
+/// `PUT /folders/{id}/favorite` (FL-44): favorite a folder.
+async fn add_folder_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(folder_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    add_favorite_folder(&state.db, &user.as_actor(), &folder_id).await?;
+    Ok(Json(
+        serde_json::json!({ "folder_id": folder_id, "is_favorite": true }),
+    ))
+}
+
+/// `DELETE /folders/{id}/favorite` (FL-44): unfavorite a folder.
+async fn remove_folder_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(folder_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    remove_favorite_folder(&state.db, &user.as_actor(), &folder_id).await?;
+    Ok(Json(
+        serde_json::json!({ "folder_id": folder_id, "is_favorite": false }),
     ))
 }

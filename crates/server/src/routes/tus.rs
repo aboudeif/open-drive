@@ -114,7 +114,7 @@ async fn resolve_tus_caller(
     }
 }
 
-/// The Bearer <redacted> from `Authorization`, if present (same scheme as
+/// The Bearer token from `Authorization`, if present (same scheme as
 /// `routes::auth_api`'s helper, which is private to that module).
 fn bearer_token(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
@@ -325,6 +325,7 @@ async fn create_inner(
                 upload_id: &session.id,
                 expected_offset: 0,
                 checksum,
+                default_quota_bytes: state.config.default_quota_bytes,
             },
             reader,
         )
@@ -485,6 +486,7 @@ async fn patch_handler(
             upload_id: &id,
             expected_offset: offset,
             checksum,
+            default_quota_bytes: state.config.default_quota_bytes,
         },
         reader,
     )

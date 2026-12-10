@@ -15,6 +15,12 @@
 //!   `DELETE /api/v1/trash/{id}` — trash routes (Batch 1.5); the
 //!   `?trash=true` / `?permanent=true` flag forms on the removed
 //!   `/v1/files` list are gone with the `/v1` mount (Phase 1, Batch 6).
+//! - `POST /api/v1/trash/restore`, `POST /api/v1/trash/delete` —
+//!   bulk trash restore / permanent delete (FL-23 "final look"): an
+//!   id list, one transaction + one event per item, per-item results.
+//! - `POST /api/v1/nodes/download-zip` — multi-node ZIP download
+//!   (FL-26 "final look"): selected files + folder subtrees, streamed
+//!   as one `download.zip` attachment.
 //! - `GET /api/v1/activity/{id}` — one log event (1.7).
 //! - `GET /api/v1/shares` — the caller's own share links (1.8).
 //! - `GET /api/v1/jobs/{id}` — one of the caller's own background jobs
@@ -40,15 +46,17 @@ use open_drive_core::error::{AppError, AppResult};
 use open_drive_core::jobs::{JobDto, JobStatus};
 use open_drive_core::services::activity::get_log_event;
 use open_drive_core::services::files::{
-    ListItem, enrich_file_favorites, enrich_folder_aggregates, move_node, node_path,
+    ListItem, enrich_file_favorites, enrich_folder_aggregates, enrich_folder_favorites, move_node,
+    node_path,
 };
 use open_drive_core::services::shares::list_shares_for_user;
 use open_drive_core::types::{Cursor, PageParams, SortOrder};
 
 use super::auth::{CurrentUser, request_meta};
 use super::files::{
-    create_folder_handler, delete_handler, get_item_handler, list_files_handler,
-    list_trash_handler, patch_handler, permanent_delete_handler, restore_handler,
+    bulk_delete_trash_handler, bulk_restore_trash_handler, create_folder_handler, delete_handler,
+    download_zip_handler, get_item_handler, list_files_handler, list_trash_handler, patch_handler,
+    permanent_delete_handler, restore_handler,
 };
 
 /// Build the `/api/v1`-only router. Paths are relative; the router
@@ -64,10 +72,13 @@ pub fn routes(_state: AppState) -> Router<AppState> {
         )
         .route("/nodes/{id}/move", post(move_node_handler))
         .route("/nodes/{id}/path", get(node_path_handler))
+        .route("/nodes/download-zip", post(download_zip_handler))
         .route("/folders", post(create_folder_handler))
         .route("/trash", get(list_trash_handler))
         .route("/trash/{id}/restore", post(restore_handler))
         .route("/trash/{id}", delete(permanent_delete_handler))
+        .route("/trash/restore", post(bulk_restore_trash_handler))
+        .route("/trash/delete", post(bulk_delete_trash_handler))
         .route("/activity/{id}", get(activity_event_handler))
         .route("/shares", get(list_own_shares_handler))
         .route("/jobs/{id}", get(job_handler))
@@ -139,6 +150,7 @@ async fn move_node_handler(
         ListItem::Folder(folder) => {
             enrich_folder_aggregates(&state.db, &user.id, std::slice::from_mut(folder), false)
                 .await?;
+            enrich_folder_favorites(&state.db, &user.id, std::slice::from_mut(folder)).await?;
         }
     }
     Ok(Json(serde_json::to_value(item)?))

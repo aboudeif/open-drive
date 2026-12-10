@@ -52,6 +52,7 @@ use crate::storage::BlobStore;
 use crate::types::Id;
 
 use super::files::{CompletedUpload, finalize_upload, validate_name};
+use super::versions::check_quota;
 use super::{Actor, RequestMeta};
 
 /// The tus protocol version this server speaks.
@@ -70,6 +71,10 @@ const METADATA_SHA256_KEY: &str = "sha256";
 /// Metadata key carrying the destination folder id (NEED N8: the web
 /// UI's tus client sends the chosen folder this way).
 const METADATA_PARENT_ID_KEY: &str = "parent_id";
+/// Metadata key carrying the file's path relative to the picked folder
+/// (FL-35: `webkitRelativePath`); the folder chain is created at
+/// completion. Absent for plain file uploads.
+const METADATA_RELATIVE_PATH_KEY: &str = "relative_path";
 /// Length in bytes of a SHA-256 hex digest.
 const SHA256_HEX_LEN: usize = 64;
 
@@ -283,11 +288,21 @@ pub async fn create_upload(
     // is applied by the route layer before this call, as `folder_id`
     // (see `routes::tus`).
     let folder_id = folder_id.or_else(|| metadata.get_string(METADATA_PARENT_ID_KEY));
+    // The effective owner of the future file: the destination folder's
+    // owner (FL-21), or the uploader for root uploads. Quota is
+    // per-owner, so creation-time enforcement uses this owner.
+    let mut owner_id = actor.user_id.clone();
     if let Some(folder) = &folder_id {
-        let folder = super::files::get_folder(db, actor, folder).await?;
+        // A grantee with an editor grant on the folder may upload
+        // into it (FL-21); a viewer may not. The upload itself is
+        // finalised by `finalize_upload`, which owns the file as the
+        // folder's owner.
+        let folder = super::files::get_folder_readable(db, actor, folder).await?;
         if folder.is_deleted {
             return Err(AppError::NotFound);
         }
+        super::grants::require_edit(db, actor, "folder", &folder.id, &folder.owner_id).await?;
+        owner_id = folder.owner_id.clone();
     }
     if let Some(key) = &idempotency_key {
         let existing: Option<UploadSession> = sqlx::query_as(
@@ -302,6 +317,13 @@ pub async fn create_upload(
             return Ok((session, false));
         }
     }
+    // Quota at creation (FL-57): reject before any bytes are staged
+    // when the DECLARED length alone would exceed the effective cap
+    // (`storage.quota_exceeded`, 413). A replayed idempotency key
+    // above returns before this check — the upload already exists, so
+    // no new bytes are committed. Finalisation re-checks with the
+    // actual size.
+    check_quota(db, &owner_id, upload_length, config.default_quota_bytes).await?;
     let now_ms = now_epoch_ms();
     let id = Id::new().to_string();
     let staging_path = staging_path_for(&config.staging_dir, &id);
@@ -427,6 +449,9 @@ pub struct AppendChunkParams<'a> {
     pub upload_id: &'a str,
     pub expected_offset: u64,
     pub checksum: Option<ChunkChecksum>,
+    /// Deployment default storage quota (FL-57): the finalisation-time
+    /// quota check uses this when the owner has no per-user override.
+    pub default_quota_bytes: u64,
 }
 
 pub async fn append_chunk<R>(
@@ -445,6 +470,7 @@ where
         upload_id,
         expected_offset,
         checksum,
+        default_quota_bytes,
     } = params;
     let _guard = lock_upload(upload_id).await;
     let session = get_upload(db, actor, upload_id).await?;
@@ -544,17 +570,33 @@ where
         .await?;
     let session = get_upload(db, actor, upload_id).await?;
     let metadata = session.parsed_metadata()?;
+    // FL-35: a folder upload resolves (creating as needed) the folder
+    // chain from the relative path before finalisation.
+    let folder_id = match metadata.get_string(METADATA_RELATIVE_PATH_KEY).as_deref() {
+        Some(path) if !path.is_empty() => {
+            super::files::ensure_upload_path_folders(
+                db,
+                actor,
+                meta,
+                session.folder_id.as_deref(),
+                path,
+            )
+            .await?
+        }
+        _ => session.folder_id.clone(),
+    };
     let completed = match finalize_upload(
         db,
         blobs,
         jobs,
         actor,
         meta,
-        session.folder_id.as_deref(),
+        folder_id.as_deref(),
         &session.filename,
         &staging_path,
         length,
         metadata.sha256_hex().as_deref(),
+        default_quota_bytes,
     )
     .await
     {
@@ -861,6 +903,7 @@ mod tests {
                 upload_id: &session.id,
                 expected_offset: 5,
                 checksum: None,
+                default_quota_bytes: crate::config::DEFAULT_QUOTA_BYTES,
             },
             &b"hello"[..],
         )
@@ -877,6 +920,7 @@ mod tests {
                 upload_id: &session.id,
                 expected_offset: 0,
                 checksum: None,
+                default_quota_bytes: crate::config::DEFAULT_QUOTA_BYTES,
             },
             &b"hello"[..],
         )
@@ -899,6 +943,7 @@ mod tests {
                 upload_id: &session.id,
                 expected_offset: 5,
                 checksum: Some(("sha256".to_string(), bad_digest)),
+                default_quota_bytes: crate::config::DEFAULT_QUOTA_BYTES,
             },
             &b"world"[..],
         )
@@ -918,6 +963,7 @@ mod tests {
                 upload_id: &session.id,
                 expected_offset: 5,
                 checksum: None,
+                default_quota_bytes: crate::config::DEFAULT_QUOTA_BYTES,
             },
             &b"world"[..],
         )

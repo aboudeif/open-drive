@@ -38,10 +38,13 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
-use crate::api::{ApiError, sleep_ms, upload_small};
+use crate::api::{ApiError, StorageUsage, get_storage_usage, sleep_ms, upload_small};
 use crate::components::icons::Icon;
 use crate::components::nav::use_storage_refresh;
-use crate::constants::{PERCENT_SCALE, SMALL_UPLOAD_MAX_BYTES, UPLOAD_PROGRESS_POLL_INTERVAL_MS};
+use crate::constants::{
+    PERCENT_SCALE, SMALL_UPLOAD_MAX_BYTES, UPLOAD_PROGRESS_POLL_INTERVAL_MS,
+    UPLOAD_SWIPE_CANCEL_THRESHOLD_PX,
+};
 use crate::format::format_size;
 use crate::i18n::{tr, tr_params};
 use crate::tus::{
@@ -84,6 +87,11 @@ pub struct UploadEntry {
     /// Destination captured when the upload was started, so retry does not
     /// accidentally send a file to whichever folder is currently open.
     pub parent_id: Option<String>,
+    /// `webkitRelativePath` of a folder upload (FL-35), e.g.
+    /// `Picked/sub/file.txt`. `None` uploads into `parent_id`
+    /// directly. The server recreates the folder tree during
+    /// finalisation.
+    pub relative_path: Option<String>,
     /// Refreshes the originating listing after a successful retry.
     pub on_uploaded: Callback<()>,
     /// The tus upload id, once the session exists (persisted for
@@ -141,9 +149,26 @@ pub fn enqueue_files_to_store(
     parent_id: Option<String>,
     on_uploaded: Callback<()>,
 ) {
+    enqueue_files_with_paths_to_store(
+        store,
+        files.into_iter().map(|file| (file, None)).collect(),
+        parent_id,
+        on_uploaded,
+    );
+}
+
+/// Enqueue files with their folder-upload relative paths (FL-35).
+/// Each pair is `(file, webkitRelativePath)`; `None` uploads into
+/// `parent_id` directly.
+pub fn enqueue_files_with_paths_to_store(
+    store: UploadStore,
+    files: Vec<(web_sys::File, Option<String>)>,
+    parent_id: Option<String>,
+    on_uploaded: Callback<()>,
+) {
     store.on_uploaded.set(on_uploaded);
-    for file in files {
-        enqueue_upload(store, file, parent_id.clone(), on_uploaded);
+    for (file, relative_path) in files {
+        enqueue_upload(store, file, parent_id.clone(), relative_path, on_uploaded);
     }
 }
 
@@ -199,6 +224,7 @@ fn persist_entry(entry: &UploadEntry) {
         size_bytes: entry.size_bytes,
         uploaded_bytes: entry.uploaded_bytes,
         parent_id: entry.parent_id.clone(),
+        relative_path: entry.relative_path.clone(),
         last_modified_ms: entry.last_modified_ms,
         updated_at_ms: js_sys::Date::now() as i64,
     };
@@ -257,6 +283,7 @@ fn recover_persisted_uploads(store: UploadStore) {
                 error_message: None,
                 file: None,
                 parent_id: record.parent_id.clone(),
+                relative_path: record.relative_path.clone(),
                 // No-op until the user resumes: `resume_with_file`
                 // replaces it with the live callback published by
                 // `UploadZone` (see `UploadStore::on_uploaded`).
@@ -345,6 +372,7 @@ fn enqueue_upload(
     store: UploadStore,
     file: web_sys::File,
     parent_id: Option<String>,
+    relative_path: Option<String>,
     on_uploaded: Callback<()>,
 ) {
     let name = file.name();
@@ -364,6 +392,7 @@ fn enqueue_upload(
             error_message: None,
             file: Some(file.clone()),
             parent_id: parent_id.clone(),
+            relative_path: relative_path.clone(),
             on_uploaded,
             upload_id: None,
             upload_url: None,
@@ -371,7 +400,7 @@ fn enqueue_upload(
             last_modified_ms,
         });
     });
-    start_transport(store, id, file, parent_id, None, false);
+    start_transport(store, id, file, parent_id, relative_path, None, false);
 }
 
 /// Run (or re-run) the transport for entry `id` with `file`:
@@ -387,6 +416,7 @@ fn start_transport(
     id: u64,
     file: web_sys::File,
     parent_id: Option<String>,
+    relative_path: Option<String>,
     resume: Option<(String, String)>,
     force_tus: bool,
 ) {
@@ -420,7 +450,7 @@ fn start_transport(
             }
         });
         spawn_local(async move {
-            let result = upload_small(parent_id.as_deref(), &file).await;
+            let result = upload_small(parent_id.as_deref(), &file, relative_path.as_deref()).await;
             match result {
                 Ok(_) => {
                     entries_for_upload.update(|list| {
@@ -446,7 +476,7 @@ fn start_transport(
                     // The server disagrees about the cap: fall back
                     // to tus with a driver (same entry, same id).
                     // `force_tus` stops this from looping back here.
-                    start_transport(store, id, file, parent_id, None, true);
+                    start_transport(store, id, file, parent_id, relative_path, None, true);
                 }
                 Err(err) => {
                     entries_for_upload.update(|list| {
@@ -496,7 +526,14 @@ fn start_transport(
     });
     let entries_for_upload = entries;
     spawn_local(async move {
-        let result = upload_with_tus(&file, parent_id.as_deref(), resume.as_ref(), &driver).await;
+        let result = upload_with_tus(
+            &file,
+            parent_id.as_deref(),
+            relative_path.as_deref(),
+            resume.as_ref(),
+            &driver,
+        )
+        .await;
         finished.set(true);
         match result {
             Ok(_) => {
@@ -573,6 +610,7 @@ fn start_transport(
 async fn upload_with_tus(
     file: &web_sys::File,
     parent_id: Option<&str>,
+    relative_path: Option<&str>,
     resume: Option<&(String, String)>,
     driver: &TusDriver,
 ) -> Result<crate::api::FileItem, ApiError> {
@@ -582,12 +620,12 @@ async fn upload_with_tus(
             Err(err) if is_session_gone(&err) => {
                 // The old session is gone: start a fresh one rather
                 // than failing a retry the user asked for.
-                tus_upload(file, parent_id, driver).await
+                tus_upload(file, parent_id, relative_path, driver).await
             }
             Err(err) => Err(err),
         }
     } else {
-        tus_upload(file, parent_id, driver).await
+        tus_upload(file, parent_id, relative_path, driver).await
     }
 }
 
@@ -614,6 +652,7 @@ fn resume_with_file(store: UploadStore, id: u64, file: web_sys::File) {
         size_bytes: entry.size_bytes,
         uploaded_bytes: entry.uploaded_bytes,
         parent_id: entry.parent_id.clone(),
+        relative_path: entry.relative_path.clone(),
         last_modified_ms: entry.last_modified_ms,
         updated_at_ms: js_sys::Date::now() as i64,
     };
@@ -631,6 +670,7 @@ fn resume_with_file(store: UploadStore, id: u64, file: web_sys::File) {
         return;
     }
     let parent_id = entry.parent_id.clone();
+    let relative_path = entry.relative_path.clone();
     // A recovered entry carries a no-op callback (nothing could
     // refresh the listing at recovery time); attach the live one
     // published by `UploadZone` so the browser refreshes when this
@@ -642,18 +682,19 @@ fn resume_with_file(store: UploadStore, id: u64, file: web_sys::File) {
         }
     });
     if entry.state == UploadState::Expired {
-        start_transport(store, id, file, parent_id, None, false);
+        start_transport(store, id, file, parent_id, relative_path, None, false);
     } else if let (Some(upload_id), Some(upload_url)) = (entry.upload_id, entry.upload_url) {
         start_transport(
             store,
             id,
             file,
             parent_id,
+            relative_path,
             Some((upload_id, upload_url)),
             false,
         );
     } else {
-        start_transport(store, id, file, parent_id, None, false);
+        start_transport(store, id, file, parent_id, relative_path, None, false);
     }
 }
 
@@ -707,12 +748,21 @@ pub fn UploadZone(
     let input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
 
     // Shared by the drop and picker handlers; `Rc` so both `move`
-    // closures can own a handle to it.
+    // closures can own a handle to it. FL-35: dropped/picked files
+    // carry their `webkitRelativePath` (set by Chrome when a folder
+    // is dropped or picked with `webkitdirectory`); an empty path
+    // means a plain file upload into `parent_id`.
     let start_upload = std::rc::Rc::new(move |files: Vec<web_sys::File>| {
         for file in files {
             // Read the destination at upload time, not at render time.
             let parent_id = parent_id.get();
-            enqueue_upload(store, file, parent_id, on_uploaded);
+            let relative_path = crate::dom::webkit_relative_path(&file);
+            let relative_path = if relative_path.is_empty() {
+                None
+            } else {
+                Some(relative_path)
+            };
+            enqueue_upload(store, file, parent_id, relative_path, on_uploaded);
         }
     });
 
@@ -875,8 +925,9 @@ pub fn UploadsPanel() -> impl IntoView {
         }
         if let Some(file) = entry.file.clone() {
             let parent_id = entry.parent_id.clone();
+            let relative_path = entry.relative_path.clone();
             if entry.state == UploadState::Expired {
-                start_transport(store, id, file, parent_id, None, false);
+                start_transport(store, id, file, parent_id, relative_path, None, false);
             } else if let (Some(upload_id), Some(upload_url)) = (entry.upload_id, entry.upload_url)
             {
                 start_transport(
@@ -884,11 +935,12 @@ pub fn UploadsPanel() -> impl IntoView {
                     id,
                     file,
                     parent_id,
+                    relative_path,
                     Some((upload_id, upload_url)),
                     false,
                 );
             } else {
-                start_transport(store, id, file, parent_id, None, false);
+                start_transport(store, id, file, parent_id, relative_path, None, false);
             }
             return;
         }
@@ -934,6 +986,23 @@ pub fn UploadsPanel() -> impl IntoView {
         cancel_idle_entry(store, id);
     });
     let toggle = move |_| store.collapsed.update(|collapsed| *collapsed = !*collapsed);
+
+    // FL-57: remaining space, from the usage endpoint (real used vs
+    // the real effective cap). Fetched when the panel mounts and
+    // whenever the storage refresh ticks (an upload completed), so
+    // the user sees the cap before hitting it.
+    let usage: RwSignal<Option<StorageUsage>> = RwSignal::new(None);
+    let storage_refresh = use_storage_refresh();
+    Effect::new(move |_| {
+        if let Some(refresh) = storage_refresh {
+            refresh.0.get();
+        }
+        spawn_local(async move {
+            if let Ok(usage_value) = get_storage_usage().await {
+                usage.set(Some(usage_value));
+            }
+        });
+    });
 
     // The resume file input's change handler (the input itself is
     // rendered below, next to the list).
@@ -1013,6 +1082,20 @@ pub fn UploadsPanel() -> impl IntoView {
                         }}
                     </button>
                 </div>
+                <Show when=move || usage.get().map(|u| u.total_bytes > 0).unwrap_or(false) fallback=|| view! { <></> }>
+                    <p class="uploads-remaining hint">
+                        {move || {
+                            let Some(u) = usage.get() else {
+                                return String::new();
+                            };
+                            let remaining = u.total_bytes.saturating_sub(u.used_bytes);
+                            tr_params(
+                                "upload.remaining_space",
+                                &[("remaining", &format_size(remaining)), ("total", &format_size(u.total_bytes))],
+                            )
+                        }}
+                    </p>
+                </Show>
                 <Show when=move || !store.collapsed.get() fallback=|| view! { <></> }>
                     <ul class="upload-list" aria-live="polite">
                         <For
@@ -1117,24 +1200,60 @@ fn UploadRow(
             .map(|entry| entry.state.can_cancel())
             .unwrap_or(false)
     };
-    let can_dismiss = move || {
-        entry()
-            .map(|entry| entry.state.can_dismiss())
-            .unwrap_or(false)
-    };
     let show_hint = move || {
         entry()
             .map(|entry| entry.state == UploadState::Interrupted)
             .unwrap_or(false)
     };
-    let dismiss = move |_| on_dismiss.run(id);
     let pause = move |_| on_pause.run(id);
     let resume = move |_| on_resume.run(id);
     let cancel = move |_| on_cancel.run(id);
+    // FL-53: swipe-to-cancel (like mobile). A horizontal swipe on a
+    // row beyond `UPLOAD_SWIPE_CANCEL_THRESHOLD_PX` cancels it when
+    // cancellable, or dismisses it when finished/dismissable. Any
+    // horizontal direction counts. There is no per-row × button any
+    // more: that also removes the mouse/keyboard dismiss affordance
+    // for finished rows (the panel collapse remains); the Cancel /
+    // Retry buttons are still keyboard-reachable while the row is
+    // active, and finished rows are cleared by swiping.
+    let touch_start_x: RwSignal<Option<f64>> = RwSignal::new(None);
+    let on_touch_start = move |ev: leptos::ev::TouchEvent| {
+        if let Some(touch) = ev.touches().get(0) {
+            touch_start_x.set(Some(touch.client_x() as f64));
+        }
+    };
+    let on_touch_end = move |ev: leptos::ev::TouchEvent| {
+        let Some(start_x) = touch_start_x.get() else {
+            return;
+        };
+        touch_start_x.set(None);
+        let Some(touch) = ev.changed_touches().get(0) else {
+            return;
+        };
+        if (touch.client_x() as f64 - start_x).abs() < UPLOAD_SWIPE_CANCEL_THRESHOLD_PX as f64 {
+            return;
+        }
+        let Some(entry) = store
+            .entries
+            .get_untracked()
+            .into_iter()
+            .find(|entry| entry.id == id)
+        else {
+            return;
+        };
+        if entry.state.can_cancel() {
+            on_cancel.run(id);
+        } else if entry.state.can_dismiss() {
+            on_dismiss.run(id);
+        }
+    };
     view! {
         <li
             class="upload-row"
             data-testid="upload-row"
+            title=move || tr("upload.swipe_hint")
+            on:touchstart=on_touch_start
+            on:touchend=on_touch_end
             data-state=move || {
                 entry()
                     .map(|entry| format!("{:?}", entry.state))
@@ -1189,17 +1308,6 @@ fn UploadRow(
                 <Show when=can_cancel fallback=|| view! { <></> }>
                     <button type="button" class="btn" data-testid="upload-cancel" on:click=cancel>
                         {move || tr("upload.cancel")}
-                    </button>
-                </Show>
-                <Show when=can_dismiss fallback=|| view! { <></> }>
-                    <button
-                        type="button"
-                        class="btn btn-icon"
-                        data-testid="upload-dismiss"
-                        aria-label=move || tr("common.close")
-                        on:click=dismiss
-                    >
-                        <crate::components::icons::Icon kind="close" />
                     </button>
                 </Show>
             </span>

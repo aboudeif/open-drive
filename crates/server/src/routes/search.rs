@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use open_drive_core::error::{AppError, AppResult};
-use open_drive_core::services::files::{Category, get_folder};
+use open_drive_core::services::files::{Category, get_folder_readable};
 use open_drive_core::services::search::{
     SearchHit, SearchOptions, SearchScope, SearchSortKey, search_files_with_options,
 };
@@ -103,7 +103,9 @@ async fn search_handler(
     // `scope=all` with a `parent_id` is a contradiction.
     let scope = match (params.scope.as_deref(), params.parent_id.as_deref()) {
         (Some("folder"), Some(parent_id)) | (None, Some(parent_id)) => {
-            let folder = get_folder(&state.db, &user.as_actor(), parent_id).await?;
+            // A grantee may search inside a folder shared with them
+            // (FL-21); an unshared folder is `NotFound` here.
+            let folder = get_folder_readable(&state.db, &user.as_actor(), parent_id).await?;
             if folder.is_deleted {
                 return Err(AppError::NotFound);
             }

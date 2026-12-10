@@ -43,7 +43,7 @@ use web_sys::{Headers, Request, RequestCredentials, RequestInit, Response};
 
 use crate::constants::{
     API_BASE, CSRF_COOKIE_NAME, CSRF_HEADER_NAME, MILLIS_PER_DAY, PAGE_SIZE_DEFAULT,
-    THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX,
+    THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX, THUMBNAIL_REFERENCE_PX,
 };
 use crate::format::date_to_epoch_ms;
 use crate::i18n::{Locale, tr, tr_params};
@@ -78,6 +78,10 @@ impl ApiError {
             "conflict" => "error.conflict".to_string(),
             "validation_failed" => "error.validation_failed".to_string(),
             "payload_too_large" => "error.payload_too_large".to_string(),
+            "storage.quota_exceeded" => "error.storage_quota_exceeded".to_string(),
+            "settings.invalid_quota" => "error.invalid_quota".to_string(),
+            "settings.quota_not_editable" => "error.quota_not_editable".to_string(),
+            "share.unknown_grantee" => "error.unknown_grantee".to_string(),
             "rate_limited" => "error.rate_limited".to_string(),
             "csrf_failed" => "error.csrf_failed".to_string(),
             "offset_mismatch" => "error.offset_mismatch".to_string(),
@@ -332,11 +336,13 @@ impl FileItem {
     /// Thumbnail URL at the given pixel size (doc 02 FR-D4). The
     /// server sends the grid-size reference (`thumbnail_url`,
     /// `files/{id}/thumbnail?size=256`) on the DTO itself; it is used
-    /// verbatim (API base prepended) for the grid size, while any
-    /// other size is built from the id — the reference only ever
-    /// carries the grid size.
+    /// verbatim (API base prepended) only for that reference size
+    /// ([`THUMBNAIL_REFERENCE_PX`]), while any other size is built
+    /// from the id — the reference only ever carries the reference
+    /// size (FL-07: the grid size is 512 px, so grid tiles build
+    /// `?size=512` from the id).
     pub fn thumbnail_url(&self, size_px: u32) -> String {
-        if size_px == THUMBNAIL_GRID_PX
+        if size_px == THUMBNAIL_REFERENCE_PX
             && let Some(reference) = &self.thumbnail_url
         {
             return format!("{API_BASE}/{reference}");
@@ -347,9 +353,26 @@ impl FileItem {
         )
     }
 
-    /// Grid thumbnail (256 px).
+    /// Grid/gallery thumbnail (512 px, FL-07).
     pub fn grid_thumbnail_url(&self) -> String {
         self.thumbnail_url(THUMBNAIL_GRID_PX)
+    }
+
+    /// Thumbnail URL for a file id without a DTO (FL-01/QB-1:
+    /// activity rows build the thumbnail URL from the event's
+    /// `file_id`). The server reference is only a shortcut; the
+    /// built URL is identical.
+    pub fn thumbnail_url_for(id: &str, size_px: u32) -> String {
+        format!(
+            "{API_BASE}/files/{}/thumbnail?size={size_px}",
+            url_encode(id)
+        )
+    }
+
+    /// Small thumbnail (256 px) for rendered boxes provably ≤ 256 px
+    /// (track thumbs, persistent-player art, music grid covers).
+    pub fn small_thumbnail_url(&self) -> String {
+        self.thumbnail_url(THUMBNAIL_REFERENCE_PX)
     }
 
     /// Lightbox image (1280 px) — a separate, larger image than the grid
@@ -592,6 +615,12 @@ pub struct ActivityEvent {
     pub occurred_at: i64,
     pub day: String,
     pub file_id: Option<String>,
+    /// File size at event time (FL-01; B1 `LogRowView.file_size_bytes`).
+    /// `None` for non-file events and for events without a file.
+    pub file_size_bytes: Option<u64>,
+    /// File category at event time (FL-01; B1
+    /// `LogRowView.file_category`). `None` for non-file events.
+    pub file_category: Option<String>,
 }
 
 /// Search result row (doc 02 FR-Q1). The server renders `excerpt`
@@ -603,6 +632,9 @@ pub struct ActivityEvent {
 pub struct SearchResult {
     pub id: String,
     pub folder_id: String,
+    /// `"file"` or `"folder"` (B1 `SearchHit.kind`); folder rows carry
+    /// the folder's own id in `id` and the parent id in `folder_id`.
+    pub kind: String,
     pub name: String,
     pub category: Option<String>,
     pub snippet: Option<String>,
@@ -666,15 +698,28 @@ pub struct SessionInfo {
     pub is_admin: bool,
 }
 
+/// Serde default for `quota_user_editable` (FL-57): editable unless
+/// the server says otherwise — matches the server-side default, so an
+/// older response that omits the flag never disables editing.
+fn default_quota_user_editable() -> bool {
+    true
+}
+
 /// Typed account settings (`GET/PATCH /api/v1/settings`, Phase 1 item
 /// 1.2): locale, theme and compression preset, stored server-side per
-/// user (decision D-05).
+/// user (decision D-05). FL-57: `quota_bytes` is the STORED per-user
+/// override (`None` = the deployment default cap applies);
+/// `quota_user_editable` is the deployment flag that decides whether
+/// the user may change it.
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(default)]
 pub struct UserSettings {
     pub locale: String,
     pub theme: String,
     pub compression_preset: String,
+    pub quota_bytes: Option<u64>,
+    #[serde(default = "default_quota_user_editable")]
+    pub quota_user_editable: bool,
 }
 
 /// Settings patch for `PATCH /api/v1/settings`. Only set fields are
@@ -690,6 +735,11 @@ pub struct SettingsPatch {
     pub theme: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compression_preset: Option<String>,
+    /// Tri-state quota override (FL-57): `None` sends nothing (leave
+    /// the stored override alone); `Some(None)` sends `null` (reset to
+    /// the deployment default); `Some(Some(bytes))` sets the override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_bytes: Option<Option<u64>>,
 }
 
 /// The `GET /api/v1/settings` envelope: the settings nested under
@@ -738,10 +788,11 @@ struct CompressionResponse {
     compression: CompressionSettings,
 }
 
-/// Used-only storage usage (`GET /api/v1/storage/usage`, Phase 1 item
-/// 1.3): live aggregates, no quota, no total, no plan. `used_bytes`
-/// and the per-category sums count current versions only;
-/// `versions_bytes` counts older versions.
+/// Storage usage (`GET /api/v1/storage/usage`, Phase 1 item 1.3; FL-57
+/// adds the cap). `total_bytes` is the EFFECTIVE cap (stored override,
+/// or the deployment default); `quota_user_editable` is the deployment
+/// flag. `used_bytes` and the per-category sums count current versions
+/// only; `versions_bytes` counts older versions.
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(default)]
 pub struct StorageUsage {
@@ -749,6 +800,9 @@ pub struct StorageUsage {
     pub versions_bytes: u64,
     pub by_category: StorageByCategory,
     pub calculated_at: i64,
+    pub total_bytes: u64,
+    #[serde(default = "default_quota_user_editable")]
+    pub quota_user_editable: bool,
 }
 
 /// Current-version bytes by file category (`image` / `video` /
@@ -769,6 +823,9 @@ pub struct NotificationItem {
     pub id: String,
     pub kind: String,
     pub file_id: String,
+    /// The shared folder's id, for `share.granted` notifications on
+    /// folders (FL-22; B1). `None` for file and comment notifications.
+    pub folder_id: Option<String>,
     pub file_name: Option<String>,
     pub comment_id: Option<String>,
     pub is_read: bool,
@@ -1111,6 +1168,18 @@ pub async fn response_text(response: &Response) -> String {
     }
 }
 
+/// Fetch a URL as plain text (FL-04 document preview). Non-2xx
+/// responses surface as API errors (a 403 here is a permission
+/// denial, a 404 a missing file).
+pub async fn fetch_text(url: &str) -> Result<String, ApiError> {
+    let response = fetch_response("GET", url, &[], None).await?;
+    if !(200..300).contains(&response.status()) {
+        let text = response_text(&response).await;
+        return Err(error_from_response(response.status(), &text));
+    }
+    Ok(response_text(&response).await)
+}
+
 // ---------------------------------------------------------------------------
 // Files and folders (doc 03 §5)
 // ---------------------------------------------------------------------------
@@ -1211,6 +1280,298 @@ pub async fn remove_favorite(file_id: &str) -> Result<(), ApiError> {
         None,
     )
     .await
+}
+
+/// Mark a folder as favorite (FL-44). The server operation is
+/// idempotent; the root folder is rejected (422).
+pub async fn add_favorite_folder(folder_id: &str) -> Result<(), ApiError> {
+    fetch_empty(
+        "PUT",
+        &format!("{API_BASE}/folders/{}/favorite", url_encode(folder_id)),
+        None,
+    )
+    .await
+}
+
+/// Remove a folder favorite (FL-44). The server operation is idempotent.
+pub async fn remove_favorite_folder(folder_id: &str) -> Result<(), ApiError> {
+    fetch_empty(
+        "DELETE",
+        &format!("{API_BASE}/folders/{}/favorite", url_encode(folder_id)),
+        None,
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Shared with me & grants (FL-20/21)
+// ---------------------------------------------------------------------------
+
+/// One node shared with the signed-in user (`GET /api/v1/shared-with-me`,
+/// B1). `id` is the GRANT id; the node itself is `node_id`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct SharedWithMeItem {
+    pub id: String,
+    pub node_id: String,
+    pub kind: String,
+    pub name: String,
+    pub role: String,
+    pub granted_by: String,
+    pub created_at: i64,
+    pub category: Option<String>,
+    pub size_bytes: Option<i64>,
+}
+
+impl SharedWithMeItem {
+    /// Render the shared node as a [`FileItem`] for `FileBrowser`:
+    /// capabilities follow the grant role (viewer: download, favorite,
+    /// comment; editor: additionally rename, move, delete — sharing
+    /// stays owner-only, so `can_share` is false). `is_favorite` is
+    /// false: the shared view does not enrich favorites.
+    pub fn into_file_item(self) -> FileItem {
+        let editor = self.role == "editor";
+        let capabilities = Capabilities {
+            can_download: true,
+            can_rename: editor,
+            can_move: editor,
+            can_delete: editor,
+            can_share: false,
+            can_favorite: true,
+            can_restore: false,
+            can_comment: true,
+        };
+        FileItem {
+            id: self.node_id,
+            name: self.name,
+            kind: self.kind,
+            category: self.category,
+            size_bytes: self
+                .size_bytes
+                .map(|value| u64::try_from(value).unwrap_or(0))
+                .unwrap_or(0),
+            created_at: self.created_at,
+            updated_at: self.created_at,
+            capabilities,
+            ..Default::default()
+        }
+    }
+}
+
+/// Nodes shared with the signed-in user (`GET /api/v1/shared-with-me`).
+pub async fn list_shared_with_me(
+    page_token: Option<&str>,
+) -> Result<ListResponse<SharedWithMeItem>, ApiError> {
+    let query = match page_token {
+        Some(token) => format!(
+            "page_size={PAGE_SIZE_DEFAULT}&page_token={}",
+            url_encode(token)
+        ),
+        None => format!("page_size={PAGE_SIZE_DEFAULT}"),
+    };
+    fetch_page::<SharedWithMeItem>("GET", &format!("{API_BASE}/shared-with-me?{query}"), None).await
+}
+
+/// One grant on a node (`GET /api/v1/nodes/{id}/shares`, B1).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct GrantItem {
+    pub id: String,
+    pub node_kind: String,
+    pub node_id: String,
+    pub grantee_user_id: String,
+    pub role: String,
+    pub granted_by: String,
+    pub created_at: i64,
+}
+
+/// Grant a user access to a node (`POST /api/v1/nodes/{id}/shares`,
+/// FL-20). The grantee is a USER ID: no lookup-by-email endpoint
+/// exists, so the UI accepts a user id (see the run log follow-up).
+pub async fn create_grant(
+    node_id: &str,
+    grantee_user_id: &str,
+    role: &str,
+) -> Result<GrantItem, ApiError> {
+    let body = serde_json::json!({
+        "grantee_user_id": grantee_user_id,
+        "role": role,
+    });
+    fetch_json::<GrantItem>(
+        "POST",
+        &format!("{API_BASE}/nodes/{}/shares", url_encode(node_id)),
+        Some(&body.to_string()),
+    )
+    .await
+}
+
+/// List the grants on one node (`GET /api/v1/nodes/{id}/shares`).
+pub async fn list_grants(node_id: &str) -> Result<ListResponse<GrantItem>, ApiError> {
+    fetch_page::<GrantItem>(
+        "GET",
+        &format!("{API_BASE}/nodes/{}/shares", url_encode(node_id)),
+        None,
+    )
+    .await
+}
+
+/// Revoke a grant (`DELETE /api/v1/shares/{share_id}`).
+pub async fn revoke_grant(share_id: &str) -> Result<(), ApiError> {
+    fetch_empty(
+        "DELETE",
+        &format!("{API_BASE}/shares/{}", url_encode(share_id)),
+        None,
+    )
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Bulk trash & ZIP download (FL-23/FL-26, FL-37)
+// ---------------------------------------------------------------------------
+
+/// One item's result in a bulk trash operation (B1
+/// `BulkTrashItemResult`): `status` is `"ok"` or `"failed"`, `reason`
+/// a message key on failure.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct BulkTrashItemResult {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+/// The outcome of a bulk trash operation (B1 `BulkTrashOutcome`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct BulkTrashOutcome {
+    pub results: Vec<BulkTrashItemResult>,
+    pub succeeded: usize,
+    pub failed: usize,
+}
+
+async fn bulk_trash(action: &str, ids: &[String]) -> Result<BulkTrashOutcome, ApiError> {
+    let body = serde_json::json!({ "ids": ids });
+    fetch_json::<BulkTrashOutcome>(
+        "POST",
+        &format!("{API_BASE}/trash/{action}"),
+        Some(&body.to_string()),
+    )
+    .await
+}
+
+/// Restore a batch of trashed nodes (`POST /api/v1/trash/restore`,
+/// FL-37). Per-item results: one failure never rolls back the others.
+pub async fn bulk_restore_trash(ids: &[String]) -> Result<BulkTrashOutcome, ApiError> {
+    bulk_trash("restore", ids).await
+}
+
+/// Permanently delete a batch of trashed nodes
+/// (`POST /api/v1/trash/delete`, FL-23).
+pub async fn bulk_delete_trash(ids: &[String]) -> Result<BulkTrashOutcome, ApiError> {
+    bulk_trash("delete", ids).await
+}
+
+/// Download several nodes as one ZIP (`POST /api/v1/nodes/download-zip`,
+/// FL-26). The response is a blob, not JSON: it is saved via an
+/// object URL + anchor click as `download.zip` (the backend's
+/// `DOWNLOAD_ZIP_FILENAME`). Single files keep their direct link.
+pub async fn download_zip(ids: &[String]) -> Result<(), ApiError> {
+    let body = serde_json::json!({ "ids": ids });
+    let response = fetch_response(
+        "POST",
+        &format!("{API_BASE}/nodes/download-zip"),
+        &[("Content-Type", "application/json")],
+        Some(wasm_bindgen::JsValue::from_str(&body.to_string())),
+    )
+    .await?;
+    if !(200..300).contains(&response.status()) {
+        let text = response_text(&response).await;
+        return Err(error_from_response(response.status(), &text));
+    }
+    let blob_promise = response.blob().map_err(|_| ApiError::network())?;
+    let blob = JsFuture::from(blob_promise)
+        .await
+        .map_err(|_| ApiError::network())?;
+    let blob: web_sys::Blob = blob.dyn_into().map_err(|_| ApiError::network())?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(|_| ApiError::network())?;
+    let document = web_sys::window()
+        .ok_or_else(ApiError::network)?
+        .document()
+        .ok_or_else(ApiError::network)?;
+    let anchor = document
+        .create_element("a")
+        .map_err(|_| ApiError::network())?;
+    anchor
+        .set_attribute("href", &url)
+        .map_err(|_| ApiError::network())?;
+    anchor
+        .set_attribute("download", "download.zip")
+        .map_err(|_| ApiError::network())?;
+    let anchor: web_sys::HtmlElement = anchor.dyn_into().map_err(|_| ApiError::network())?;
+    anchor.click();
+    let _ = web_sys::Url::revoke_object_url(&url);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Notification preferences & activity categories (FL-34, FL-36)
+// ---------------------------------------------------------------------------
+
+/// One per-kind notification preference (B1).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct NotificationPreference {
+    pub kind: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+struct PreferencesResponse {
+    preferences: Vec<NotificationPreference>,
+}
+
+/// The caller's per-kind notification preferences
+/// (`GET /api/v1/notifications/preferences`).
+pub async fn get_notification_preferences() -> Result<Vec<NotificationPreference>, ApiError> {
+    let response = fetch_json::<PreferencesResponse>(
+        "GET",
+        &format!("{API_BASE}/notifications/preferences"),
+        None,
+    )
+    .await?;
+    Ok(response.preferences)
+}
+
+/// Save per-kind notification preferences
+/// (`PATCH /api/v1/notifications/preferences`).
+pub async fn set_notification_preferences(
+    preferences: &[NotificationPreference],
+) -> Result<Vec<NotificationPreference>, ApiError> {
+    let body = serde_json::json!({ "preferences": preferences });
+    let response = fetch_json::<PreferencesResponse>(
+        "PATCH",
+        &format!("{API_BASE}/notifications/preferences"),
+        Some(&body.to_string()),
+    )
+    .await?;
+    Ok(response.preferences)
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+struct CategoriesResponse {
+    categories: Vec<String>,
+}
+
+/// The activity categories that have at least one visible event
+/// (`GET /api/v1/activity/categories`, FL-36).
+pub async fn list_activity_categories() -> Result<Vec<String>, ApiError> {
+    let response =
+        fetch_json::<CategoriesResponse>("GET", &format!("{API_BASE}/activity/categories"), None)
+            .await?;
+    Ok(response.categories)
 }
 
 /// Fetch one node's metadata.
@@ -1346,15 +1707,24 @@ pub async fn restore_version(id: &str, version_id: &str) -> Result<FileItem, Api
 /// Small-file multipart upload (doc 02 FR-F2 (a)). The file bytes travel
 /// as `FormData`; no `Content-Type` is set by hand (boundary). The
 /// created file arrives in the `{data, …}` envelope.
+/// Small-file upload (`POST /api/v1/files`, multipart). The
+/// `relative_path` is the `webkitRelativePath` of a folder upload
+/// (FL-35): the server recreates the folder tree during
+/// finalisation; `None` uploads into `parent_id` directly.
 pub async fn upload_small(
     parent_id: Option<&str>,
     file: &web_sys::File,
+    relative_path: Option<&str>,
 ) -> Result<FileItem, ApiError> {
     let form = web_sys::FormData::new().map_err(|_| ApiError::network())?;
     form.append_with_blob_and_filename("file", file, &file.name())
         .map_err(|_| ApiError::network())?;
     if let Some(parent_id) = parent_id {
         form.append_with_str("parent_id", parent_id)
+            .map_err(|_| ApiError::network())?;
+    }
+    if let Some(relative_path) = relative_path {
+        form.append_with_str("relative_path", relative_path)
             .map_err(|_| ApiError::network())?;
     }
     let body: wasm_bindgen::JsValue = form.into();
@@ -1637,6 +2007,8 @@ struct ServerLogRow {
     file_id: Option<String>,
     file_name_snapshot: Option<String>,
     file_path_snapshot: Option<String>,
+    file_size_bytes: Option<u64>,
+    file_category: Option<String>,
 }
 
 impl ServerLogRow {
@@ -1667,6 +2039,8 @@ impl ServerLogRow {
             occurred_at: self.occurred_at,
             day,
             file_id: self.file_id,
+            file_size_bytes: self.file_size_bytes,
+            file_category: self.file_category,
         }
     }
 }
@@ -1995,6 +2369,7 @@ pub fn persist_preferences(locale: Option<Locale>, theme: Option<Theme>) {
         locale: locale.map(|locale| locale.code().to_string()),
         theme: theme.map(|theme| theme.server_value().to_string()),
         compression_preset: None,
+        quota_bytes: None,
     };
     wasm_bindgen_futures::spawn_local(async move {
         let _ = update_settings(&patch).await;
@@ -2106,5 +2481,74 @@ pub fn render_activity_event(event: &ActivityEvent, locale: Locale) -> String {
         parts.join(" — ")
     } else {
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_trash_outcome_deserializes_per_item_results() {
+        let outcome: BulkTrashOutcome = serde_json::from_value(serde_json::json!({
+            "results": [
+                {"id": "file-1", "kind": "file", "status": "ok", "reason": null},
+                {"id": "missing", "kind": "unknown", "status": "failed", "reason": "not_found"},
+            ],
+            "succeeded": 1,
+            "failed": 1,
+        }))
+        .expect("bulk outcome must parse");
+        assert_eq!(outcome.succeeded, 1);
+        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.results[0].status, "ok");
+        assert_eq!(outcome.results[1].reason.as_deref(), Some("not_found"));
+    }
+
+    #[test]
+    fn shared_with_me_item_maps_role_to_capabilities() {
+        let viewer = SharedWithMeItem {
+            id: "grant-1".to_string(),
+            node_id: "file-1".to_string(),
+            kind: "file".to_string(),
+            name: "photo.jpg".to_string(),
+            role: "viewer".to_string(),
+            granted_by: "owner-1".to_string(),
+            created_at: 1_700_000_000_000,
+            category: Some("image".to_string()),
+            size_bytes: Some(420),
+        };
+        let item = viewer.into_file_item();
+        assert_eq!(item.id, "file-1");
+        assert_eq!(item.size_bytes, 420);
+        assert!(item.capabilities.can_download);
+        assert!(item.capabilities.can_favorite);
+        assert!(!item.capabilities.can_rename);
+        assert!(!item.capabilities.can_share);
+
+        let editor = SharedWithMeItem {
+            role: "editor".to_string(),
+            kind: "folder".to_string(),
+            node_id: "folder-1".to_string(),
+            ..Default::default()
+        };
+        let item = editor.into_file_item();
+        assert!(item.is_folder());
+        assert!(item.capabilities.can_rename);
+        assert!(item.capabilities.can_delete);
+        assert!(!item.capabilities.can_share);
+    }
+
+    #[test]
+    fn notification_preferences_round_trip() {
+        let prefs: Vec<NotificationPreference> = serde_json::from_value(serde_json::json!([
+            {"kind": "comment.reply", "enabled": true},
+            {"kind": "share.granted", "enabled": false},
+        ]))
+        .expect("preferences must parse");
+        assert_eq!(prefs.len(), 2);
+        assert!(!prefs[1].enabled);
+        let body = serde_json::json!({ "preferences": prefs });
+        assert_eq!(body["preferences"][1]["kind"], "share.granted");
     }
 }

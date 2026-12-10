@@ -53,6 +53,9 @@ pub enum JobKind {
     GcBlobs,
     ArchiveLog,
     PruneThumbnails,
+    /// Permanently delete trashed items past the retention window
+    /// (FL-25 "final look").
+    PurgeTrash,
 }
 
 impl JobKind {
@@ -66,6 +69,7 @@ impl JobKind {
             Self::GcBlobs => "gc_blobs",
             Self::ArchiveLog => "archive_log",
             Self::PruneThumbnails => "prune_thumbnails",
+            Self::PurgeTrash => "purge_trash",
         }
     }
 
@@ -79,12 +83,13 @@ impl JobKind {
             "gc_blobs" => Ok(Self::GcBlobs),
             "archive_log" => Ok(Self::ArchiveLog),
             "prune_thumbnails" => Ok(Self::PruneThumbnails),
+            "purge_trash" => Ok(Self::PurgeTrash),
             _ => Err(AppError::validation_failed("job.unknown_kind")),
         }
     }
 
     /// All kinds, for tests and admin tooling.
-    pub fn all() -> [JobKind; 7] {
+    pub fn all() -> [JobKind; 8] {
         [
             Self::Compress,
             Self::ExtractText,
@@ -93,6 +98,7 @@ impl JobKind {
             Self::GcBlobs,
             Self::ArchiveLog,
             Self::PruneThumbnails,
+            Self::PurgeTrash,
         ]
     }
 }

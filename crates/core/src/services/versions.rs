@@ -399,6 +399,45 @@ pub async fn current_usage_bytes(db: &Db, owner_id: &str) -> AppResult<u64> {
     Ok(u64::try_from(total.unwrap_or(0)).unwrap_or(0))
 }
 
+/// Effective storage cap for one user (FL-57): the per-user
+/// `users.quota_bytes` override when set, otherwise the deployment
+/// default passed in (`Config::default_quota_bytes`). NULL never means
+/// unlimited — the default cap always applies. A stored negative value
+/// (defensive: the column is nullable, not constrained) clamps to 0.
+pub async fn effective_quota_bytes(
+    db: &Db,
+    owner_id: &str,
+    default_quota_bytes: u64,
+) -> AppResult<u64> {
+    let stored: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT quota_bytes FROM users WHERE id = ?")
+            .bind(owner_id)
+            .fetch_optional(db.pool())
+            .await?;
+    Ok(match stored.flatten() {
+        Some(value) => u64::try_from(value).unwrap_or(0),
+        None => default_quota_bytes,
+    })
+}
+
+/// Reject an upload that would take the effective owner past their cap
+/// (FL-57): `used + additional > effective quota` is
+/// `storage.quota_exceeded` (413). Callers enforce at creation with the
+/// declared size and at finalisation with the actual size.
+pub async fn check_quota(
+    db: &Db,
+    owner_id: &str,
+    additional_bytes: u64,
+    default_quota_bytes: u64,
+) -> AppResult<()> {
+    let quota = effective_quota_bytes(db, owner_id, default_quota_bytes).await?;
+    let used = current_usage_bytes(db, owner_id).await?;
+    if used.saturating_add(additional_bytes) > quota {
+        return Err(AppError::QuotaExceeded);
+    }
+    Ok(())
+}
+
 /// Bytes held by non-current versions (FR-V4): shown separately so
 /// versioning cannot become a quota loophole.
 pub async fn version_storage_bytes(db: &Db, owner_id: &str) -> AppResult<u64> {
@@ -413,27 +452,28 @@ pub async fn version_storage_bytes(db: &Db, owner_id: &str) -> AppResult<u64> {
     Ok(u64::try_from(total.unwrap_or(0)).unwrap_or(0))
 }
 
-/// Quota status for one user (FR-V4): quota (when set), current-version
-/// usage, version storage, and the total.
+/// Quota status for one user (FR-V4): effective quota (FL-57: the
+/// stored override, or the deployment default — never unlimited),
+/// current-version usage, version storage, and the total.
 #[derive(Debug, Clone, Serialize)]
 pub struct QuotaStatus {
-    pub quota_bytes: Option<i64>,
+    pub quota_bytes: u64,
     pub current_bytes: u64,
     pub version_bytes: u64,
     pub total_bytes: u64,
 }
 
 /// Compute a user's quota status.
-pub async fn quota_status(db: &Db, owner_id: &str) -> AppResult<QuotaStatus> {
-    let quota: Option<Option<i64>> =
-        sqlx::query_scalar("SELECT quota_bytes FROM users WHERE id = ?")
-            .bind(owner_id)
-            .fetch_optional(db.pool())
-            .await?;
+pub async fn quota_status(
+    db: &Db,
+    owner_id: &str,
+    default_quota_bytes: u64,
+) -> AppResult<QuotaStatus> {
+    let quota = effective_quota_bytes(db, owner_id, default_quota_bytes).await?;
     let current_bytes = current_usage_bytes(db, owner_id).await?;
     let version_bytes = version_storage_bytes(db, owner_id).await?;
     Ok(QuotaStatus {
-        quota_bytes: quota.flatten(),
+        quota_bytes: quota,
         current_bytes,
         version_bytes,
         total_bytes: current_bytes.saturating_add(version_bytes),

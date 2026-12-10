@@ -31,7 +31,7 @@ use common::{call, call_raw, seed_file, seed_fixture};
 use open_drive::app::build_router;
 use open_drive::routes::auth::test_auth_middleware;
 use open_drive::state::AppState;
-use open_drive_core::config::Config;
+use open_drive_core::config::{Config, DEFAULT_QUOTA_BYTES};
 use open_drive_core::db::Db;
 use open_drive_core::storage::LocalBlobStore;
 use serde_json::{Value, json};
@@ -470,6 +470,56 @@ async fn api_v1_favorites_order_is_newest_first() {
     assert_eq!(items[0]["id"], "file-2", "newest favorite first: {body}");
     assert_eq!(items[1]["id"], "file-1");
     assert_eq!(items[0]["is_favorite"], true);
+}
+
+#[tokio::test]
+async fn api_v1_folder_favorites_appear_in_favorites_list() {
+    let app = test_app().await;
+    seed_fixture(&app.db).await;
+
+    // Create a folder and favorite it.
+    let (status, body) = call(
+        &app.app,
+        Method::POST,
+        "/api/v1/folders",
+        OWNER,
+        Some(json!({ "kind": "folder", "name": "Projects" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let folder_id = body["data"]["id"].as_str().expect("folder id").to_string();
+    let (status, _) = call(
+        &app.app,
+        Method::PUT,
+        &format!("/api/v1/folders/{folder_id}/favorite"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The folder surfaces on the first favorites page, favorited.
+    let (status, body) = call(&app.app, Method::GET, "/api/v1/favorites", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["data"].as_array().expect("favorites");
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["id"], folder_id);
+    assert_eq!(items[0]["kind"], "folder");
+    assert_eq!(items[0]["is_favorite"], true);
+
+    // Unfavorite: the folder leaves the list.
+    let (status, _) = call(
+        &app.app,
+        Method::DELETE,
+        &format!("/api/v1/folders/{folder_id}/favorite"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(&app.app, Method::GET, "/api/v1/favorites", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"].as_array().expect("favorites").len(), 0);
 }
 
 #[tokio::test]
@@ -1257,6 +1307,75 @@ async fn api_v1_settings_typed_get_patch_and_validation() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_field_error(&body, "settings.keep_original_removed");
 
+    // FL-57: quota override — defaults to null (deployment default
+    // applies) and editable; set, then reset to the default.
+    let (status, body) =
+        call_cookie(&app.app, Method::GET, "/api/v1/settings", &session, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["data"]["settings"]["quota_bytes"].is_null(), "{body}");
+    assert_eq!(
+        body["data"]["settings"]["quota_user_editable"], true,
+        "{body}"
+    );
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::PATCH,
+        "/api/v1/settings",
+        &session,
+        Some(json!({ "quota_bytes": 1_073_741_824 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["settings"]["quota_bytes"], 1_073_741_824);
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::GET,
+        "/api/v1/storage/usage",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["storage"]["total_bytes"], 1_073_741_824,
+        "{body}"
+    );
+    // Zero is not a quota.
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::PATCH,
+        "/api/v1/settings",
+        &session,
+        Some(json!({ "quota_bytes": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_field_error(&body, "settings.invalid_quota");
+    // Reset to the default with explicit null.
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::PATCH,
+        "/api/v1/settings",
+        &session,
+        Some(json!({ "quota_bytes": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["data"]["settings"]["quota_bytes"].is_null(), "{body}");
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::GET,
+        "/api/v1/storage/usage",
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["data"]["storage"]["total_bytes"], DEFAULT_QUOTA_BYTES,
+        "{body}"
+    );
+
     // No credential at all is 401.
     let (status, _) = call(&app.app, Method::GET, "/api/v1/settings", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -1417,13 +1536,14 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
 }
 
 #[tokio::test]
-async fn api_v1_storage_usage_is_used_only() {
+async fn api_v1_storage_usage_reports_used_vs_cap() {
     let app = test_app().await;
     seed_fixture(&app.db).await;
     let (session, user_id) = register_user(&app.app, "storage@example.com").await;
 
-    // Empty drive: zero everywhere, a calculated_at timestamp, and no
-    // quota / total / plan field anywhere in the shape.
+    // Empty drive: zero used, a calculated_at timestamp, and the
+    // effective cap (FL-57: the 100 GB default for a user with no
+    // stored override) plus the editable flag — but no plan field.
     let before_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system time")
@@ -1446,10 +1566,9 @@ async fn api_v1_storage_usage_is_used_only() {
     assert_eq!(storage["by_category"]["other"], 0);
     let calculated_at = storage["calculated_at"].as_i64().expect("calculated_at");
     assert!(calculated_at >= before_ms, "{body}");
-    assert!(storage.get("quota_bytes").is_none(), "{body}");
-    assert!(storage.get("total_bytes").is_none(), "{body}");
+    assert_eq!(storage["total_bytes"], DEFAULT_QUOTA_BYTES, "{body}");
+    assert_eq!(storage["quota_user_editable"], true, "{body}");
     assert!(storage.get("plan").is_none(), "{body}");
-    assert!(!body.to_string().contains("100 GB"), "{body}");
 
     // One uploaded text file: live aggregate, categorised as other.
     upload_file(&app.app, &user_id, "hello.txt", b"hello world").await;

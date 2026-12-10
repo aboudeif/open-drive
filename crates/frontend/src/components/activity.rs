@@ -12,13 +12,41 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
     ActivityEvent, ApiError, FileItem, get_activity_event, get_file, list_activity,
-    list_file_activity, render_activity_event,
+    list_activity_categories, list_file_activity, render_activity_event,
 };
 use crate::components::dialogs::friendly_type_label;
+use crate::components::file_name::FileName;
 use crate::components::icons::Icon;
-use crate::constants::ACTIVITY_CATEGORIES;
+use crate::constants::{ACTIVITY_CATEGORIES, THUMBNAIL_REFERENCE_PX};
+use crate::dom::focus_element_by_id;
 use crate::format::{format_datetime_ms, format_short_date_ms, format_size, format_time_hhmm_ms};
 use crate::i18n::{Locale, tr, use_locale};
+
+/// Label for a file category in the activity subline (FL-01):
+/// the library names — "Images", "Videos", "Music" — and
+/// "Documents" for the `other` bucket (the same definition as the
+/// Documents filter: non-folder, non-media).
+fn file_category_label(category: &str) -> String {
+    match category {
+        "image" => tr("nav.images"),
+        "video" => tr("nav.videos"),
+        "audio" => tr("nav.music"),
+        _ => tr("files.filter_documents"),
+    }
+}
+
+/// Label for an activity category chip: the `activity.category_*`
+/// locale key when it exists, else the raw category name (FL-36:
+/// the server decides the set; the UI never renders a raw key).
+fn activity_category_label(category: &str) -> String {
+    let key = format!("activity.category_{category}");
+    let label = tr(&key);
+    if label == key {
+        category.to_string()
+    } else {
+        label
+    }
+}
 
 fn category_icon(cat: &str) -> &'static str {
     match cat {
@@ -76,6 +104,23 @@ pub fn ActivityTimeline(file_id: Option<String>) -> AnyView {
     let selected_file: RwSignal<Option<FileItem>> = RwSignal::new(None);
     let history_modal_file: RwSignal<Option<String>> = RwSignal::new(None);
     let file_id_for_load = file_id.clone();
+    // FL-36: category chips come from the server; the static list is
+    // only the fallback when the endpoint is unreachable (and the row
+    // is never empty — a failed or empty response keeps the static
+    // list).
+    let categories: RwSignal<Vec<String>> = RwSignal::new(
+        ACTIVITY_CATEGORIES
+            .iter()
+            .map(|name| name.to_string())
+            .collect(),
+    );
+    spawn_local(async move {
+        if let Ok(server_categories) = list_activity_categories().await
+            && !server_categories.is_empty()
+        {
+            categories.set(server_categories);
+        }
+    });
 
     let load_page: Callback<(Option<String>, bool)> =
         Callback::new(move |(token, reset): (Option<String>, bool)| {
@@ -213,7 +258,7 @@ pub fn ActivityTimeline(file_id: Option<String>) -> AnyView {
                                 load_page.run((None, true));
                             }
                         >{move || tr("activity.filter_all")}</button>
-                        <For each=move || ACTIVITY_CATEGORIES key=|name| *name let:category_name>
+                        <For each=move || categories.get() key=|name| name.clone() let:category_name>
                             <ActivityChip
                                 category_name=category_name
                                 category=category
@@ -291,12 +336,38 @@ pub fn ActivityTimeline(file_id: Option<String>) -> AnyView {
                             let path_for_when = path_snapshot.clone();
                             let actor_name = event.actor_label.clone();
                             let event_for_thumb = event.clone();
+                            let details_event_id = event.id.clone();
+                            let title_fallback = render_activity_event(&event, locale.get());
 
                             view! {
                                 <aside class="activity-details" aria-label=move || tr("activity.details")>
                                     <div class="activity-details-heading">
+                                        // FL-08: back returns focus to the
+                                        // originating timeline row.
+                                        <button
+                                            type="button"
+                                            class="btn btn-icon"
+                                            data-testid="activity-details-back"
+                                            aria-label=move || tr("common.back")
+                                            title=move || tr("common.back")
+                                            on:click={
+                                                let id = details_event_id.clone();
+                                                move |_| {
+                                                    selected.set(None);
+                                                    focus_element_by_id(&format!("activity-event-{id}"));
+                                                }
+                                            }
+                                        >
+                                            <Icon kind="chevron-left" />
+                                        </button>
                                         <h2>{move || tr("activity.details")}</h2>
-                                        <button type="button" class="btn btn-icon" aria-label=move || tr("common.close") on:click=move |_| selected.set(None)>
+                                        <button type="button" class="btn btn-icon" aria-label=move || tr("common.close") on:click={
+                                            let id = details_event_id.clone();
+                                            move |_| {
+                                                selected.set(None);
+                                                focus_element_by_id(&format!("activity-event-{id}"));
+                                            }
+                                        }>
                                             <Icon kind="close" />
                                         </button>
                                     </div>
@@ -314,7 +385,12 @@ pub fn ActivityTimeline(file_id: Option<String>) -> AnyView {
                                         </div>
                                         <div>
                                             <strong dir="auto">
-                                                {file_snapshot.clone().unwrap_or_else(|| render_activity_event(&event, locale.get()))}
+                                                {move || match file_snapshot.clone() {
+                                                    // FL-09: stem + muted
+                                                    // extension in the title.
+                                                    Some(name) => view! { <FileName name=name /> }.into_any(),
+                                                    None => view! { <span>{title_fallback.clone()}</span> }.into_any(),
+                                                }}
                                             </strong>
                                             <span class="hint">
                                                 {actor_name.clone().unwrap_or_default()}
@@ -350,10 +426,6 @@ pub fn ActivityTimeline(file_id: Option<String>) -> AnyView {
                                                 <dd dir="auto">{path_snapshot.clone().unwrap_or_default()}</dd>
                                             </div>
                                         </Show>
-                                        <div>
-                                            <dt>{move || tr("activity.detail_time")}</dt>
-                                            <dd>{format_datetime_ms(event.occurred_at)}</dd>
-                                        </div>
                                     </dl>
                                     <Show when=move || has_file fallback=|| view! { <></> }>
                                         <div class="related-actions">
@@ -440,30 +512,34 @@ pub fn ActivityTimeline(file_id: Option<String>) -> AnyView {
 
 #[component]
 fn ActivityChip(
-    category_name: &'static str,
+    category_name: String,
     category: RwSignal<Option<String>>,
     #[prop(into)] on_change: Callback<()>,
 ) -> impl IntoView {
-    let is_active = move || category.get().as_deref() == Some(category_name);
+    let name_for_active = category_name.clone();
+    let is_active =
+        Signal::derive(move || category.get().as_deref() == Some(name_for_active.as_str()));
+    let name_for_set = category_name.clone();
     let set = move |_| {
-        category.set(if is_active() {
+        category.set(if is_active.get() {
             None
         } else {
-            Some(category_name.to_string())
+            Some(name_for_set.clone())
         });
         on_change.run(());
     };
+    let label = activity_category_label(&category_name);
     view! {
         <button
             type="button"
             class="chip"
-            class:chip-active=is_active
-            aria-pressed=move || is_active().to_string()
+            class:chip-active=move || is_active.get()
+            aria-pressed=move || is_active.get().to_string()
             data-testid=format!("activity-filter-{category_name}")
             on:click=set
         >
-            <Icon kind=category_icon(category_name) />
-            <span>{move || tr(&format!("activity.category_{category_name}"))}</span>
+            <Icon kind=category_icon(&category_name) />
+            <span>{label}</span>
         </button>
     }
 }
@@ -504,8 +580,31 @@ fn ActivityGroups(
                                 let ev_id = event.id.clone();
                                 let ev_icon = event_icon(&event);
                                 let ev_click = event.clone();
+                                // FL-01: subline "{size} · {Category}"
+                                // only when both fields are present.
+                                let subline = match (event.file_size_bytes, event.file_category.clone()) {
+                                    (Some(size), Some(category)) => {
+                                        Some(format!("{} · {}", format_size(size), file_category_label(&category)))
+                                    }
+                                    _ => None,
+                                };
+                                // QB-1: image events show a thumbnail
+                                // at the right of the row (built from
+                                // the event's file_id — no fetch).
+                                // Video/audio thumbs are omitted: the
+                                // event carries no artwork signal, and
+                                // a missing thumbnail would 404.
+                                let row_thumb = if event.file_category.as_deref() == Some("image")
+                                    && let Some(file_id) = event.file_id.clone()
+                                {
+                                    Some(FileItem::thumbnail_url_for(&file_id, THUMBNAIL_REFERENCE_PX))
+                                } else {
+                                    None
+                                };
+                                let row_dom_id = format!("activity-event-{}", event.id);
                                 view! {
                                     <li
+                                        id=row_dom_id
                                         class="timeline-row"
                                         class:selected=move || selected.get().as_ref().map(|s| s.id.as_str()) == Some(ev_id.as_str())
                                         data-testid="activity-event"
@@ -535,7 +634,15 @@ fn ActivityGroups(
                                             </span>
                                             <span class="timeline-text" dir="auto">
                                                 {render_activity_event(&event, locale.get())}
+                                                {subline.map(|line| view! {
+                                                    <span class="timeline-sub">{line}</span>
+                                                })}
                                             </span>
+                                            {row_thumb.map(|thumb| view! {
+                                                <span class="timeline-thumb" aria-hidden="true">
+                                                    <img src=thumb alt="" loading="lazy" />
+                                                </span>
+                                            })}
                                         </button>
                                     </li>
                                 }

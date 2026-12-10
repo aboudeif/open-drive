@@ -24,16 +24,16 @@
   --warning-bg: #fdf3d7;
   --focus: #d99300;
   --space-1: 0.25rem;
-  --space-2: 0.5rem;
-  --space-3: 0.75rem;
-  --space-4: 1rem;
-  --space-5: 1.5rem;
-  --space-6: 2rem;
-  --text-xs: 0.78rem;
-  --text-sm: 0.86rem;
-  --text-base: 0.96rem;
-  --text-lg: 1.15rem;
-  --text-xl: 1.65rem;
+  --space-2: 0.375rem;
+  --space-3: 0.625rem;
+  --space-4: 0.875rem;
+  --space-5: 1.25rem;
+  --space-6: 1.75rem;
+  --text-xs: 0.75rem;
+  --text-sm: 0.84rem;
+  --text-base: 0.94rem;
+  --text-lg: 1.1rem;
+  --text-xl: 1.5rem;
   --touch-target: 2.75rem;
   --radius-sm: 8px;
   --radius: 12px;
@@ -86,6 +86,18 @@ a { color: inherit; }
   outline-offset: 2px;
 }
 
+/* FL-12: motion is opt-out — users who prefer reduced motion get
+   no transforms, transitions, or animations anywhere. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -106,7 +118,7 @@ a { color: inherit; }
   min-height: 100vh;
   display: grid;
   grid-template-columns: 260px minmax(0, 1fr);
-  grid-template-rows: 74px minmax(0, 1fr);
+  grid-template-rows: 64px minmax(0, 1fr);
   background: var(--bg);
 }
 
@@ -115,7 +127,7 @@ a { color: inherit; }
   grid-column: 1;
   display: flex;
   flex-direction: column;
-  padding: 20px 16px;
+  padding: 16px 12px;
   background: var(--surface);
   border-inline-end: 1px solid var(--border);
   position: sticky;
@@ -147,10 +159,9 @@ a { color: inherit; }
 
 .brand-logo { display: block; width: 34px; height: 34px; flex: none; }
 
-.sidebar-mobile-close,
 .mobile-menu-btn { display: none; }
 
-.sidebar-nav { margin-top: 24px; }
+.sidebar-nav { margin-top: 16px; }
 
 .nav-links {
   list-style: none;
@@ -173,8 +184,9 @@ a { color: inherit; }
   color: var(--text);
   font-weight: 500;
   font-size: var(--text-base);
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, transform 0.14s ease;
 }
+.nav-links a:active { transform: scale(0.98); }
 
 .nav-links a svg { flex: none; color: var(--muted); }
 .nav-links a:hover { background: var(--surface-subtle); }
@@ -713,7 +725,10 @@ a { color: inherit; }
   text-decoration: none;
   text-align: start;
   cursor: pointer;
+  transition: background-color 0.14s ease, transform 0.14s ease;
 }
+.dropdown-menu button:active,
+.dropdown-menu a:active { transform: scale(0.98); }
 .dropdown-menu button:hover,
 .dropdown-menu a:hover { background: var(--surface-subtle); }
 .dropdown-menu .danger-item { color: var(--danger); }
@@ -735,9 +750,10 @@ a { color: inherit; }
   font-weight: 500;
   cursor: pointer;
   text-decoration: none;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, transform 0.14s ease;
 }
 .btn:hover { background: var(--surface-subtle); }
+.btn:active { transform: scale(0.97); filter: brightness(0.98); }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn-primary {
   background: var(--accent);
@@ -883,7 +899,10 @@ a { color: inherit; }
   font: inherit;
   font-size: var(--text-sm);
   cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, transform 0.14s ease;
 }
+.filter-chips button:active,
+.chip:active { transform: scale(0.97); }
 .filter-chips button svg,
 .chip svg { width: 15px; height: 15px; color: var(--muted); }
 .filter-chips button:hover,
@@ -1010,8 +1029,8 @@ a { color: inherit; }
 /* --- File Grid & Cards --- */
 .file-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 12px;
 }
 
 .file-tile {
@@ -1098,9 +1117,11 @@ html[data-theme="dark"] .context-menu-trigger { background: rgba(32, 38, 49, 0.9
 }
 .tile-preview svg { width: 46px; height: 46px; }
 .tile-preview-folder { background: var(--accent-soft); color: var(--accent); }
-.tile-preview-video { background: #1e2432; color: #c7d2fe; }
-/* Audio tiles use the yellow/cream theme (mockup): yellow note on cream. */
-.tile-preview-audio { background: var(--accent-soft); color: var(--accent); }
+/* FL-41: in dark mode folders carry NO tile/card background. */
+html[data-theme="dark"] .tile-preview-folder { background: transparent; }
+.tile-preview-video { background: var(--surface-subtle); color: var(--muted); }
+/* Audio tiles use the mockup's purple note on white (01-files). */
+.tile-preview-audio { background: var(--surface); color: #7c3aed; }
 .tile-thumb { width: 100%; height: 100%; object-fit: cover; display: block; }
 .tile-play {
   position: absolute;
@@ -1109,8 +1130,8 @@ html[data-theme="dark"] .context-menu-trigger { background: rgba(32, 38, 49, 0.9
   width: 42px;
   height: 42px;
   border-radius: 50%;
-  background: rgba(15, 23, 42, 0.72);
-  color: #ffffff;
+  background: var(--accent);
+  color: var(--accent-contrast);
 }
 .tile-play svg { width: 18px; height: 18px; }
 .tile-duration-badge {
@@ -1161,7 +1182,11 @@ html[data-theme="dark"] .context-menu-trigger { background: rgba(32, 38, 49, 0.9
 .type-audio { background: #ede9fe; color: #6d28d9; }
 .type-doc { background: var(--surface-subtle); color: var(--muted); }
 
-/* Hover-reveal action bar (keeps keyboard tab order + e2e hover test) */
+/* Hover-reveal action bar. FL-46: `:focus-within` kept actions
+   pinned visible after a click (the clicked button keeps focus).
+   Reveal is now hover + keyboard focus only (`:focus-visible`),
+   so a mouse click hides them again while keyboard users still
+   get them. Touch devices always show them (below). */
 .tile-actions,
 .row-actions {
   display: flex;
@@ -1172,9 +1197,9 @@ html[data-theme="dark"] .context-menu-trigger { background: rgba(32, 38, 49, 0.9
   transition: opacity 0.14s ease;
 }
 .file-tile:hover .tile-actions,
-.file-tile:focus-within .tile-actions,
+.file-tile:has(.tile-actions:focus-visible) .tile-actions,
 .file-list tr:hover .row-actions,
-.file-list tr:focus-within .row-actions { opacity: 1; }
+.file-list tr:has(.row-actions:focus-visible) .row-actions { opacity: 1; }
 @media (hover: none) {
   .tile-actions, .row-actions { opacity: 1; }
 }
@@ -1259,8 +1284,8 @@ html[dir="rtl"] .selection-toolbar-floating { transform: translateX(50%); }
 }
 .gallery-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 12px;
 }
 .gallery-card {
   position: relative;
@@ -1451,8 +1476,8 @@ html[dir="rtl"] .selection-toolbar-floating { transform: translateX(50%); }
 .videos > .player { grid-column: 2; }
 .video-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 12px;
 }
 .video-card {
   position: relative;
@@ -1477,8 +1502,8 @@ html[dir="rtl"] .selection-toolbar-floating { transform: translateX(50%); }
   aspect-ratio: 16 / 10;
   border: 0;
   border-radius: 10px;
-  background: #1b2232;
-  color: #cbd5e1;
+  background: var(--surface-subtle);
+  color: var(--muted);
   overflow: hidden;
   cursor: pointer;
   padding: 0;
@@ -1532,8 +1557,8 @@ html[dir="rtl"] .selection-toolbar-floating { transform: translateX(50%); }
 
 .music-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 12px;
 }
 .music-card {
   position: relative;
@@ -1860,7 +1885,9 @@ html[dir="rtl"] .selection-toolbar-floating { transform: translateX(50%); }
   font: inherit;
   font-size: var(--text-sm);
   cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
 }
+.related-action-btn:active { transform: scale(0.98); }
 .related-action-btn:hover { background: var(--surface-subtle); }
 .related-action-btn span { flex: 1; text-align: start; }
 .related-action-btn svg { width: 16px; height: 16px; color: var(--muted); }
@@ -2150,7 +2177,7 @@ html[dir="rtl"] .selection-toolbar-floating { transform: translateX(50%); }
   .app-sidebar.mobile-open .nav-links span,
   .app-sidebar.mobile-open .storage-card { display: flex; }
   .app-sidebar.mobile-open .nav-links a { width: 100%; justify-content: flex-start; padding: 0 14px; }
-  .sidebar-mobile-close, .mobile-menu-btn { display: inline-flex; }
+  .mobile-menu-btn { display: inline-flex; }
   .sidebar-backdrop {
     position: fixed;
     inset: 0;
@@ -2169,3 +2196,149 @@ html[dir="rtl"] .selection-toolbar-floating { transform: translateX(50%); }
      two never overlap at narrow widths. */
   .selection-toolbar-floating { bottom: 72px; }
 }
+
+/* --- Final-look additions (FL-03/04/08/09/21/28/34/50/57, QB-1) --- */
+
+/* FL-09: the file extension renders muted, on the same line as
+   the stem; the full name stays in `title`/accessible name. */
+.file-ext { color: var(--muted); }
+.file-name-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* FL-03: temporary `?select=` highlight — the same accent
+   treatment as `.selected`, as a distinct class that clears
+   itself (see `dom::flash_element_by_id`). */
+.select-highlight {
+  outline: 2.5px solid var(--accent);
+  outline-offset: 2px;
+  background: var(--accent-soft);
+}
+tr.select-highlight td { background: var(--accent-soft); }
+
+/* FL-08: back affordances on breadcrumb rows and right-side panels. */
+.breadcrumb-back,
+.panel-back {
+  flex: none;
+  align-self: flex-start;
+}
+.panel-back { margin-bottom: 8px; }
+
+/* FL-21: "My share links" row on the Shared-with-me view. */
+.shared-links-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0 12px;
+  font-size: var(--text-sm);
+}
+.shared-links-row a { color: var(--accent-hover); font-weight: 600; }
+
+/* FL-50: Recent menu (header grid icon, max 20 entries). */
+.recent-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  inset-inline-end: 0;
+  width: min(340px, 90vw);
+  max-height: 60vh;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  z-index: 42;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+}
+.recent-menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: start;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+.recent-menu button:hover { background: var(--surface-subtle); }
+.recent-menu button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-menu-empty { padding: 12px; color: var(--muted); font-size: var(--text-sm); }
+
+/* FL-04: inline document preview (details tab). */
+.doc-preview { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
+.doc-preview-frame {
+  width: 100%;
+  min-height: 320px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+.doc-preview-text {
+  max-height: 320px;
+  overflow: auto;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* QB-1: activity row thumbnails (image events only — video/audio
+   events carry no artwork signal, so they show no thumbnail). */
+.timeline-thumb { flex: none; width: 48px; height: 48px; border-radius: 8px; overflow: hidden; }
+.timeline-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+/* FL-28: client-side Albums/Artists groupings. */
+.music-groups { display: flex; flex-direction: column; gap: 20px; }
+.music-group-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0 0 8px;
+  font-size: var(--text-base);
+}
+.music-group-heading .count-muted { color: var(--muted); font-size: var(--text-sm); font-weight: 400; }
+
+/* FL-34: per-kind notification toggles. */
+.notif-prefs-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.notif-pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--text-sm);
+}
+.notif-pref-row:last-child { border-bottom: 0; }
+
+/* FL-57: storage-cap editor + meter. */
+.storage-meter {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+  margin: 10px 0 6px;
+}
+.storage-meter-fill { height: 100%; border-radius: 999px; background: var(--accent); }
+.quota-editor { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+.quota-editor input[type="number"] { max-width: 160px; }
+
+/* FL-57: remaining-space line in the uploads panel. */
+.uploads-remaining { padding: 4px 14px 8px; margin: 0; }
+
+/* FL-12: table rows transition their hover background. */
+.file-list tr,
+.track-list tr,
+.video-list tr { transition: background-color 0.14s ease; }

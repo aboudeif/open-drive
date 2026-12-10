@@ -4,6 +4,7 @@ pub mod activity;
 pub mod comments;
 pub mod dialogs;
 pub mod file_browser;
+pub mod file_name;
 pub mod icons;
 pub mod lightbox;
 pub mod music_player;

@@ -11,6 +11,8 @@ use leptos_router::hooks::{use_location, use_navigate};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{ApiError, SearchResult, search_scoped, sleep_ms};
+use crate::click_outside::use_click_outside;
+use crate::components::file_name::FileName;
 use crate::components::icons::Icon;
 use crate::constants::{SEARCH_DEBOUNCE_MS, SEARCH_MIN_CHARS};
 use crate::i18n::{tr, tr_params};
@@ -47,6 +49,44 @@ fn result_icon(category: &str) -> &'static str {
     }
 }
 
+/// Destination for an item (FL-03, shared with the Recent menu in
+/// FL-50): media goes to its library view with `?select=`; a folder
+/// to its folder view; a file to its parent folder view with
+/// `?select=` (root files to `/files?select=`). The target view
+/// flashes the item (FL-03 highlight) on arrival.
+pub fn item_destination(kind: &str, category: Option<&str>, id: &str, folder_id: &str) -> String {
+    if kind == "folder" {
+        return format!("/folders/{}", crate::api::url_encode(id));
+    }
+    match category {
+        Some("image") => format!("/images?select={}", crate::api::url_encode(id)),
+        Some("video") => format!("/videos?select={}", crate::api::url_encode(id)),
+        Some("audio") => format!("/music?select={}", crate::api::url_encode(id)),
+        _ if !folder_id.is_empty() => format!(
+            "/folders/{}?select={}",
+            folder_id,
+            crate::api::url_encode(id)
+        ),
+        _ => format!("/files?select={}", crate::api::url_encode(id)),
+    }
+}
+
+/// Next keyboard-navigated result index (FL-10b, pure): wraps at
+/// both ends. `direction` is +1 (ArrowDown) or -1 (ArrowUp).
+/// `None` (no active result) moves to the first (down) or last (up)
+/// result. `None` when there are no results.
+pub fn next_active_index(current: Option<usize>, len: usize, direction: i32) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match (current, direction) {
+        (None, _) if direction < 0 => len - 1,
+        (None, _) => 0,
+        (Some(index), _) if direction < 0 => (index + len - 1) % len,
+        (Some(index), _) => (index + 1) % len,
+    })
+}
+
 /// Search input + dropdown results in the global header.
 #[component]
 pub fn SearchBox() -> impl IntoView {
@@ -60,9 +100,19 @@ pub fn SearchBox() -> impl IntoView {
     let searching: RwSignal<bool> = RwSignal::new(false);
     let searched: RwSignal<bool> = RwSignal::new(false);
     let open: RwSignal<bool> = RwSignal::new(false);
+    let active_index: RwSignal<Option<usize>> = RwSignal::new(None);
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let generation: RwSignal<u64> = RwSignal::new(0);
     let input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
+
+    // Clicking anywhere outside the search box closes the dropdown
+    // (FL-51). Clicks inside `.search-box` match the selector and
+    // never close.
+    use_click_outside(
+        open.into(),
+        &[".search-box"],
+        Callback::new(move |_| open.set(false)),
+    );
 
     // Register global Ctrl+K / Cmd+K shortcut to focus search.
     #[cfg(target_arch = "wasm32")]
@@ -122,13 +172,12 @@ pub fn SearchBox() -> impl IntoView {
             "search.placeholder_music"
         } else if path.starts_with("/videos") {
             "search.placeholder_videos"
-        } else if path.starts_with("/activity") {
-            "search.placeholder_activity"
-        } else if path.starts_with("/settings") {
-            "search.placeholder_settings"
         } else if folder_ctx.and_then(|ctx| ctx.0.get()).is_some()
             && (path.starts_with("/folders/") || path == "/files" || path == "/")
         {
+            // FL-10a: the Activity/Settings placeholders promised
+            // scoped search that does not exist; those views fall
+            // through to the generic file-search placeholder.
             "search.placeholder_folder"
         } else {
             "search.placeholder"
@@ -170,6 +219,7 @@ pub fn SearchBox() -> impl IntoView {
     let on_input = move |ev: leptos::ev::Event| {
         let value = event_target_value(&ev);
         query.set(value.clone());
+        active_index.set(None);
         let my_generation = generation.get() + 1;
         generation.set(my_generation);
         if value.trim().is_empty() {
@@ -206,6 +256,7 @@ pub fn SearchBox() -> impl IntoView {
         next_token.set(None);
         searched.set(false);
         open.set(false);
+        active_index.set(None);
         error.set(None);
         generation.update(|g| *g += 1);
     };
@@ -218,14 +269,11 @@ pub fn SearchBox() -> impl IntoView {
 
     let navigate_result = Callback::new(move |hit: SearchResult| {
         open.set(false);
-        let dest = match hit.category.as_deref() {
-            Some("image") => format!("/images?select={}", crate::api::url_encode(&hit.id)),
-            Some("video") => format!("/videos?select={}", crate::api::url_encode(&hit.id)),
-            Some("audio") => format!("/music?select={}", crate::api::url_encode(&hit.id)),
-            _ if !hit.folder_id.is_empty() => format!("/folders/{}", hit.folder_id),
-            _ => "/files".to_string(),
-        };
-        navigate(&dest, Default::default());
+        active_index.set(None);
+        navigate(
+            &item_destination(&hit.kind, hit.category.as_deref(), &hit.id, &hit.folder_id),
+            Default::default(),
+        );
     });
 
     view! {
@@ -234,8 +282,38 @@ pub fn SearchBox() -> impl IntoView {
             aria-label=move || tr("search.title")
             data-testid="search-box"
             on:keydown=move |ev: leptos::ev::KeyboardEvent| {
-                if ev.key() == "Escape" {
-                    open.set(false);
+                match ev.key().as_str() {
+                    "Escape" => {
+                        open.set(false);
+                        active_index.set(None);
+                    }
+                    // FL-10b: ArrowUp/ArrowDown move the visible
+                    // active descendant; Enter opens it via
+                    // `navigate_result` (FL-03).
+                    "ArrowDown" => {
+                        ev.prevent_default();
+                        active_index.set(next_active_index(
+                            active_index.get(),
+                            results.get().len(),
+                            1,
+                        ));
+                    }
+                    "ArrowUp" => {
+                        ev.prevent_default();
+                        active_index.set(next_active_index(
+                            active_index.get(),
+                            results.get().len(),
+                            -1,
+                        ));
+                    }
+                    "Enter" => {
+                        if let Some(index) = active_index.get()
+                            && let Some(hit) = results.get().get(index).cloned()
+                        {
+                            navigate_result.run(hit);
+                        }
+                    }
+                    _ => {}
                 }
             }
         >
@@ -248,6 +326,17 @@ pub fn SearchBox() -> impl IntoView {
                     node_ref=input_ref
                     type="search"
                     data-testid="search-input"
+                    role="combobox"
+                    aria-expanded=move || open.get()
+                    aria-controls="search-results-list"
+                    aria-activedescendant=move || {
+                        active_index.get().and_then(|index| {
+                            results
+                                .get()
+                                .get(index)
+                                .map(|hit| format!("search-result-{}", hit.id))
+                        })
+                    }
                     placeholder=move || tr(placeholder_key())
                     prop:value=move || query.get()
                     on:focus=move |_| {
@@ -258,7 +347,7 @@ pub fn SearchBox() -> impl IntoView {
                     on:input=on_input
                 />
                 <Show when=move || !query.get().is_empty() fallback=|| view! {
-                    <kbd class="search-shortcut" aria-hidden="true">"Ctrl K"</kbd>
+                    <kbd class="search-shortcut" aria-hidden="true">{move || tr("search.shortcut_ctrl_k")}</kbd>
                 }>
                     <button
                         type="button"
@@ -302,7 +391,7 @@ pub fn SearchBox() -> impl IntoView {
                                 {move || tr("common.close")}
                             </button>
                         </div>
-                        <ul class="search-results-list">
+                        <ul class="search-results-list" id="search-results-list" role="listbox">
                             <For each=move || results.get() key=|result| result.id.clone() let:result>
                                 {move || {
                                     let snippet_for_when = result
@@ -313,11 +402,19 @@ pub fn SearchBox() -> impl IntoView {
                                     let hit_for_click = result.clone();
                                     let icon_kind = result_icon(result.category.as_deref().unwrap_or("other"));
                                     let name = result.name.clone();
+                                    let result_id = result.id.clone();
+                                    let is_active = move || {
+                                        active_index.get().and_then(|index| {
+                                            results.get().get(index).map(|hit| hit.id.clone())
+                                        }) == Some(result_id.clone())
+                                    };
                                     view! {
                                         <li class="search-result" data-testid="search-result">
                                             <button
                                                 type="button"
+                                                id=format!("search-result-{}", result.id)
                                                 class="search-result-btn"
+                                                class:active=is_active
                                                 on:click=move |_| navigate_result.run(hit_for_click.clone())
                                             >
                                                 <span class="search-result-icon" aria-hidden="true">
@@ -325,7 +422,7 @@ pub fn SearchBox() -> impl IntoView {
                                                 </span>
                                                 <span class="search-result-body">
                                                     <span class="search-result-top">
-                                                        <strong dir="auto">{name}</strong>
+                                                        <strong dir="auto"><FileName name=name /></strong>
                                                     </span>
                                                     <Show when=move || snippet_for_when.is_some() fallback=|| view! { <></> }>
                                                         <span
@@ -349,5 +446,51 @@ pub fn SearchBox() -> impl IntoView {
                 </div>
             </Show>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_navigation_wraps_at_both_ends() {
+        assert_eq!(next_active_index(None, 3, 1), Some(0));
+        assert_eq!(next_active_index(None, 3, -1), Some(2));
+        assert_eq!(next_active_index(Some(0), 3, 1), Some(1));
+        assert_eq!(next_active_index(Some(2), 3, 1), Some(0));
+        assert_eq!(next_active_index(Some(0), 3, -1), Some(2));
+        assert_eq!(next_active_index(Some(1), 3, -1), Some(0));
+        assert_eq!(next_active_index(None, 0, 1), None);
+        assert_eq!(next_active_index(Some(0), 0, -1), None);
+        assert_eq!(next_active_index(Some(0), 1, 1), Some(0));
+    }
+
+    #[test]
+    fn item_destinations_cover_media_folders_and_root_files() {
+        assert_eq!(
+            item_destination("file", Some("image"), "img-1", "folder-1"),
+            "/images?select=img-1"
+        );
+        assert_eq!(
+            item_destination("file", Some("video"), "vid-1", ""),
+            "/videos?select=vid-1"
+        );
+        assert_eq!(
+            item_destination("file", Some("audio"), "aud-1", ""),
+            "/music?select=aud-1"
+        );
+        assert_eq!(
+            item_destination("folder", None, "folder-1", ""),
+            "/folders/folder-1"
+        );
+        assert_eq!(
+            item_destination("file", None, "doc-1", "folder-2"),
+            "/folders/folder-2?select=doc-1"
+        );
+        assert_eq!(
+            item_destination("file", None, "doc-1", ""),
+            "/files?select=doc-1"
+        );
     }
 }

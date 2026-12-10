@@ -48,16 +48,20 @@ use tokio_util::io::ReaderStream;
 
 use crate::state::AppState;
 use open_drive_core::BlobStore;
-use open_drive_core::config::{MULTIPART_FORM_OVERHEAD_BYTES, SMALL_UPLOAD_MAX_BYTES};
+use open_drive_core::config::{
+    DOWNLOAD_ZIP_FILENAME, MULTIPART_FORM_OVERHEAD_BYTES, SMALL_UPLOAD_MAX_BYTES,
+};
 use open_drive_core::error::{AppError, AppResult};
 use open_drive_core::services::Actor;
 use open_drive_core::services::files::{
-    DownloadTarget, FileDto, ListChildrenParams, ListItem, NodeSortKey, RangeOutcome,
-    collect_folder_zip_entries, create_folder, enrich_file_favorites, enrich_folder_aggregates,
-    finalize_upload, get_file, get_file_including_deleted, get_folder, get_item, list_all_files,
-    list_children, load_download_variant, parse_range, permanently_delete_file,
-    permanently_delete_folder, rename_or_move_file, rename_or_move_folder, restore_file,
-    restore_folder, trash_file, trash_folder, write_folder_zip,
+    DownloadTarget, FileDto, FolderZipEntry, ListChildrenParams, ListItem, NodeSortKey,
+    RangeOutcome, collect_download_zip_entries, collect_folder_zip_entries, create_folder,
+    delete_trash_bulk, enrich_file_favorites, enrich_folder_aggregates, enrich_folder_favorites,
+    ensure_upload_path_folders, finalize_upload, get_file_any_state_readable, get_file_readable,
+    get_folder_any_state_readable, get_folder_readable, get_item, list_all_files, list_children,
+    load_download_variant, parse_range, permanently_delete_file, permanently_delete_folder,
+    rename_or_move_file, rename_or_move_folder, restore_file, restore_folder, restore_trash_bulk,
+    trash_file, trash_folder, write_folder_zip,
 };
 use open_drive_core::services::media::ThumbnailStore;
 use open_drive_core::services::versions::{list_versions, restore_version};
@@ -203,8 +207,13 @@ pub(crate) async fn get_item_handler(
             enrich_file_favorites(&state.db, &user.id, std::slice::from_mut(file)).await?;
         }
         ListItem::Folder(folder) => {
-            enrich_folder_aggregates(&state.db, &user.id, std::slice::from_mut(folder), false)
+            // Aggregates are computed over the folder's owner's rows
+            // (FL-21: a grantee viewing a shared folder sees the
+            // owner's children).
+            let owner_id = folder.owner_id.clone();
+            enrich_folder_aggregates(&state.db, &owner_id, std::slice::from_mut(folder), false)
                 .await?;
+            enrich_folder_favorites(&state.db, &user.id, std::slice::from_mut(folder)).await?;
         }
     }
     Ok(Json(serde_json::to_value(item)?))
@@ -339,18 +348,14 @@ async fn download_inner(
     }
 }
 
-/// Serve a folder download as a ZIP archive (FR-F10).
-///
-/// The archive is built to a temp file under the staging directory in
-/// `spawn_blocking` (constant memory, NFR-P2 — see
-/// [`write_folder_zip`]), then streamed to the client; the temp file
-/// is deleted when the stream ends or is dropped ([`ZipFileStream`]).
-/// `?variant=` is ignored for folders (a ZIP always holds current
-/// originals, FR-F7). `Range` is ignored: a ZIP has no stable byte
-/// ranges across builds, so folders always get a full 200 with a
-/// `Content-Length`. An unknown id, another owner's folder, or a
-/// trashed folder is 404 — the same answer a missing file gets, so no
-/// existence oracle leaks.
+/// Serve a folder download as a ZIP archive (FR-F10), via the shared
+/// [`build_and_stream_zip`] helper. `?variant=` is ignored for folders
+/// (a ZIP always holds current originals, FR-F7). `Range` is ignored: a
+/// ZIP has no stable byte ranges across builds, so folders always get a
+/// full 200 with a `Content-Length`. An unknown id, another owner's
+/// folder, or a trashed folder is 404 — the same answer a missing file
+/// gets, so no existence oracle leaks. A grantee may download a folder
+/// shared with them (FL-21).
 async fn serve_folder_zip(
     state: &AppState,
     user: &CurrentUser,
@@ -359,6 +364,51 @@ async fn serve_folder_zip(
 ) -> AppResult<Response> {
     let actor = user.as_actor();
     let (folder_name, entries) = collect_folder_zip_entries(&state.db, &actor, folder_id).await?;
+    let mut event = open_drive_core::audit::ActivityEvent::file_action(
+        &actor.user_id,
+        "system.bulk_download",
+        folder_id,
+        &folder_name,
+    );
+    event.target_type = Some("folder".to_string());
+    event.target_id = Some(folder_id.to_string());
+    event.file_id = None;
+    build_and_stream_zip(
+        state,
+        headers,
+        entries,
+        &format!("{folder_name}.zip"),
+        event,
+    )
+    .await
+}
+
+/// Build a ZIP archive from `entries` and stream it as an attachment
+/// (FL-26 "final look": shared by the folder ZIP and the multi-node
+/// ZIP download).
+///
+/// The archive is built to a temp file under the staging directory in
+/// `spawn_blocking` (constant memory, NFR-P2 — see
+/// [`write_folder_zip`]), then streamed to the client; the temp file
+/// is deleted when the stream ends or is dropped ([`ZipFileStream`]).
+/// `Range` is ignored: a ZIP has no stable byte ranges across builds,
+/// so the response is always a full 200 with a `Content-Length`.
+/// `Content-Disposition` is `attachment` with `archive_name`.
+///
+/// The download itself is the `system.bulk_download` event (FR-L2
+/// catalogue: bulk download is a system event, not a per-file one);
+/// `event` arrives pre-built by the caller (it names the download);
+/// the helper fills in `details` (entry count + total bytes only,
+/// FR-L8: no file contents, only names/IDs and metadata) and records
+/// it best-effort, in its own transaction, like the file download —
+/// a logging failure must never fail a download.
+async fn build_and_stream_zip(
+    state: &AppState,
+    headers: &HeaderMap,
+    entries: Vec<FolderZipEntry>,
+    archive_name: &str,
+    mut event: open_drive_core::audit::ActivityEvent,
+) -> AppResult<Response> {
     let total_bytes: u64 = entries.iter().map(|entry| entry.size_bytes).sum();
     let entry_count = entries.len();
     let zip_path = state
@@ -379,34 +429,17 @@ async fn serve_folder_zip(
             return Err(err.into());
         }
     };
-    // The download itself is the `system.bulk_download` event (FR-L2
-    // catalogue: bulk download is a system event, not a per-file one);
-    // recorded best-effort, in its own transaction, like the file
-    // download above — a logging failure must never fail a download.
-    // `details` carries entry count + total bytes only (FR-L8: no file
-    // contents, only names/IDs and metadata).
+    event.details = serde_json::json!({
+        "entry_count": entry_count,
+        "total_bytes": total_bytes,
+    });
     let db = state.db.clone();
     let meta = request_meta(headers);
-    let folder_id_owned = folder_id.to_string();
-    let folder_name_owned = folder_name.clone();
     tokio::spawn(async move {
         let mut tx = match db.pool().begin().await {
             Ok(tx) => tx,
             Err(_) => return,
         };
-        let mut event = open_drive_core::audit::ActivityEvent::file_action(
-            &actor.user_id,
-            "system.bulk_download",
-            &folder_id_owned,
-            &folder_name_owned,
-        );
-        event.target_type = Some("folder".to_string());
-        event.target_id = Some(folder_id_owned.clone());
-        event.file_id = None;
-        event.details = serde_json::json!({
-            "entry_count": entry_count,
-            "total_bytes": total_bytes,
-        });
         event.actor_ip = meta.actor_ip.clone();
         event.user_agent = meta.user_agent.clone();
         event.correlation_id = meta.correlation_id.clone();
@@ -424,9 +457,91 @@ async fn serve_folder_zip(
     set_header(
         &mut response_headers,
         CONTENT_DISPOSITION,
-        &zip_content_disposition(&folder_name),
+        &attachment_disposition(archive_name),
     );
     Ok((StatusCode::OK, response_headers, Body::from_stream(stream)).into_response())
+}
+
+/// `POST /api/v1/nodes/download-zip` — multi-node ZIP download
+/// (FL-26 "final look"): `{"ids": [...]}` of files and folders; each
+/// file contributes one entry, each folder its whole subtree. The
+/// archive is `download.zip`, streamed as an attachment, Range-less.
+/// An unknown id, a trashed id, or an unshared id fails the whole
+/// request with 404 (no partial archive, no existence oracle); a
+/// total size over the configured cap (`DOWNLOAD_ZIP_MAX_TOTAL_BYTES`)
+/// is a validation error. The response is the same
+/// `system.bulk_download` event as the folder ZIP, with
+/// `target_type: "nodes"`.
+pub(crate) async fn download_zip_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    headers: HeaderMap,
+    Json(req): Json<BulkIdsRequest>,
+) -> AppResult<Response> {
+    let actor = user.as_actor();
+    let entries = collect_download_zip_entries(&state.db, &actor, &req.ids).await?;
+    let event = open_drive_core::audit::ActivityEvent {
+        actor_id: Some(actor.user_id.clone()),
+        actor_kind: open_drive_core::audit::ActorKind::User,
+        actor_label: None,
+        actor_ip: None,
+        user_agent: None,
+        action: "system.bulk_download".to_string(),
+        target_type: Some("nodes".to_string()),
+        target_id: None,
+        file_id: None,
+        outcome: open_drive_core::audit::Outcome::Success,
+        file_name_snapshot: Some(DOWNLOAD_ZIP_FILENAME.to_string()),
+        file_path_snapshot: None,
+        version_id: None,
+        details: serde_json::Value::Null,
+        correlation_id: None,
+    };
+    build_and_stream_zip(&state, &headers, entries, DOWNLOAD_ZIP_FILENAME, event).await
+}
+
+/// Bulk trash request body (FL-23): the ids to restore or delete.
+/// Capped by the configured maximum in the service.
+#[derive(Debug, Deserialize)]
+pub struct BulkIdsRequest {
+    pub ids: Vec<String>,
+}
+
+/// `POST /api/v1/trash/restore` — bulk restore (FL-23): one
+/// transaction + one event per item, per-item results. See
+/// [`restore_trash_bulk`].
+pub(crate) async fn bulk_restore_trash_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    headers: HeaderMap,
+    Json(req): Json<BulkIdsRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let meta = request_meta(&headers);
+    let outcome = restore_trash_bulk(&state.db, &user.as_actor(), &meta, &req.ids).await?;
+    Ok(Json(serde_json::to_value(outcome)?))
+}
+
+/// `POST /api/v1/trash/delete` — bulk permanent delete (FL-23):
+/// same per-item shape as the bulk restore, through the
+/// single-item permanent-delete path (retention window still
+/// enforced per item). See [`delete_trash_bulk`].
+pub(crate) async fn bulk_delete_trash_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    headers: HeaderMap,
+    Json(req): Json<BulkIdsRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let meta = request_meta(&headers);
+    let thumbnail_store = ThumbnailStore::from_blob_root(state.blobs.root());
+    let outcome = delete_trash_bulk(
+        &state.db,
+        &user.as_actor(),
+        &meta,
+        &thumbnail_store,
+        &req.ids,
+    )
+    .await?;
+    Ok(Json(serde_json::to_value(outcome)?))
 }
 
 /// `Content-Disposition: attachment` for a file name. The `filename`
@@ -459,12 +574,6 @@ pub(crate) fn attachment_disposition(file_name: &str) -> String {
         }
     }
     format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
-}
-
-/// `Content-Disposition` for a folder ZIP: `attachment` with the
-/// archive named `<folder-name>.zip`.
-fn zip_content_disposition(folder_name: &str) -> String {
-    attachment_disposition(&format!("{folder_name}.zip"))
 }
 
 /// A folder ZIP streamed from its temp file, deleting the temp file
@@ -735,6 +844,7 @@ pub(crate) async fn upload_multipart_as(
     }
     let mut parent_id: Option<String> = None;
     let mut file_name: Option<String> = None;
+    let mut relative_path: Option<String> = None;
     let mut staged: Option<std::path::PathBuf> = None;
     let mut size: u64 = 0;
     while let Some(mut field) = multipart
@@ -750,6 +860,18 @@ pub(crate) async fn upload_multipart_as(
                     .map_err(|_| AppError::validation_failed("upload.invalid_multipart"))?;
                 if !text.trim().is_empty() {
                     parent_id = Some(text.trim().to_string());
+                }
+            }
+            // FL-35: the file's path relative to the picked folder
+            // (`webkitRelativePath`); the folder chain is created at
+            // finalisation. Absent for plain file uploads.
+            Some("relative_path") => {
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|_| AppError::validation_failed("upload.invalid_multipart"))?;
+                if !text.trim().is_empty() {
+                    relative_path = Some(text.trim().to_string());
                 }
             }
             Some("file") => {
@@ -796,6 +918,14 @@ pub(crate) async fn upload_multipart_as(
     // upload elsewhere by sending its own `parent_id`.
     let parent_id = parent_override.map(str::to_string).or(parent_id);
     let meta = request_meta(&headers);
+    // FL-35: a folder upload resolves (creating as needed) the folder
+    // chain from the relative path before finalisation.
+    let parent_id = match relative_path.as_deref() {
+        Some(path) if !path.is_empty() => {
+            ensure_upload_path_folders(&state.db, actor, &meta, parent_id.as_deref(), path).await?
+        }
+        _ => parent_id,
+    };
     let completed = finalize_upload(
         &state.db,
         &state.blobs,
@@ -807,9 +937,10 @@ pub(crate) async fn upload_multipart_as(
         &staging,
         size,
         None,
+        state.config.default_quota_bytes,
     )
     .await?;
-    get_file(&state.db, actor, &completed.file_id).await
+    get_file_readable(&state.db, actor, &completed.file_id).await
 }
 
 /// Authenticated `POST /api/v1/files` multipart path: same upload, as the
@@ -842,7 +973,7 @@ pub(crate) async fn patch_handler(
 ) -> AppResult<Json<serde_json::Value>> {
     let meta = request_meta(&headers);
     let actor = user.as_actor();
-    if get_file(&state.db, &actor, &id).await.is_ok() {
+    if get_file_readable(&state.db, &actor, &id).await.is_ok() {
         let mut file = rename_or_move_file(
             &state.db,
             &actor,
@@ -856,7 +987,7 @@ pub(crate) async fn patch_handler(
         enrich_file_favorites(&state.db, &user.id, std::slice::from_mut(&mut file)).await?;
         return Ok(Json(serde_json::to_value(file)?));
     }
-    let folder = get_folder(&state.db, &actor, &id).await?;
+    let folder = get_folder_readable(&state.db, &actor, &id).await?;
     if folder.is_deleted {
         return Err(AppError::NotFound);
     }
@@ -870,13 +1001,16 @@ pub(crate) async fn patch_handler(
         req.base_version,
     )
     .await?;
+    // Aggregates are computed over the folder's owner's rows (FL-21).
+    let owner_id = folder.owner_id.clone();
     enrich_folder_aggregates(
         &state.db,
-        &user.id,
+        &owner_id,
         std::slice::from_mut(&mut folder),
         false,
     )
     .await?;
+    enrich_folder_favorites(&state.db, &user.id, std::slice::from_mut(&mut folder)).await?;
     Ok(Json(serde_json::to_value(folder)?))
 }
 
@@ -900,7 +1034,7 @@ pub(crate) async fn delete_handler(
     // Derived thumbnails live beside the blob tree; the permanent
     // delete path removes them after the row commit (item 2.6).
     let thumbnail_store = ThumbnailStore::from_blob_root(state.blobs.root());
-    if let Ok(file) = get_file_including_deleted(&state.db, &actor, &id).await {
+    if let Ok(file) = get_file_any_state_readable(&state.db, &actor, &id).await {
         if file.is_deleted && !permanent {
             return Err(AppError::Conflict);
         }
@@ -911,7 +1045,7 @@ pub(crate) async fn delete_handler(
         }
         return Ok(StatusCode::NO_CONTENT);
     }
-    let folder = get_folder(&state.db, &actor, &id).await?;
+    let folder = get_folder_any_state_readable(&state.db, &actor, &id).await?;
     if folder.is_deleted && !permanent {
         return Err(AppError::Conflict);
     }
@@ -940,7 +1074,7 @@ pub(crate) async fn permanent_delete_handler(
     let meta = request_meta(&headers);
     let actor = user.as_actor();
     let thumbnail_store = ThumbnailStore::from_blob_root(state.blobs.root());
-    if get_file_including_deleted(&state.db, &actor, &id)
+    if get_file_any_state_readable(&state.db, &actor, &id)
         .await
         .is_ok()
     {
@@ -959,7 +1093,7 @@ pub(crate) async fn restore_handler(
 ) -> AppResult<Json<serde_json::Value>> {
     let meta = request_meta(&headers);
     let actor = user.as_actor();
-    if get_file_including_deleted(&state.db, &actor, &id)
+    if get_file_any_state_readable(&state.db, &actor, &id)
         .await
         .is_ok()
     {
@@ -968,13 +1102,16 @@ pub(crate) async fn restore_handler(
         return Ok(Json(serde_json::to_value(file)?));
     }
     let mut folder = restore_folder(&state.db, &actor, &meta, &id).await?;
+    // Aggregates are computed over the folder's owner's rows (FL-21).
+    let owner_id = folder.owner_id.clone();
     enrich_folder_aggregates(
         &state.db,
-        &user.id,
+        &owner_id,
         std::slice::from_mut(&mut folder),
         false,
     )
     .await?;
+    enrich_folder_favorites(&state.db, &user.id, std::slice::from_mut(&mut folder)).await?;
     Ok(Json(serde_json::to_value(folder)?))
 }
 

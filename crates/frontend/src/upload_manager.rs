@@ -155,6 +155,12 @@ pub struct PersistedUpload {
     pub uploaded_bytes: u64,
     /// Destination folder id (`None` = root).
     pub parent_id: Option<String>,
+    /// `webkitRelativePath` of a folder upload (FL-35), so a fresh
+    /// upload after an expired session still recreates the folder
+    /// tree. `#[serde(default)]` keeps v1 records (which predate the
+    /// field) parseable — they resume with no relative path.
+    #[serde(default)]
+    pub relative_path: Option<String>,
     /// `File.last_modified` at enqueue time, when known. The
     /// re-select identity check requires it to match when both sides
     /// carry a value, so a same-named different file cannot silently
@@ -345,6 +351,7 @@ mod tests {
             size_bytes: 105 * 1024 * 1024,
             uploaded_bytes: 8 * 1024 * 1024,
             parent_id: None,
+            relative_path: Some("Picked/sub/big.bin".to_string()),
             last_modified_ms: Some(1_765_200_000_000),
             updated_at_ms: 1_765_200_000_000,
         }

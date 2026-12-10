@@ -36,6 +36,8 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
     "Blob",
+    # FL-06: canvas frame capture for client-side session posters.
+    "CanvasRenderingContext2d",
     "Clipboard",
     "DataTransfer",
     "Document",
@@ -47,6 +49,8 @@ web-sys = { version = "0.3", features = [
     "FileList",
     "FormData",
     "Headers",
+    # FL-06: canvas frame capture for client-side session posters.
+    "HtmlCanvasElement",
     "HtmlAudioElement",
     "HtmlDocument",
     "HtmlElement",
@@ -67,5 +71,7 @@ web-sys = { version = "0.3", features = [
     "Touch",
     "TouchEvent",
     "TouchList",
+    # FL-26: blob download via `URL.createObjectURL` for ZIPs.
+    "Url",
     "Window",
 ] }

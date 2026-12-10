@@ -28,6 +28,7 @@ pub mod compression;
 pub mod extraction;
 pub mod favorites;
 pub mod files;
+pub mod grants;
 pub mod job_handlers;
 pub mod media;
 pub mod notifications;
@@ -130,28 +131,36 @@ pub async fn user_display_name(db: &Db, user_id: &str) -> AppResult<Option<Strin
     Ok(name)
 }
 
-/// Whether `actor` may access `file_id` in the MVP: the file owner, or
-/// an admin. Internal user/group sharing and per-folder ACLs are deferred
-/// to v0.2 (FR-S6), so there is no other access path for authenticated
-/// users; anonymous access exists only through a share link and is
-/// checked by the shares service, never here.
+/// Whether `actor` may access `file_id`: the file owner, an admin,
+/// or a grantee (FL-20/FL-21 "final look", decision D-02: recipient
+/// grants are a real access path now — the FR-S6 deferral is over).
+/// Anonymous access exists only through a share link and is checked
+/// by the shares service, never here.
 pub async fn user_has_file_access(db: &Db, actor: &Actor, file_id: &str) -> AppResult<bool> {
     if actor.is_admin {
         return Ok(true);
     }
     match file_owner_id(db, file_id).await? {
-        Some(owner_id) => Ok(owner_id == actor.user_id),
+        Some(owner_id) if owner_id == actor.user_id => Ok(true),
+        Some(_) => Ok(grants::grant_role_for_file(db, &actor.user_id, file_id)
+            .await?
+            .is_some()),
         None => Ok(false),
     }
 }
 
-/// Whether `actor` may access `folder_id` in the MVP (owner or admin).
+/// Whether `actor` may access `folder_id`: the folder owner, an
+/// admin, or a grantee (direct grant on the folder or an inherited
+/// grant on an ancestor — FL-20/FL-21).
 pub async fn user_has_folder_access(db: &Db, actor: &Actor, folder_id: &str) -> AppResult<bool> {
     if actor.is_admin {
         return Ok(true);
     }
     match folder_owner_id(db, folder_id).await? {
-        Some(owner_id) => Ok(owner_id == actor.user_id),
+        Some(owner_id) if owner_id == actor.user_id => Ok(true),
+        Some(_) => Ok(grants::grant_role_for_folder(db, &actor.user_id, folder_id)
+            .await?
+            .is_some()),
         None => Ok(false),
     }
 }
@@ -161,11 +170,62 @@ pub async fn user_has_folder_access(db: &Db, actor: &Actor, folder_id: &str) -> 
 /// cases are deliberately distinguished here (unlike public share
 /// endpoints, which return `NotFound` for both so a token cannot be used
 /// to probe for a file's existence).
+///
+/// Owner-or-admin ONLY (unchanged by FL-21): this is the gate for
+/// ownership operations — creating a link share, compression, and
+/// anything that acts *as the owner*. Read paths for grantees use
+/// [`require_file_read_access`] instead, so a grant can never be
+/// leveraged into an ownership operation.
 pub async fn require_file_access(db: &Db, actor: &Actor, file_id: &str) -> AppResult<()> {
     match file_owner_id(db, file_id).await? {
         None => Err(AppError::NotFound),
         Some(owner_id) => {
             if actor.is_admin || owner_id == actor.user_id {
+                Ok(())
+            } else {
+                Err(AppError::Forbidden)
+            }
+        }
+    }
+}
+
+/// Require file *read* access (FL-21): the owner, an admin, or a
+/// grantee (viewer or editor). `NotFound` when the file does not exist
+/// (or is trashed); `Forbidden` when it exists but the actor has no
+/// grant on it. Read paths — timeline, comments, thumbnails,
+/// downloads, search visibility — use this; ownership operations
+/// keep [`require_file_access`].
+pub async fn require_file_read_access(db: &Db, actor: &Actor, file_id: &str) -> AppResult<()> {
+    match file_owner_id(db, file_id).await? {
+        None => Err(AppError::NotFound),
+        Some(owner_id) => {
+            if actor.is_admin
+                || owner_id == actor.user_id
+                || grants::grant_role_for_file(db, &actor.user_id, file_id)
+                    .await?
+                    .is_some()
+            {
+                Ok(())
+            } else {
+                Err(AppError::Forbidden)
+            }
+        }
+    }
+}
+
+/// Require folder *read* access (FL-21): the owner, an admin, or a
+/// grantee (direct or inherited grant). Same `NotFound` / `Forbidden`
+/// split as [`require_file_read_access`].
+pub async fn require_folder_read_access(db: &Db, actor: &Actor, folder_id: &str) -> AppResult<()> {
+    match folder_owner_id(db, folder_id).await? {
+        None => Err(AppError::NotFound),
+        Some(owner_id) => {
+            if actor.is_admin
+                || owner_id == actor.user_id
+                || grants::grant_role_for_folder(db, &actor.user_id, folder_id)
+                    .await?
+                    .is_some()
+            {
                 Ok(())
             } else {
                 Err(AppError::Forbidden)

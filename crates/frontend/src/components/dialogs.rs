@@ -12,17 +12,32 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    ApiError, FileItem, add_favorite, delete_file, get_node_path, list_files, list_versions,
-    move_node, remove_favorite, restore_file, restore_version, update_file,
+    ApiError, FileItem, add_favorite, bulk_delete_trash, bulk_restore_trash, delete_file,
+    fetch_text, get_file, get_node_path, list_files, list_versions, move_node, remove_favorite,
+    restore_file, restore_version, update_file,
 };
 use crate::components::activity::ActivityTimeline;
 use crate::components::comments::CommentsPanel;
+use crate::components::file_name::FileName;
 use crate::components::icons::Icon;
 use crate::components::nav::use_storage_refresh;
 use crate::components::share_dialog::ShareDialog;
-use crate::constants::MAX_NAME_CHARS;
-use crate::format::{format_datetime_ms, format_duration, format_size};
+use crate::constants::{MAX_NAME_CHARS, PREVIEW_MAX_BYTES};
+use crate::dom::focus_element_by_id;
+use crate::format::{format_datetime_ms, format_duration, format_size, resolution_class};
 use crate::i18n::{tr, tr_params};
+
+/// A 409 on rename is "already applied" when the server's current
+/// name already equals the requested name (FL-47): the first rename
+/// succeeded, the UI never applied it, and the retry used the stale
+/// `base_version`. Treat it as success + refetch, never as an error.
+pub fn is_already_applied_rename(
+    error: &ApiError,
+    current_name: &str,
+    requested_name: &str,
+) -> bool {
+    error.status == 409 && current_name == requested_name
+}
 
 /// Generic dialog shell: overlay + labelled dialog + Escape to close.
 #[component]
@@ -67,12 +82,18 @@ pub fn Dialog(
 }
 
 /// Rename dialog. Sends `base_version` so a concurrent rename returns
-/// 409 instead of silently winning (doc 02 FR-F5).
+/// 409 instead of silently winning (doc 02 FR-F5). FL-47: the server
+/// response is applied in place (via `on_renamed_item`) AND the list
+/// is refetched, so the rename shows immediately; a 409 where the
+/// current name already equals the requested name means the rename
+/// was already applied — treat as success, never surface a
+/// stale-version conflict.
 #[component]
 pub fn RenameDialog(
     file: FileItem,
     #[prop(into)] on_close: Callback<()>,
     #[prop(into)] on_renamed: Callback<()>,
+    #[prop(optional, into)] on_renamed_item: Option<Callback<FileItem>>,
 ) -> impl IntoView {
     let name: RwSignal<String> = RwSignal::new(file.name.clone());
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
@@ -90,13 +111,36 @@ pub fn RenameDialog(
             return;
         }
         let file_id = file_id.clone();
+        let requested_name = new_name.clone();
         let on_renamed = on_renamed;
+        let on_renamed_item = on_renamed_item;
         let on_close = on_close;
         spawn_local(async move {
             match update_file(&file_id, Some(&new_name), base_version).await {
-                Ok(_) => {
+                Ok(updated) => {
+                    if let Some(callback) = on_renamed_item {
+                        callback.run(updated);
+                    }
                     on_renamed.run(());
                     on_close.run(());
+                }
+                Err(err) if err.status == 409 => {
+                    // The rename may already have applied (the first
+                    // attempt succeeded server-side while the UI never
+                    // showed it). Re-read the current row before
+                    // deciding this is a real conflict.
+                    match get_file(&file_id).await {
+                        Ok(current)
+                            if is_already_applied_rename(&err, &current.name, &requested_name) =>
+                        {
+                            if let Some(callback) = on_renamed_item {
+                                callback.run(current);
+                            }
+                            on_renamed.run(());
+                            on_close.run(());
+                        }
+                        _ => error.set(Some(err)),
+                    }
                 }
                 Err(err) => error.set(Some(err)),
             }
@@ -446,6 +490,9 @@ pub fn BulkDeleteDialog(
 ) -> impl IntoView {
     let storage_refresh = use_storage_refresh();
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
+    // Partial bulk failure: (succeeded, failed) — shown with the
+    // count instead of a raw error code.
+    let partial: RwSignal<Option<(usize, usize)>> = RwSignal::new(None);
     let busy: RwSignal<bool> = RwSignal::new(false);
     let count = items.len();
     let targets = StoredValue::new(items);
@@ -456,6 +503,33 @@ pub fn BulkDeleteDialog(
         let on_close = on_close;
         busy.set(true);
         spawn_local(async move {
+            if permanent {
+                // FL-23: permanent delete of trashed nodes goes
+                // through the bulk endpoint (one request, per-item
+                // results) instead of one request per file.
+                let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+                match bulk_delete_trash(&ids).await {
+                    Ok(outcome) => {
+                        busy.set(false);
+                        if let Some(refresh) = storage_refresh {
+                            refresh.0.update(|n| *n += 1);
+                        }
+                        if outcome.failed == 0 {
+                            on_deleted.run(());
+                            on_close.run(());
+                        } else {
+                            partial.set(Some((outcome.succeeded, outcome.failed)));
+                        }
+                    }
+                    Err(err) => {
+                        busy.set(false);
+                        error.set(Some(err));
+                    }
+                }
+                return;
+            }
+            // Sending to trash has no bulk endpoint: one request
+            // per file, first error wins.
             let mut first_err = None;
             for item in items {
                 if let Err(err) = delete_file(&item.id, permanent).await
@@ -493,6 +567,20 @@ pub fn BulkDeleteDialog(
                     {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
+            <Show when=move || partial.get().is_some() fallback=|| view! { <></> }>
+                <p class="error" role="alert">
+                    {move || {
+                        let (succeeded, failed) = partial.get().unwrap_or((0, 0));
+                        tr_params(
+                            "files.bulk_delete_partial",
+                            &[
+                                ("succeeded", &succeeded.to_string()),
+                                ("failed", &failed.to_string()),
+                            ],
+                        )
+                    }}
+                </p>
+            </Show>
             <button
                 type="button"
                 class="btn btn-danger"
@@ -500,6 +588,90 @@ pub fn BulkDeleteDialog(
                 on:click=submit
             >
                 {move || tr("common.delete")}
+            </button>
+        </Dialog>
+    }
+}
+
+/// Bulk restore confirmation dialog for selected trashed nodes
+/// (FL-37): count + confirm, one bulk request (`POST
+/// /api/v1/trash/restore`), per-item results. A partial failure
+/// shows how many succeeded/failed instead of a raw error code.
+#[component]
+pub fn BulkRestoreDialog(
+    items: Vec<FileItem>,
+    #[prop(into)] on_close: Callback<()>,
+    #[prop(into)] on_restored: Callback<()>,
+) -> impl IntoView {
+    let storage_refresh = use_storage_refresh();
+    let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
+    let partial: RwSignal<Option<(usize, usize)>> = RwSignal::new(None);
+    let busy: RwSignal<bool> = RwSignal::new(false);
+    let count = items.len();
+    let targets = StoredValue::new(items);
+
+    let submit = move |_| {
+        let items = targets.get_value();
+        let on_restored = on_restored;
+        let on_close = on_close;
+        busy.set(true);
+        spawn_local(async move {
+            let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+            match bulk_restore_trash(&ids).await {
+                Ok(outcome) => {
+                    busy.set(false);
+                    if let Some(refresh) = storage_refresh {
+                        refresh.0.update(|n| *n += 1);
+                    }
+                    if outcome.failed == 0 {
+                        on_restored.run(());
+                        on_close.run(());
+                    } else {
+                        partial.set(Some((outcome.succeeded, outcome.failed)));
+                    }
+                }
+                Err(err) => {
+                    busy.set(false);
+                    error.set(Some(err));
+                }
+            }
+        });
+    };
+
+    view! {
+        <Dialog title_key="files.restore_title" on_close=on_close>
+            <p>{move || tr("files.restore_confirm")}</p>
+            <p>
+                <strong>
+                    {move || tr_params("files.selected_items", &[("count", &count.to_string())])}
+                </strong>
+            </p>
+            <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
+                <p class="error" role="alert">
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
+                </p>
+            </Show>
+            <Show when=move || partial.get().is_some() fallback=|| view! { <></> }>
+                <p class="error" role="alert">
+                    {move || {
+                        let (succeeded, failed) = partial.get().unwrap_or((0, 0));
+                        tr_params(
+                            "files.bulk_restore_partial",
+                            &[
+                                ("succeeded", &succeeded.to_string()),
+                                ("failed", &failed.to_string()),
+                            ],
+                        )
+                    }}
+                </p>
+            </Show>
+            <button
+                type="button"
+                class="btn btn-primary"
+                disabled=move || busy.get()
+                on:click=submit
+            >
+                {move || tr("files.restore")}
             </button>
         </Dialog>
     }
@@ -550,6 +722,111 @@ fn file_format_token(file: &FileItem, mime: &str) -> String {
         .to_ascii_uppercase()
 }
 
+/// What kind of inline preview a document gets (FL-04, pure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewKind {
+    /// Embedded viewer (`<iframe>`).
+    Pdf,
+    /// Fetched text in a scrollable `<pre>`.
+    Text,
+    /// Explicit "preview not available — download instead" state.
+    Unavailable,
+}
+
+/// Decide the preview kind from the server-provided MIME type
+/// (FL-04). `text/*` and JSON/XML cover plain text, markdown and
+/// code; PDF gets the embedded viewer (the name fallback covers a
+/// PDF whose MIME was not detected). Everything else — office
+/// files, archives, executables — is explicitly unpreviewable,
+/// never a blank panel.
+pub fn preview_kind(file: &FileItem) -> PreviewKind {
+    let mime = file.mime();
+    if mime == "application/pdf" || file.name.to_lowercase().ends_with(".pdf") {
+        return PreviewKind::Pdf;
+    }
+    if mime.starts_with("text/")
+        || matches!(
+            mime.as_str(),
+            "application/json" | "application/xml" | "application/javascript"
+        )
+    {
+        return PreviewKind::Text;
+    }
+    PreviewKind::Unavailable
+}
+
+/// Inline document preview (FL-04) using the existing inline content
+/// endpoint (`FileItem::content_url("original")` — no backend work).
+/// States: loading / PDF viewer / text / explicit unavailable /
+/// failed / permission-denied (a 403 from `fetch_text` surfaces the
+/// localized `forbidden` message, never a blank panel).
+#[component]
+pub fn DocumentPreview(file: FileItem) -> impl IntoView {
+    let kind = preview_kind(&file);
+    let url = file.content_url("original");
+    let download_href = file.download_url("original");
+    let download_href_failed = download_href.clone();
+    let download_href_unavailable = download_href.clone();
+    let text: RwSignal<Option<String>> = RwSignal::new(None);
+    let truncated: RwSignal<bool> = RwSignal::new(false);
+    let failed: RwSignal<Option<ApiError>> = RwSignal::new(None);
+    let loading: RwSignal<bool> =
+        RwSignal::new(matches!(kind, PreviewKind::Text | PreviewKind::Pdf));
+
+    if kind == PreviewKind::Text {
+        let url_for_fetch = url.clone();
+        spawn_local(async move {
+            match fetch_text(&url_for_fetch).await {
+                Ok(mut body) => {
+                    // Cap rendered bytes (FL-04): the start of the
+                    // file up to PREVIEW_MAX_BYTES, never the whole
+                    // file in the DOM.
+                    if body.len() > PREVIEW_MAX_BYTES {
+                        body.truncate(body.floor_char_boundary(PREVIEW_MAX_BYTES));
+                        truncated.set(true);
+                    }
+                    text.set(Some(body));
+                }
+                Err(err) => failed.set(Some(err)),
+            }
+            loading.set(false);
+        });
+    }
+
+    let name = file.name.clone();
+    view! {
+        <div class="doc-preview" data-testid="document-preview">
+            <Show when=move || loading.get() fallback=|| view! { <></> }>
+                <p class="hint">{move || tr("common.loading")}</p>
+            </Show>
+            <Show when=move || failed.get().is_some() fallback=|| view! { <></> }>
+                <p class="error" role="alert">
+                    {move || failed.get().map(|err| err.message()).unwrap_or_default()}
+                </p>
+                <a class="btn" href=download_href_failed.clone() download>{move || tr("files.download")}</a>
+            </Show>
+            <Show when=move || kind == PreviewKind::Pdf && failed.get().is_none() fallback=|| view! { <></> }>
+                <iframe
+                    src=url.clone()
+                    class="doc-preview-frame"
+                    title=name.clone()
+                    on:load=move |_| loading.set(false)
+                />
+            </Show>
+            <Show when=move || kind == PreviewKind::Text && text.get().is_some() fallback=|| view! { <></> }>
+                <pre class="doc-preview-text" dir="auto">{move || text.get().unwrap_or_default()}</pre>
+                <Show when=move || truncated.get() fallback=|| view! { <></> }>
+                    <p class="hint">{move || tr("preview.truncated")}</p>
+                </Show>
+            </Show>
+            <Show when=move || kind == PreviewKind::Unavailable fallback=|| view! { <></> }>
+                <p class="hint">{move || tr("preview.unavailable")}</p>
+                <a class="btn" href=download_href_unavailable.clone() download>{move || tr("files.download")}</a>
+            </Show>
+        </div>
+    }
+}
+
 /// Reusable Details + Activity + Comments inspector for any node (used
 /// by the Details modal and the right-hand preview panels).
 #[component]
@@ -577,8 +854,13 @@ pub fn NodeInspectorTabs(file: FileItem) -> impl IntoView {
     let size_label = format_size(file.size_bytes);
     let modified_label = format_datetime_ms(file.updated_at);
     let created_label = format_datetime_ms(file.created_at);
+    // FL-38: resolution class next to the dimensions, e.g.
+    // "1920 × 1080 (FHD)".
     let dimensions = match (file.width, file.height) {
-        (Some(w), Some(h)) => Some(format!("{w} × {h}")),
+        (Some(w), Some(h)) => Some(format!(
+            "{w} × {h} ({})",
+            resolution_class(Some(h)).unwrap_or("SD")
+        )),
         _ => None,
     };
     let duration = file.duration_secs.map(format_duration);
@@ -586,6 +868,10 @@ pub fn NodeInspectorTabs(file: FileItem) -> impl IntoView {
     let camera = file.camera.clone();
     let checksum = file.checksum.clone();
     let is_folder = file.is_folder();
+    // FL-04: documents get an inline preview above the details
+    // grid; media has its own viewers, folders have no content.
+    let is_document = !is_folder && !file.is_image() && !file.is_video() && !file.is_audio();
+    let preview_file = StoredValue::new(file.clone());
     let file_id_for_activity = file.id.clone();
     let file_id_for_comments = file.id.clone();
 
@@ -629,6 +915,9 @@ pub fn NodeInspectorTabs(file: FileItem) -> impl IntoView {
         </div>
 
         <Show when=move || tab.get() == "details" fallback=|| view! { <></> }>
+            <Show when=move || is_document fallback=|| view! { <></> }>
+                <DocumentPreview file=preview_file.get_value() />
+            </Show>
             <dl class="inspector-grid">
                 <div>
                     <dt>{move || tr("inspector.type")}</dt>
@@ -699,15 +988,28 @@ pub fn NodeInspectorTabs(file: FileItem) -> impl IntoView {
     }
 }
 
-/// Trigger sequential browser downloads for all downloadable items in `items`.
+/// Trigger downloads for all downloadable items in `items`: a
+/// single item downloads directly; more than one downloads as a
+/// single ZIP (FL-26) instead of one browser download per file.
 pub fn trigger_bulk_download(items: &[FileItem]) {
+    let downloadable: Vec<&FileItem> = items
+        .iter()
+        .filter(|item| item.capabilities.can_download)
+        .collect();
+    if downloadable.len() > 1 {
+        let ids: Vec<String> = downloadable.iter().map(|item| item.id.clone()).collect();
+        spawn_local(async move {
+            let _ = crate::api::download_zip(&ids).await;
+        });
+        return;
+    }
     let Some(document) = web_sys::window().and_then(|w| w.document()) else {
         return;
     };
     let Some(body) = document.body() else {
         return;
     };
-    for item in items.iter().filter(|i| i.capabilities.can_download) {
+    for item in downloadable {
         if let Ok(el) = document.create_element("a")
             && let Ok(anchor) = el.dyn_into::<web_sys::HtmlElement>()
         {
@@ -759,6 +1061,7 @@ pub fn MediaSelectionBar(
                             type="button"
                             class="btn btn-icon"
                             aria-label=move || tr("files.clear_selection")
+                                title=move || tr("files.clear_selection")
                             on:click=move |_| selected_ids.set(HashSet::new())
                         >
                             <Icon kind="close" />
@@ -772,6 +1075,7 @@ pub fn MediaSelectionBar(
                                     type="button"
                                     class="btn btn-icon"
                                     aria-label=move || tr("files.share")
+                                title=move || tr("files.share")
                                     on:click=move |_| share_target.set(Some(item.clone()))
                                 >
                                     <Icon kind="share" />
@@ -781,6 +1085,7 @@ pub fn MediaSelectionBar(
                                 type="button"
                                 class="btn btn-icon"
                                 aria-label=move || tr("files.download")
+                                title=move || tr("files.download")
                                 on:click=move |_| trigger_bulk_download(&sel_download)
                             >
                                 <Icon kind="download" />
@@ -789,6 +1094,7 @@ pub fn MediaSelectionBar(
                                 type="button"
                                 class="btn btn-icon"
                                 aria-label=move || tr("files.move")
+                                title=move || tr("files.move")
                                 on:click=move |_| bulk_move_open.set(true)
                             >
                                 <Icon kind="move" />
@@ -798,6 +1104,7 @@ pub fn MediaSelectionBar(
                                 class="btn btn-icon"
                                 class:fav-active=all_fav
                                 aria-label=move || tr(if all_fav { "files.favorite_remove" } else { "files.favorite_add" })
+                                title=move || tr(if all_fav { "files.favorite_remove" } else { "files.favorite_add" })
                                 on:click=move |_| {
                                     let targets = sel_fav.clone();
                                     spawn_local(async move {
@@ -822,6 +1129,7 @@ pub fn MediaSelectionBar(
                                 type="button"
                                 class="btn btn-icon btn-danger"
                                 aria-label=move || tr("files.delete")
+                                title=move || tr("files.delete")
                                 on:click=move |_| bulk_delete_open.set(true)
                             >
                                 <Icon kind="delete" />
@@ -843,6 +1151,7 @@ pub struct NodeModalState {
     pub delete_target: RwSignal<Option<FileItem>>,
     pub bulk_move_open: RwSignal<bool>,
     pub bulk_delete_open: RwSignal<bool>,
+    pub bulk_restore_open: RwSignal<bool>,
     pub versions_target: RwSignal<Option<FileItem>>,
     pub share_target: RwSignal<Option<FileItem>>,
     pub details_target: RwSignal<Option<FileItem>>,
@@ -857,6 +1166,7 @@ impl NodeModalState {
             delete_target: RwSignal::new(None),
             bulk_move_open: RwSignal::new(false),
             bulk_delete_open: RwSignal::new(false),
+            bulk_restore_open: RwSignal::new(false),
             versions_target: RwSignal::new(None),
             share_target: RwSignal::new(None),
             details_target: RwSignal::new(None),
@@ -888,7 +1198,20 @@ pub fn NodeDialogs(
         <>
             <Show when=move || modals.rename_target.get().is_some() fallback=|| view! { <></> }>
                 {move || modals.rename_target.get().map(|file| view! {
-                    <RenameDialog file=file on_close=move || modals.rename_target.set(None) on_renamed=move || on_reload.run(()) />
+                    <RenameDialog
+                        file=file
+                        on_close=move || modals.rename_target.set(None)
+                        on_renamed=move || on_reload.run(())
+                        on_renamed_item=move |updated: FileItem| {
+                            // FL-47: apply the server response in
+                            // place so the rename shows immediately.
+                            items.update(|list| {
+                                if let Some(row) = list.iter_mut().find(|row| row.id == updated.id) {
+                                    *row = updated;
+                                }
+                            });
+                        }
+                    />
                 }.into_any())}
             </Show>
             <Show when=move || modals.move_target.get().is_some() fallback=|| view! { <></> }>
@@ -920,6 +1243,18 @@ pub fn NodeDialogs(
                         permanent=trash
                         on_close=move || modals.bulk_delete_open.set(false)
                         on_deleted=move || {
+                            selected_ids.set(HashSet::new());
+                            on_reload.run(());
+                        }
+                    />
+                }.into_any()}
+            </Show>
+            <Show when=move || modals.bulk_restore_open.get() fallback=|| view! { <></> }>
+                {move || view! {
+                    <BulkRestoreDialog
+                        items=selected_items().into_iter().filter(|i| i.capabilities.can_restore).collect()
+                        on_close=move || modals.bulk_restore_open.set(false)
+                        on_restored=move || {
                             selected_ids.set(HashSet::new());
                             on_reload.run(());
                         }
@@ -965,11 +1300,107 @@ pub fn NodeDialogs(
 #[component]
 pub fn DetailsDialog(file: FileItem, #[prop(into)] on_close: Callback<()>) -> AnyView {
     let name = file.name.clone();
+    // FL-08: closing returns focus to the originating list item
+    // (the tile/row with this DOM id), mirroring the lightbox
+    // focus-restore pattern.
+    let origin_id = format!("item-{}", file.id);
+    let close = move |_| {
+        on_close.run(());
+        focus_element_by_id(&origin_id);
+    };
     view! {
-        <Dialog title_key="inspector.details" on_close=on_close>
-            <p class="details-dialog-name" dir="auto"><strong>{name}</strong></p>
+        <Dialog title_key="inspector.details" on_close=close>
+            <p class="details-dialog-name" dir="auto"><strong><FileName name=name /></strong></p>
             <NodeInspectorTabs file=file />
         </Dialog>
     }
     .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::FileItem;
+
+    fn item_with(name: &str, mime: &str) -> FileItem {
+        FileItem {
+            name: name.to_string(),
+            mime_type: Some(mime.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn preview_kinds_follow_mime_type() {
+        assert_eq!(
+            preview_kind(&item_with("report.pdf", "application/pdf")),
+            PreviewKind::Pdf
+        );
+        // PDF by name even when the MIME was not detected.
+        assert_eq!(
+            preview_kind(&item_with("scan.PDF", "application/octet-stream")),
+            PreviewKind::Pdf
+        );
+        assert_eq!(
+            preview_kind(&item_with("notes.txt", "text/plain")),
+            PreviewKind::Text
+        );
+        assert_eq!(
+            preview_kind(&item_with("readme.md", "text/markdown")),
+            PreviewKind::Text
+        );
+        assert_eq!(
+            preview_kind(&item_with("main.rs", "text/rust")),
+            PreviewKind::Text
+        );
+        assert_eq!(
+            preview_kind(&item_with("data.json", "application/json")),
+            PreviewKind::Text
+        );
+        // Office, archives and executables are explicitly unavailable.
+        assert_eq!(
+            preview_kind(&item_with(
+                "deck.pptx",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            )),
+            PreviewKind::Unavailable
+        );
+        assert_eq!(
+            preview_kind(&item_with("archive.zip", "application/zip")),
+            PreviewKind::Unavailable
+        );
+        assert_eq!(
+            preview_kind(&item_with("setup.exe", "application/x-msdownload")),
+            PreviewKind::Unavailable
+        );
+    }
+
+    #[test]
+    fn already_applied_rename_is_only_a_409_with_matching_name() {
+        let conflict = ApiError {
+            status: 409,
+            code: "conflict".to_string(),
+            request_id: None,
+        };
+        assert!(is_already_applied_rename(
+            &conflict,
+            "report.pdf",
+            "report.pdf"
+        ));
+        assert!(!is_already_applied_rename(
+            &conflict,
+            "old.pdf",
+            "report.pdf"
+        ));
+        let other = ApiError {
+            status: 422,
+            code: "validation_failed".to_string(),
+            request_id: None,
+        };
+        assert!(!is_already_applied_rename(
+            &other,
+            "report.pdf",
+            "report.pdf"
+        ));
+    }
 }

@@ -1,14 +1,14 @@
 //! Media endpoint: thumbnails (doc 02 FR-D4; doc 03 §5).
 //!
-//! `GET /api/v1/files/{id}/thumbnail?size=256|1280` serves a derived
-//! thumbnail PNG. Only the two MVP sizes exist; any other `size` is a
-//! validation error. Full originals are never served from this route
-//! (FR-D4: grids must not serve full originals).
+//! `GET /api/v1/files/{id}/thumbnail?size=256|512|1280` serves a derived
+//! thumbnail PNG. Only the sizes in [`THUMBNAIL_SIZES_PX`] exist; any
+//! other `size` is a validation error. Full originals are never served
+//! from this route (FR-D4: grids must not serve full originals).
 //!
 //! Auth: the handler extracts [`CurrentUser`] (inserted by Stream 2's
 //! auth layer in production; the test-only middleware in tests) and
-//! requires file access via [`require_file_access`] — owner or admin
-//! only. Shared-link thumbnail access is Stream 5's decision (share
+//! requires file read access via [`require_file_read_access`] — owner,
+//! admin, or grantee (FL-21). Shared-link thumbnail access is Stream 5's decision (share
 //! roles decide whether a thumbnail may be served to an anonymous
 //! visitor); this route does not implement it.
 
@@ -19,11 +19,11 @@ use axum::routing::get;
 use axum::{Router, http::StatusCode};
 use serde::Deserialize;
 
-use open_drive_core::config::{THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX};
+use open_drive_core::config::{THUMBNAIL_GRID_PX, THUMBNAIL_SIZES_PX};
 use open_drive_core::error::{AppError, AppResult};
 use open_drive_core::services::activity::record_preview_if_configured;
 use open_drive_core::services::media::ThumbnailStore;
-use open_drive_core::services::{file_snapshot, require_file_access};
+use open_drive_core::services::{file_snapshot, require_file_read_access};
 
 use super::auth::{CurrentUser, request_meta};
 use crate::state::AppState;
@@ -53,10 +53,13 @@ async fn get_thumbnail(
     headers: HeaderMap,
 ) -> AppResult<impl IntoResponse> {
     let size_px = query.size.unwrap_or(THUMBNAIL_GRID_PX);
-    if size_px != THUMBNAIL_GRID_PX && size_px != THUMBNAIL_LIGHTBOX_PX {
+    // The allowlist is the same single list the thumbnails job
+    // generates from (FL-07): no second hardcoded size list.
+    if !THUMBNAIL_SIZES_PX.contains(&size_px) {
         return Err(AppError::validation_failed("media.invalid_thumbnail_size"));
     }
-    require_file_access(&state.db, &user.as_actor(), &file_id).await?;
+    // Grantees may view thumbnails of files shared with them (FL-21).
+    require_file_read_access(&state.db, &user.as_actor(), &file_id).await?;
     // Best-effort `file.previewed` event (FR-L10): on by default for
     // shared files, off by default for a user's own files — so serving
     // a thumbnail never fails because the log write did. The file name

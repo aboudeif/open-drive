@@ -9,7 +9,8 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::{
-    ApiError, FileItem, ShareCreateRequest, ShareLink, create_share, list_shares, revoke_share,
+    ApiError, FileItem, GrantItem, ShareCreateRequest, ShareLink, create_grant, create_share,
+    list_grants, list_shares, revoke_grant, revoke_share,
 };
 use crate::constants::{SHARE_ROLE_DEFAULT, SHARE_ROLES};
 use crate::i18n::{tr, tr_params};
@@ -30,6 +31,15 @@ pub fn ShareDialog(file: FileItem, #[prop(into)] on_close: Callback<()>) -> impl
     let file_id = file.id.clone();
     let file_is_folder = file.is_folder();
 
+    // FL-20: direct grants (user access, not a public link). The
+    // grantee is a USER ID — no lookup-by-email endpoint exists, so
+    // the UI accepts a user id (open follow-up in the run log).
+    // Grants allow viewer/editor only (no uploader grant role).
+    let grants: RwSignal<Vec<GrantItem>> = RwSignal::new(Vec::new());
+    let grantee_id: RwSignal<String> = RwSignal::new(String::new());
+    let grant_role: RwSignal<String> = RwSignal::new("viewer".to_string());
+    let grant_created: RwSignal<bool> = RwSignal::new(false);
+
     // One clone per closure: `load_links` and `create` are both `move`
     // closures, and neither may take the `file_id` the other (or the
     // view below) still needs.
@@ -44,6 +54,45 @@ pub fn ShareDialog(file: FileItem, #[prop(into)] on_close: Callback<()>) -> impl
         });
     };
     load_links();
+    let file_id_for_grants = file_id.clone();
+    let load_grants = move || {
+        let grants = grants;
+        let file_id = file_id_for_grants.clone();
+        spawn_local(async move {
+            if let Ok(list) = list_grants(&file_id).await {
+                grants.set(list.items);
+            }
+        });
+    };
+    load_grants();
+
+    let file_id_for_grant = file_id.clone();
+    let create_grant_click = move |_| {
+        let grantee = grantee_id.get();
+        if grantee.trim().is_empty() {
+            error.set(Some(ApiError {
+                status: 0,
+                code: "share.unknown_grantee".to_string(),
+                request_id: None,
+            }));
+            return;
+        }
+        let node_id = file_id_for_grant.clone();
+        let role_value = grant_role.get();
+        spawn_local(async move {
+            match create_grant(&node_id, grantee.trim(), &role_value).await {
+                Ok(_) => {
+                    grant_created.set(true);
+                    grantee_id.set(String::new());
+                    error.set(None);
+                    if let Ok(list) = list_grants(&node_id).await {
+                        grants.set(list.items);
+                    }
+                }
+                Err(err) => error.set(Some(err)),
+            }
+        });
+    };
 
     let file_id_for_create = file_id.clone();
     let create = move |_| {
@@ -214,6 +263,40 @@ pub fn ShareDialog(file: FileItem, #[prop(into)] on_close: Callback<()>) -> impl
                     <ShareRow link=link links=links file_id=file_id.clone() />
                 </For>
             </ul>
+            <h3>{move || tr("share.grants_title")}</h3>
+            <div class="share-form">
+                <label class="form-field">
+                    <span>{move || tr("share.grant_user_id")}</span>
+                    <input
+                        type="text"
+                        data-testid="share-grantee-id"
+                        prop:value=move || grantee_id.get()
+                        on:input=move |ev| grantee_id.set(event_target_value(&ev))
+                    />
+                </label>
+                <p class="hint">{move || tr("share.grant_user_id_hint")}</p>
+                <label class="form-field">
+                    <span>{move || tr("share.role")}</span>
+                    <select
+                        data-testid="share-grant-role"
+                        on:change=move |ev| grant_role.set(event_target_value(&ev))
+                    >
+                        <option value="viewer">{move || tr("share.role_viewer")}</option>
+                        <option value="editor">{move || tr("share.role_editor")}</option>
+                    </select>
+                </label>
+                <button type="button" class="btn btn-primary" data-testid="share-grant-create" on:click=create_grant_click>
+                    {move || tr("share.grant_create")}
+                </button>
+                <Show when=move || grant_created.get() fallback=|| view! { <></> }>
+                    <span class="success">{move || tr("share.grant_created")}</span>
+                </Show>
+            </div>
+            <ul class="share-list">
+                <For each=move || grants.get() key=|grant| grant.id.clone() let:grant>
+                    <GrantRow grant=grant grants=grants />
+                </For>
+            </ul>
         </crate::components::dialogs::Dialog>
     }
 }
@@ -291,6 +374,33 @@ fn ShareRow(link: ShareLink, links: RwSignal<Vec<ShareLink>>, file_id: String) -
                 {move || tr("share.copy_link")}
             </button>
             <button type="button" class="btn btn-danger" data-testid="share-revoke" on:click=revoke>
+                {move || tr("share.revoke")}
+            </button>
+        </li>
+    }
+}
+
+/// One direct grant (FL-20): grantee user id + role + revoke.
+/// Role changes are revoke + re-create (no inline role editor).
+#[component]
+fn GrantRow(grant: GrantItem, grants: RwSignal<Vec<GrantItem>>) -> impl IntoView {
+    let grant_id = grant.id.clone();
+    let revoke = move |_| {
+        let grant_id = grant_id.clone();
+        spawn_local(async move {
+            if revoke_grant(&grant_id).await.is_ok() {
+                grants.update(|items| items.retain(|item| item.id != grant_id));
+            }
+        });
+    };
+    let role_key = format!("share.role_{}", grant.role);
+    let created = crate::format::format_timestamp_ms(grant.created_at);
+    view! {
+        <li class="share-row" data-testid="share-grant-row">
+            <span dir="auto">{grant.grantee_user_id.clone()}</span>
+            <span>{move || tr(&role_key)}</span>
+            <span>{created}</span>
+            <button type="button" class="btn btn-danger" data-testid="share-grant-revoke" on:click=revoke>
                 {move || tr("share.revoke")}
             </button>
         </li>

@@ -2,9 +2,10 @@
 //! notifications popover, keyboard-shortcuts help modal, and account menu.
 //!
 //! Exclusions enforced by design: no Upgrade Plan, Free Plan badge,
-//! fake quota (e.g. 100 GB), or Desktop App Download cards/CTAs appear
-//! anywhere in the sidebar, header, or account menu. Storage shows
-//! factual server usage only (`GET /api/v1/storage/usage`).
+//! or Desktop App Download cards/CTAs appear anywhere in the sidebar,
+//! header, or account menu. Storage shows factual server usage vs
+//! the effective cap (`GET /api/v1/storage/usage` — `total_bytes` is
+//! the real default 100 GB cap (FL-57) or the user's override).
 
 use leptos::prelude::*;
 use leptos_router::components::A;
@@ -12,12 +13,15 @@ use leptos_router::hooks::use_navigate;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    NotificationItem, StorageUsage, get_storage_usage, get_unread_notification_count,
-    list_notifications, logout, mark_all_notifications_read, mark_notification_read,
-    persist_preferences, use_session,
+    FileItem, NotificationItem, StorageUsage, get_storage_usage, get_unread_notification_count,
+    list_files_all, list_notifications, logout, mark_all_notifications_read,
+    mark_notification_read, persist_preferences, use_session,
 };
+use crate::click_outside::use_click_outside;
+use crate::components::file_name::FileName;
 use crate::components::icons::{Icon, Logo};
-use crate::components::search::SearchBox;
+use crate::components::search::{SearchBox, item_destination};
+use crate::constants::RECENT_MENU_MAX_ITEMS;
 use crate::format::{format_short_date_ms, format_size};
 use crate::i18n::{available_locales, set_locale, tr, tr_params, use_locale};
 use crate::theme::{Theme, set_theme, use_theme};
@@ -52,6 +56,10 @@ fn notification_text(item: &NotificationItem) -> String {
     match item.kind.as_str() {
         "comment.reply" => tr_params("notifications.reply", &[("file", file)]),
         "comment.mention" => tr_params("notifications.mention", &[("file", file)]),
+        // FL-22: a granted share names the shared file/folder
+        // (the server falls back to the folder name when the grant
+        // is on a folder).
+        "share.granted" => tr_params("notifications.share_granted", &[("file", file)]),
         _ => tr_params("notifications.top_level", &[("file", file)]),
     }
 }
@@ -69,11 +77,33 @@ pub fn Nav() -> AnyView {
     let notif_open: RwSignal<bool> = RwSignal::new(false);
     let help_open: RwSignal<bool> = RwSignal::new(false);
     let mobile_nav_open: RwSignal<bool> = RwSignal::new(false);
+    // FL-50: the Recent menu behind the header grid icon.
+    let recent_open: RwSignal<bool> = RwSignal::new(false);
+    let recent_items: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
 
     let storage: RwSignal<Option<StorageUsage>> = RwSignal::new(None);
     let unread_count: RwSignal<u64> = RwSignal::new(0);
     let notifications: RwSignal<Vec<NotificationItem>> = RwSignal::new(Vec::new());
     let notif_loading: RwSignal<bool> = RwSignal::new(false);
+
+    // FL-51: every header popover closes when clicking anywhere
+    // outside it (the header `on:click` only covers clicks inside
+    // the header).
+    use_click_outside(
+        menu_open.into(),
+        &[".settings-menu-wrap"],
+        Callback::new(move |_| menu_open.set(false)),
+    );
+    use_click_outside(
+        notif_open.into(),
+        &[".notif-menu-wrap"],
+        Callback::new(move |_| notif_open.set(false)),
+    );
+    use_click_outside(
+        recent_open.into(),
+        &[".recent-menu-wrap"],
+        Callback::new(move |_| recent_open.set(false)),
+    );
 
     // Load factual storage usage and unread notifications whenever session
     // becomes available or storage_refresh ticks.
@@ -94,17 +124,20 @@ pub fn Nav() -> AnyView {
     let close_all = move |_| {
         menu_open.set(false);
         notif_open.set(false);
+        recent_open.set(false);
     };
 
     let toggle_menu = move |ev: leptos::ev::MouseEvent| {
         ev.stop_propagation();
         notif_open.set(false);
+        recent_open.set(false);
         menu_open.update(|open| *open = !*open);
     };
 
     let toggle_notif = move |ev: leptos::ev::MouseEvent| {
         ev.stop_propagation();
         menu_open.set(false);
+        recent_open.set(false);
         let will_open = !notif_open.get();
         notif_open.set(will_open);
         if will_open {
@@ -121,6 +154,41 @@ pub fn Nav() -> AnyView {
         }
     };
 
+    // FL-50: the header grid icon opens a Recent menu (max 20
+    // entries, most recent first); clicking an entry navigates to
+    // the item with the FL-03 highlight.
+    let toggle_recent = move |ev: leptos::ev::MouseEvent| {
+        ev.stop_propagation();
+        menu_open.set(false);
+        notif_open.set(false);
+        let will_open = !recent_open.get();
+        recent_open.set(will_open);
+        if will_open {
+            spawn_local(async move {
+                if let Ok(list) = list_files_all(None, None, Some("updated_at"), Some("desc")).await
+                {
+                    let mut items = list.items;
+                    items.truncate(RECENT_MENU_MAX_ITEMS);
+                    recent_items.set(items);
+                }
+            });
+        }
+    };
+
+    let open_recent_item = {
+        let navigate = navigate.clone();
+        Callback::new(move |item: FileItem| {
+            recent_open.set(false);
+            let dest = item_destination(
+                if item.is_folder() { "folder" } else { "file" },
+                item.category.as_deref(),
+                &item.id,
+                item.folder_id.as_deref().unwrap_or(""),
+            );
+            navigate(&dest, Default::default());
+        })
+    };
+
     let mark_all_read = move |_| {
         spawn_local(async move {
             if mark_all_notifications_read().await.is_ok() {
@@ -134,21 +202,33 @@ pub fn Nav() -> AnyView {
         });
     };
 
-    let open_notification = Callback::new(move |item: NotificationItem| {
-        let id = item.id.clone();
-        let file_id = item.file_id.clone();
-        let was_read = item.is_read;
-        notif_open.set(false);
-        if !was_read {
-            spawn_local(async move {
-                if mark_notification_read(&id).await.is_ok() {
-                    unread_count.update(|c| *c = c.saturating_sub(1));
-                }
-            });
-        }
-        let dest = format!("/files?select={}", crate::api::url_encode(&file_id));
-        navigate(&dest, Default::default());
-    });
+    let open_notification = {
+        let navigate = navigate.clone();
+        Callback::new(move |item: NotificationItem| {
+            let id = item.id.clone();
+            let file_id = item.file_id.clone();
+            let folder_id = item.folder_id.clone();
+            let was_read = item.is_read;
+            notif_open.set(false);
+            if !was_read {
+                spawn_local(async move {
+                    if mark_notification_read(&id).await.is_ok() {
+                        unread_count.update(|c| *c = c.saturating_sub(1));
+                    }
+                });
+            }
+            // FL-22: a grant on a folder opens the folder itself
+            // (the notification carries `folder_id` for folder grants).
+            let dest = if let Some(folder) = folder_id {
+                format!("/folders/{folder}")
+            } else if file_id.is_empty() {
+                "/files".to_string()
+            } else {
+                format!("/files?select={}", crate::api::url_encode(&file_id))
+            };
+            navigate(&dest, Default::default());
+        })
+    };
 
     let do_logout = move |_| {
         menu_open.set(false);
@@ -164,20 +244,22 @@ pub fn Nav() -> AnyView {
     view! {
         <>
         {view! {
-        <aside class="app-sidebar" class:mobile-open=move || mobile_nav_open.get()>
+        <aside
+            class="app-sidebar"
+            class:mobile-open=move || mobile_nav_open.get()
+            on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                // FL-11: Escape closes the drawer (the close button
+                // is removed; backdrop + nav-link clicks also close).
+                if ev.key() == "Escape" {
+                    mobile_nav_open.set(false);
+                }
+            }
+        >
             <div class="sidebar-top">
                 <A href="/files" attr:class="brand" on:click=move |_| mobile_nav_open.set(false)>
                     <Logo />
                     <span>{move || tr("app.title")}</span>
                 </A>
-                <button
-                    type="button"
-                    class="btn btn-icon sidebar-mobile-close"
-                    aria-label=move || tr("common.close")
-                    on:click=move |_| mobile_nav_open.set(false)
-                >
-                    <Icon kind="close" />
-                </button>
             </div>
 
             <nav class="sidebar-nav" aria-label=move || tr("nav.label")>
@@ -208,9 +290,15 @@ pub fn Nav() -> AnyView {
                     </li>
                     <li class="nav-divider" aria-hidden="true"></li>
                     <li>
-                        <A href="/shares">
+                        <A href="/shared-with-me">
                             <Icon kind="share" />
-                            <span>{move || tr("nav.shares")}</span>
+                            <span>{move || tr("nav.shared_with_me")}</span>
+                        </A>
+                    </li>
+                    <li>
+                        <A href="/documents">
+                            <Icon kind="file" />
+                            <span>{move || tr("nav.documents")}</span>
                         </A>
                     </li>
                     <li>
@@ -248,27 +336,31 @@ pub fn Nav() -> AnyView {
                     </div>
                     <div class="storage-card-meta">
                         {move || {
-                            let used = storage.get().map(|s| s.used_bytes).unwrap_or(0);
-                            let quota = session.get().and_then(|u| u.quota_bytes);
-                            match quota {
-                                Some(total) if total > 0 => tr_params(
+                            // FL-57: the meter is real used vs the real
+                            // effective cap (`total_bytes` — the 100 GB
+                            // default or the user's override). The bar
+                            // is always shown now that a cap exists.
+                            let usage = storage.get();
+                            let used = usage.as_ref().map(|s| s.used_bytes).unwrap_or(0);
+                            let total = usage.as_ref().map(|s| s.total_bytes).unwrap_or(0);
+                            if total > 0 {
+                                tr_params(
                                     "settings.quota_used",
                                     &[("used", &format_size(used)), ("total", &format_size(total))],
-                                ),
-                                _ => tr_params("storage.used_only", &[("used", &format_size(used))]),
+                                )
+                            } else {
+                                tr_params("storage.used_only", &[("used", &format_size(used))])
                             }
                         }}
                     </div>
-                    // No quota on the account: show the used-only text
-                    // with no bar at all — a fixed fill would imply a
-                    // quota that does not exist.
                     <Show
-                        when=move || session.get().and_then(|u| u.quota_bytes).is_some_and(|q| q > 0)
+                        when=move || storage.get().map(|s| s.total_bytes).unwrap_or(0) != 0
                         fallback=|| view! { <></> }
                     >
                         {move || {
-                            let used = storage.get().map(|s| s.used_bytes).unwrap_or(0);
-                            let total = session.get().and_then(|u| u.quota_bytes).unwrap_or(1).max(1);
+                            let usage = storage.get();
+                            let used = usage.as_ref().map(|s| s.used_bytes).unwrap_or(0);
+                            let total = usage.as_ref().map(|s| s.total_bytes).unwrap_or(1).max(1);
                             let pct = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
                             view! {
                                 <div class="storage-bar-track" aria-hidden="true">
@@ -304,41 +396,16 @@ pub fn Nav() -> AnyView {
                         class="btn btn-icon header-circle-btn"
                         data-testid="header-help"
                         aria-label=move || tr("help.title")
+                        title=move || tr("help.title")
                         on:click=move |ev| {
                             ev.stop_propagation();
                             menu_open.set(false);
                             notif_open.set(false);
+                            recent_open.set(false);
                             help_open.set(true);
                         }
                     >
                         <Icon kind="help" />
-                    </button>
-
-                    <button
-                        type="button"
-                        class="btn btn-icon header-circle-btn"
-                        data-testid="header-theme"
-                        aria-label=move || {
-                            if theme.get() == Theme::Dark {
-                                tr("nav.theme_light")
-                            } else {
-                                tr("nav.theme_dark")
-                            }
-                        }
-                        aria-pressed=move || (theme.get() == Theme::Dark).to_string()
-                        on:click=move |_| {
-                            let next = theme.get().toggled();
-                            set_theme(theme, next);
-                            persist_preferences(None, Some(next));
-                        }
-                    >
-                        {move || {
-                            if theme.get() == Theme::Dark {
-                                view! { <Icon kind="sun" /> }.into_any()
-                            } else {
-                                view! { <Icon kind="moon" /> }.into_any()
-                            }
-                        }}
                     </button>
 
                     <div class="notif-menu-wrap" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
@@ -347,6 +414,7 @@ pub fn Nav() -> AnyView {
                             class="btn btn-icon header-circle-btn notif-trigger"
                             data-testid="notifications-toggle"
                             aria-label=move || tr("notifications.title")
+                            title=move || tr("notifications.title")
                             aria-haspopup="true"
                             aria-expanded=move || notif_open.get().to_string()
                             on:click=toggle_notif
@@ -408,6 +476,51 @@ pub fn Nav() -> AnyView {
                         </Show>
                     </div>
 
+                    // FL-50: the header grid icon (the mockups' right-cluster
+                    // apps icon) opens the Recent menu — max 20, most
+                    // recent first; a click navigates with the FL-03 highlight.
+                    <div class="recent-menu-wrap" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
+                        <button
+                            type="button"
+                            class="btn btn-icon header-circle-btn"
+                            data-testid="recent-menu-toggle"
+                            aria-label=move || tr("nav.recent")
+                            title=move || tr("nav.recent")
+                            aria-haspopup="true"
+                            aria-expanded=move || recent_open.get().to_string()
+                            on:click=toggle_recent
+                        >
+                            <Icon kind="grid" />
+                        </button>
+                        <Show when=move || recent_open.get() fallback=|| view! { <></> }>
+                            <div class="dropdown-menu recent-menu" role="menu" data-testid="recent-menu">
+                                <Show
+                                    when=move || !recent_items.get().is_empty()
+                                    fallback=|| view! {
+                                        <p class="hint recent-menu-empty">{move || tr("files.recent_empty")}</p>
+                                    }
+                                >
+                                    <For each=move || recent_items.get() key=|item| item.id.clone() let:item>
+                                        {move || {
+                                            let click_item = item.clone();
+                                            let name = item.name.clone();
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    role="menuitem"
+                                                    title=name.clone()
+                                                    on:click=move |_| open_recent_item.run(click_item.clone())
+                                                >
+                                                    <span class="recent-menu-name" dir="auto"><FileName name=name.clone() /></span>
+                                                </button>
+                                            }
+                                        }}
+                                    </For>
+                                </Show>
+                            </div>
+                        </Show>
+                    </div>
+
                     <div class="settings-menu-wrap" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
                         <Show
                             when=move || session.get().is_some()
@@ -435,7 +548,9 @@ pub fn Nav() -> AnyView {
                         </Show>
 
                         <Show when=move || menu_open.get() fallback=|| view! { <></> }>
-                            {move || view! {
+                            {{
+                                let navigate = navigate.clone();
+                                move || view! {
                             <div
                                 class="settings-menu account-menu"
                                 role="menu"
@@ -548,23 +663,33 @@ pub fn Nav() -> AnyView {
                                     </div>
                                 </div>
 
-                                <div class="settings-menu-section" on:click=move |_| menu_open.set(false)>
-                                    <A href="/activity" attr:class="settings-menu-link">
-                                        <Icon kind="activity" />
-                                        <span>{move || tr("nav.activity")}</span>
-                                    </A>
-                                    <A href="/settings" attr:class="settings-menu-link">
+                                <div class="settings-menu-section">
+                                    // FL-40: Settings opens via router
+                                    // navigation, not an `<A>` href. The
+                                    // menu wrap stops click propagation,
+                                    // and leptos_router intercepts
+                                    // anchor clicks only through a
+                                    // window-level listener — so an
+                                    // `<A>` inside this wrap never
+                                    // reached the router and the browser
+                                    // did a full-document navigation.
+                                    // FL-52: Activity and Storage live
+                                    // in the sidebar already; they do
+                                    // not repeat here.
+                                    <button
+                                        type="button"
+                                        class="settings-menu-link"
+                                        on:click={
+                                            let navigate = navigate.clone();
+                                            move |_| {
+                                                menu_open.set(false);
+                                                navigate("/settings", Default::default());
+                                            }
+                                        }
+                                    >
                                         <Icon kind="gear" />
                                         <span>{move || tr("nav.settings")}</span>
-                                    </A>
-                                    <A href="/settings#storage" attr:class="settings-menu-link settings-menu-storage-link">
-                                        <Icon kind="storage" />
-                                        <span>{move || tr("settings.storage")}</span>
-                                        <span class="menu-storage-summary">
-                                            {move || format_size(storage.get().map(|s| s.used_bytes).unwrap_or(0))}
-                                        </span>
-                                        <Icon kind="chevron-right" />
-                                    </A>
+                                    </button>
                                 </div>
 
                                 <Show when=move || session.get().is_some() fallback=|| view! { <></> }>
@@ -581,7 +706,7 @@ pub fn Nav() -> AnyView {
                                     </div>
                                 </Show>
                             </div>
-                            }.into_any()}
+                            }.into_any() }}
                         </Show>
                     </div>
                 </div>
@@ -611,7 +736,7 @@ pub fn Nav() -> AnyView {
                     </div>
                     <dl class="shortcuts-list">
                         <div>
-                            <dt><kbd>"Ctrl K"</kbd></dt>
+                            <dt><kbd>{move || tr("search.shortcut_ctrl_k")}</kbd></dt>
                             <dd>{move || tr("help.shortcut_search")}</dd>
                         </div>
                         <div>

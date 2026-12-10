@@ -145,6 +145,13 @@ pub const API_KEY_NAME_MAX_CHARS: usize = 100;
 /// same walk for path snapshots; this one bounds the auth check.)
 pub const FOLDER_MAX_DEPTH: u32 = 128;
 
+/// Maximum folder depth created by ONE folder upload (FL-35): the
+/// number of path segments of a `webkitRelativePath` that may become
+/// folders. 64 levels — the same bound as the path-snapshot walk
+/// (`FILE_PATH_MAX_DEPTH`) — above any real picked folder tree, and it
+/// bounds a pathological relative path.
+pub const FOLDER_UPLOAD_MAX_DEPTH: u32 = 64;
+
 /// Name of the per-user root folder, created on first use when the user
 /// has no top-level folder yet (FR-F1). The frontend hides the root
 /// folder; this is a data default, not UI copy.
@@ -173,6 +180,45 @@ pub const VERSION_RETENTION_DAYS: u64 = 30;
 /// Days a trashed file is kept before permanent deletion becomes allowed
 /// (FR-F6). Implementation choice: same 30-day window as version retention.
 pub const TRASH_RETENTION_DAYS: u64 = 30;
+
+/// Maximum item ids one bulk trash request may carry (FL-23
+/// "final look"). Implementation choice: 100 — a bulk restore/delete
+/// is one request per item internally, so the cap bounds one
+/// request's work while staying far above any real multi-select.
+pub const TRASH_BULK_MAX_IDS: usize = 100;
+
+/// Maximum items one auto-purge run permanently deletes (FL-25
+/// "final look"). Implementation choice: 1000 — a run purges one
+/// bounded batch; the hourly sweep picks up the rest on the next
+/// tick instead of one unbounded sweep.
+pub const TRASH_PURGE_MAX_ITEMS_PER_RUN: usize = 1000;
+
+/// Maximum rename attempts when resolving a restore name collision
+/// (FL-24 "final look"): `"name (restored)"`, `"name (restored 2)"`,
+/// … — after this many taken names the restore fails with a
+/// conflict instead of looping forever.
+pub const RESTORE_NAME_MAX_ATTEMPTS: u32 = 100;
+
+/// Maximum total size in bytes of one multi-select ZIP download
+/// (FL-26 "final look"). Implementation choice: 5 GiB — large enough
+/// for a real multi-file selection, small enough to bound one
+/// request's temp disk and build time. Larger selections are
+/// rejected with a validation error, never built.
+pub const DOWNLOAD_ZIP_MAX_TOTAL_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Maximum entries (files) in one multi-select ZIP download (FL-26).
+/// Implementation choice: 1000 — bounds one request's archive
+/// build while staying far above any real multi-select.
+pub const DOWNLOAD_ZIP_MAX_ENTRIES: usize = 1000;
+
+/// Maximum node ids one multi-select ZIP request may carry (FL-26).
+/// Implementation choice: 1000, the same bound as the entry cap:
+/// one selected folder can expand to many entries, so the entry
+/// cap — not this one — is the binding limit for folders.
+pub const DOWNLOAD_ZIP_MAX_IDS: usize = 1000;
+
+/// Archive filename for a multi-select ZIP download (FL-26).
+pub const DOWNLOAD_ZIP_FILENAME: &str = "download.zip";
 
 // ---------------------------------------------------------------------------
 // Activity log (doc 02 decision D3)
@@ -308,8 +354,24 @@ pub const THEME_DEFAULT: &str = "light";
 /// Thumbnail width/height in pixels for the grid view.
 pub const THUMBNAIL_GRID_PX: u32 = 256;
 
+/// Thumbnail width/height in pixels for grid tiles at desktop width
+/// (FL-07 "final look"): the 256 px grid variant upscales ~1.5–2x
+/// into 300–400 px tiles, so grids serve this 512 px variant.
+pub const THUMBNAIL_GRID_LARGE_PX: u32 = 512;
+
 /// Thumbnail width/height in pixels for the lightbox view.
 pub const THUMBNAIL_LIGHTBOX_PX: u32 = 1280;
+
+/// Every thumbnail size the server generates and serves (FL-07).
+/// The single source of truth for thumbnail sizes: the thumbnails
+/// job ([`crate::services::media::generate_thumbnails`]) and the
+/// thumbnail endpoint allowlist both read this list, never a second
+/// hardcoded copy.
+pub const THUMBNAIL_SIZES_PX: [u32; 3] = [
+    THUMBNAIL_GRID_PX,
+    THUMBNAIL_GRID_LARGE_PX,
+    THUMBNAIL_LIGHTBOX_PX,
+];
 
 /// Most thumbnail directories one `prune_thumbnails` sweep examines
 /// (Phase 2 item 2.6): the sweep is bounded per run — a deployment
@@ -389,6 +451,16 @@ pub const SEARCH_MAX_TERMS: usize = 10;
 /// Maximum characters of one search term (FR-Q3). Longer terms are
 /// truncated to this length.
 pub const SEARCH_MAX_TERM_CHARS: usize = 64;
+
+/// Maximum rows one substring (`LIKE`) fallback arm of a search may
+/// return (FL-02 "final look"): the `LIKE '%term%'` scan over
+/// `files.name` is bounded like the FTS arm, so a one-letter query
+/// cannot return an unbounded name list.
+pub const SEARCH_SUBSTRING_MAX_ROWS: i64 = 1000;
+
+/// Maximum folder rows one search may return (FL-27 "final look"):
+/// folder-name matches are bounded like the file arms.
+pub const SEARCH_FOLDER_MAX_ROWS: i64 = 1000;
 
 /// Extra rows fetched per page to detect a next page (FR-F8).
 /// The extra row is never returned. One shared budget for the file
@@ -688,10 +760,23 @@ pub const FILE_PATH_MAX_DEPTH: u32 = 64;
 // Quotas
 // ---------------------------------------------------------------------------
 
-/// Default per-user quota in bytes.
-/// `None` means unlimited in the MVP (no quota product decision yet);
-/// quotas are enforced by Stream 3 against this field when set.
-pub const DEFAULT_QUOTA_BYTES: Option<u64> = None;
+/// Default per-user storage quota in bytes (FL-57, Abdullah 2026-12-10:
+/// there IS a cap, 100 GB by default — confirmed "كويس 100" 22:16 EET).
+/// A per-user `users.quota_bytes` value overrides this; NULL means "use
+/// this default" (never unlimited). 100 GB here is 100 × 1024³ bytes,
+/// following the codebase's binary-size convention
+/// ([`DOWNLOAD_ZIP_MAX_TOTAL_BYTES`]); the UI formats it as "100 GB".
+/// Overridden by `OPEN_DRIVE_DEFAULT_QUOTA_BYTES`.
+pub const DEFAULT_QUOTA_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+
+/// Whether users may change their own storage cap from Settings
+/// (FL-57 gating rule). Default `true`; overridden by
+/// `OPEN_DRIVE_QUOTA_USER_EDITABLE=false`. When `false` the cap still
+/// applies and is shown, but the Settings control is disabled and the
+/// typed settings endpoint rejects quota changes server-side. An admin
+/// enforces a fixed quota by setting `users.quota_bytes` directly in
+/// the DB AND setting this flag false.
+pub const QUOTA_USER_EDITABLE_DEFAULT: bool = true;
 
 // ---------------------------------------------------------------------------
 // Runtime configuration
@@ -765,6 +850,13 @@ pub struct Config {
     pub small_upload_max_bytes: u64,
     /// Maximum total size in bytes of a single tus upload.
     pub tus_max_upload_bytes: u64,
+    /// Default per-user storage quota in bytes (FL-57). A per-user
+    /// `users.quota_bytes` value overrides this; NULL means this default.
+    pub default_quota_bytes: u64,
+    /// Whether users may change their own storage cap from Settings
+    /// (FL-57 gating rule). `false` disables the Settings control and
+    /// the server rejects quota changes on the settings endpoint.
+    pub quota_user_editable: bool,
     /// Default share-link expiry in days.
     pub share_default_expiry_days: u64,
     /// Maximum share-link expiry in days (FR-S5 admin knob).
@@ -878,6 +970,11 @@ impl Config {
                 SMALL_UPLOAD_MAX_BYTES,
             )?,
             tus_max_upload_bytes: parse_u64(get("TUS_MAX_UPLOAD_BYTES"), TUS_MAX_UPLOAD_BYTES)?,
+            default_quota_bytes: parse_u64(get("DEFAULT_QUOTA_BYTES"), DEFAULT_QUOTA_BYTES)?,
+            quota_user_editable: parse_bool(
+                get("QUOTA_USER_EDITABLE"),
+                QUOTA_USER_EDITABLE_DEFAULT,
+            )?,
             share_default_expiry_days: parse_u64(
                 get("SHARE_DEFAULT_EXPIRY_DAYS"),
                 SHARE_DEFAULT_EXPIRY_DAYS,
@@ -1006,6 +1103,33 @@ mod tests {
         assert!(SUPPORTED_THEMES.contains(&THEME_DEFAULT));
         assert_eq!(SUPPORTED_LOCALES.len(), 9);
         assert_eq!(SUPPORTED_THEMES.len(), 3);
+    }
+
+    #[test]
+    fn quota_defaults_to_100_gb_and_is_user_editable() {
+        // FL-57: default cap 100 GB, confirmed by Abdullah 2026-12-10.
+        // 100 GB is 100 x 1024^3 bytes (binary convention, as for the
+        // ZIP cap); the UI formats it as "100 GB".
+        let config = Config::from_map(&empty_map()).expect("defaults must load");
+        assert_eq!(config.default_quota_bytes, DEFAULT_QUOTA_BYTES);
+        assert_eq!(config.default_quota_bytes, 100 * 1024 * 1024 * 1024);
+        assert!(config.quota_user_editable);
+    }
+
+    #[test]
+    fn quota_default_and_editable_flag_are_env_overridable() {
+        let mut vars = empty_map();
+        vars.insert(
+            "OPEN_DRIVE_DEFAULT_QUOTA_BYTES".to_string(),
+            "1073741824".to_string(),
+        );
+        vars.insert(
+            "OPEN_DRIVE_QUOTA_USER_EDITABLE".to_string(),
+            "false".to_string(),
+        );
+        let config = Config::from_map(&vars).expect("overrides must load");
+        assert_eq!(config.default_quota_bytes, 1_073_741_824);
+        assert!(!config.quota_user_editable);
     }
 
     #[test]

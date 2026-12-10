@@ -1,12 +1,14 @@
 //! File browser (doc 02 FR-F1, FR-F5–F8, FR-D1; redesign §6).
 //!
 //! Shared engine for Files (`/` / `/files`), Folder (`/folders/:id`),
-//! Recent (`/recent`), Favorites (`/favorites`), and Trash (`/trash`).
-//! Supports cursor pagination, server-healing breadcrumbs, folder
-//! summary metadata, inline folder creation, drag/drop + header uploads,
-//! hover-reveal quick actions, a per-card three-dot context menu gated
-//! by `Capabilities`, multi-selection bulk actions, and Details /
-//! Comments / Share / Rename / Move / Versions / Delete dialogs.
+//! Recent (`/recent`), Favorites (`/favorites`), Trash (`/trash`),
+//! Shared with me (`/shared-with-me`, FL-20/21) and Documents
+//! (`/documents`, FL-43). Supports cursor pagination, server-healing
+//! breadcrumbs, folder summary metadata, inline folder creation,
+//! drag/drop + header uploads, hover-reveal quick actions, a per-card
+//! three-dot context menu gated by `Capabilities`, multi-selection
+//! bulk actions, and Details / Comments / Share / Rename / Move /
+//! Versions / Delete dialogs.
 
 use std::collections::HashSet;
 
@@ -17,16 +19,22 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
 use crate::api::{
-    ApiError, FileItem, add_favorite, create_folder, get_file, get_node_path, list_favorites,
-    list_files, list_files_all, remove_favorite,
+    ApiError, FileItem, ListResponse, add_favorite, add_favorite_folder, create_folder,
+    download_zip, get_file, get_node_path, list_favorites, list_files, list_files_all,
+    list_shared_with_me, remove_favorite, remove_favorite_folder,
 };
+use crate::click_outside::use_click_outside;
 use crate::components::dialogs::{NodeDialogs, NodeModalState, TrashRestoreButton};
+use crate::components::file_name::FileName;
 use crate::components::icons::Icon;
 use crate::components::lightbox::Lightbox;
 use crate::components::nav::use_storage_refresh;
 use crate::components::search::use_current_folder;
-use crate::components::upload_zone::{UploadZone, enqueue_files_to_store, use_uploads};
+use crate::components::upload_zone::{
+    UploadZone, enqueue_files_to_store, enqueue_files_with_paths_to_store, use_uploads,
+};
 use crate::constants::THUMBNAIL_GRID_PX;
+use crate::dom::{clear_select_highlight, flash_element_by_id, select_param};
 use crate::format::{
     format_datetime_ms, format_duration, format_item_count, format_short_date_ms, format_size,
 };
@@ -89,7 +97,8 @@ fn item_type_badge_class(item: &FileItem) -> &'static str {
     }
 }
 
-/// Shared FileBrowser for Files, Folder, Recent, Favorites, and Trash.
+/// Shared FileBrowser for Files, Folder, Recent, Favorites, Trash,
+/// Shared with me (FL-20/21) and Documents (FL-43).
 #[component]
 pub fn FileBrowser(
     category: &'static str,
@@ -97,6 +106,8 @@ pub fn FileBrowser(
     gallery: bool,
     #[prop(optional)] favorites: bool,
     #[prop(optional)] recent: bool,
+    #[prop(optional)] shared: bool,
+    #[prop(optional)] documents: bool,
     #[prop(optional, into)] initial_folder_id: Signal<Option<String>>,
 ) -> AnyView {
     if favorites {
@@ -202,6 +213,33 @@ pub fn FileBrowser(
                     list_favorites(token.as_deref()).await
                 } else if recent {
                     list_files_all(None, token.as_deref(), sort_key, sort_order).await
+                } else if shared && parent.is_none() {
+                    // FL-20/21: shared root lists the grants; inside a
+                    // shared folder the normal listing applies.
+                    list_shared_with_me(token.as_deref())
+                        .await
+                        .map(|list| ListResponse {
+                            items: list
+                                .items
+                                .into_iter()
+                                .map(|shared| shared.into_file_item())
+                                .collect(),
+                            next_page_token: list.next_page_token,
+                        })
+                } else if documents {
+                    // FL-43: documents are a client-side filter over
+                    // all files (non-folder, non-media).
+                    list_files_all(None, token.as_deref(), sort_key, sort_order)
+                        .await
+                        .map(|mut list| {
+                            list.items.retain(|item| {
+                                !item.is_folder()
+                                    && !item.is_image()
+                                    && !item.is_video()
+                                    && !item.is_audio()
+                            });
+                            list
+                        })
                 } else {
                     list_files(
                         parent.as_deref(),
@@ -295,16 +333,11 @@ pub fn FileBrowser(
         load_page.run((None, true));
     });
 
-    // Handle `?select=<file_id>` deep link (from Search or Notifications).
+    // Handle `?select=<file_id>` deep link (from Search or Notifications):
+    // open the details modal for the item.
     Effect::new(move |_| {
         let search_str = location.search.get();
-        let select_id = search_str
-            .trim_start_matches('?')
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("select="))
-            .filter(|v| !v.is_empty())
-            .map(str::to_string);
-        if let Some(id) = select_id {
+        if let Some(id) = select_param(&search_str) {
             spawn_local(async move {
                 if let Ok(file) = get_file(&id).await {
                     modals.details_target.set(Some(file));
@@ -313,12 +346,26 @@ pub fn FileBrowser(
         }
     });
 
+    // FL-03: flash the `?select=` tile/row once it is rendered —
+    // scroll into view + temporary highlight ring (distinct from
+    // selection). The details modal may still open; the grid
+    // position stays visible behind it.
+    Effect::new(move |_| {
+        let search_str = location.search.get();
+        let Some(id) = select_param(&search_str) else {
+            return;
+        };
+        if display_items.get().iter().any(|item| item.id == id) {
+            flash_element_by_id(&format!("item-{id}"));
+        }
+    });
+
     let open_folder = {
         let navigate = navigate.clone();
         move |folder: FileItem| {
             open_context_id.set(None);
             let folder_id = folder.id.clone();
-            if trash || favorites || recent {
+            if trash || favorites || recent || shared || documents {
                 breadcrumbs.update(|crumbs| crumbs.push((folder.id.clone(), folder.name.clone())));
                 parent_id.set(Some(folder_id.clone()));
                 load_page.run((None, true));
@@ -369,7 +416,7 @@ pub fn FileBrowser(
             let target = crumbs.last().map(|(id, _)| id.clone());
             breadcrumbs.set(crumbs);
             if let Some(id) = target {
-                if trash || favorites || recent {
+                if trash || favorites || recent || shared || documents {
                     parent_id.set(Some(id));
                     load_page.run((None, true));
                 } else {
@@ -389,13 +436,47 @@ pub fn FileBrowser(
         Callback::new(move |_| {
             breadcrumbs.set(Vec::new());
             parent_id.set(None);
-            if trash || favorites || recent {
+            if trash || favorites || recent || shared || documents {
                 load_page.run((None, true));
             } else {
                 navigate("/files", Default::default());
             }
         })
     };
+
+    // FL-08: back to the parent folder (or Files root). Breadcrumbs
+    // know the parent when loaded; otherwise fall back to the current
+    // folder's own `parent_id`, else the root.
+    let go_parent = {
+        let navigate = navigate.clone();
+        Callback::new(move |_| {
+            let crumbs = breadcrumbs.get();
+            if !crumbs.is_empty() {
+                go_crumb.run(crumbs.len() - 1);
+            } else if let Some(folder) = current_folder.get()
+                && let Some(parent) = folder.parent_id
+            {
+                navigate(&format!("/folders/{parent}"), Default::default());
+            } else {
+                go_root.run(());
+            }
+        })
+    };
+
+    // FL-51: the Add menu and the context menu also close when
+    // clicking anywhere outside them (the section `on:click` only
+    // covers clicks inside the section).
+    use_click_outside(
+        add_menu_open.into(),
+        &[".add-dropdown-wrap"],
+        Callback::new(move |_| add_menu_open.set(false)),
+    );
+    let context_menu_open: Signal<bool> = Signal::derive(move || open_context_id.get().is_some());
+    use_click_outside(
+        context_menu_open,
+        &[".context-menu-wrap"],
+        Callback::new(move |_| open_context_id.set(None)),
+    );
 
     let create_folder_submit = Callback::new(move |_| {
         let name = new_folder_name.get();
@@ -438,6 +519,45 @@ pub fn FileBrowser(
         }
     });
 
+    let header_folder_upload_ref: NodeRef<leptos::html::Input> = NodeRef::new();
+
+    // FL-35: folder picker (`webkitdirectory`): each picked file
+    // carries its `webkitRelativePath` (e.g. `Picked/sub/file.txt`);
+    // the relative path is sent to the server, which recreates the
+    // folder tree during finalisation.
+    let on_folder_pick = move |ev: leptos::ev::Event| {
+        let input = leptos::prelude::event_target::<HtmlInputElement>(&ev);
+        if let Some(list) = input.files() {
+            let mut files = Vec::new();
+            for index in 0..list.length() {
+                if let Some(file) = list.get(index) {
+                    let relative_path = crate::dom::webkit_relative_path(&file);
+                    let relative_path = if relative_path.is_empty() {
+                        None
+                    } else {
+                        Some(relative_path)
+                    };
+                    files.push((file, relative_path));
+                }
+            }
+            if !files.is_empty() {
+                enqueue_files_with_paths_to_store(upload_store, files, parent_id.get(), reload);
+            }
+        }
+        input.set_value("");
+    };
+
+    let open_folder_picker = Callback::new(move |_| {
+        add_menu_open.set(false);
+        if let Some(input) = header_folder_upload_ref.get() {
+            // FL-35: `attr:webkitdirectory` does not parse on plain
+            // elements in this Leptos version, so set the non-standard
+            // attribute imperatively; the picker reads it at click time.
+            let _ = input.set_attribute("webkitdirectory", "");
+            input.click();
+        }
+    });
+
     // Row/tile callbacks (`Copy` `Callback`s).
     let open_cb: Callback<FileItem> = open_item;
     let rename_cb: Callback<FileItem> =
@@ -475,7 +595,14 @@ pub fn FileBrowser(
         }
         spawn_local(async move {
             for item in targets {
-                let _ = if remove {
+                // FL-44: folders use the folder favorite endpoints.
+                let _ = if item.is_folder() {
+                    if remove {
+                        remove_favorite_folder(&item.id).await
+                    } else {
+                        add_favorite_folder(&item.id).await
+                    }
+                } else if remove {
                     remove_favorite(&item.id).await
                 } else {
                     add_favorite(&item.id).await
@@ -491,6 +618,15 @@ pub fn FileBrowser(
             .into_iter()
             .filter(|item| item.capabilities.can_download)
             .collect();
+        // FL-26: more than one item downloads as a single ZIP
+        // instead of one browser download per file.
+        if downloadable.len() > 1 {
+            let ids: Vec<String> = downloadable.iter().map(|item| item.id.clone()).collect();
+            spawn_local(async move {
+                let _ = download_zip(&ids).await;
+            });
+            return;
+        }
         if let Some(document) = web_sys::window().and_then(|w| w.document())
             && let Some(body) = document.body()
         {
@@ -515,6 +651,10 @@ pub fn FileBrowser(
         "files.favorites_title"
     } else if recent {
         "nav.recent"
+    } else if shared {
+        "nav.shared_with_me"
+    } else if documents {
+        "nav.documents"
     } else if gallery || category == "image" {
         "images.title"
     } else {
@@ -526,6 +666,10 @@ pub fn FileBrowser(
         "files.favorites_subtitle"
     } else if recent {
         "files.recent_subtitle"
+    } else if shared {
+        "files.shared_subtitle"
+    } else if documents {
+        "files.documents_subtitle"
     } else if gallery || category == "image" {
         "images.subtitle"
     } else {
@@ -537,11 +681,32 @@ pub fn FileBrowser(
         "star"
     } else if recent {
         "clock"
+    } else if shared {
+        "share"
+    } else if documents {
+        "file"
     } else {
         "folder"
     };
 
-    let show_create_controls = !trash && !favorites && !recent && !gallery;
+    // FL-56: plain Files root has no page header (title/icon/
+    // description); the toolbar, filters and drop zone stay.
+    let is_files_home = move || {
+        parent_id.get().is_none()
+            && !trash
+            && !favorites
+            && !recent
+            && !shared
+            && !documents
+            && !gallery
+    };
+
+    // Create controls hide in read-only modes; in Shared-with-me
+    // they hide at the shared root (there is no parent folder to
+    // create in) and show inside a shared folder.
+    let show_create_controls = move || {
+        !trash && !favorites && !recent && !gallery && !(shared && parent_id.get().is_none())
+    };
 
     view! {
         <section
@@ -551,6 +716,7 @@ pub fn FileBrowser(
             on:click=move |_| {
                 add_menu_open.set(false);
                 open_context_id.set(None);
+                clear_select_highlight();
             }
         >
             // Breadcrumbs (shown when inside a folder or sub-navigation)
@@ -559,6 +725,16 @@ pub fn FileBrowser(
                 fallback=|| view! { <></> }
             >
                 <nav class="breadcrumbs" aria-label=move || tr("files.breadcrumb_root")>
+                    <button
+                        type="button"
+                        class="btn btn-icon breadcrumb-back"
+                        data-testid="breadcrumb-back"
+                        aria-label=move || tr("common.back")
+                        title=move || tr("common.back")
+                        on:click=move |_| go_parent.run(())
+                    >
+                        <Icon kind="chevron-left" />
+                    </button>
                     <button type="button" class="btn-link breadcrumb-home" on:click=move |_| go_root.run(())>
                         <Icon kind="home" />
                         <span>{move || tr("files.breadcrumb_root")}</span>
@@ -588,9 +764,12 @@ pub fn FileBrowser(
                 </nav>
             </Show>
 
-            // Page header row: Title/Subtitle + Action buttons
+            // Page header row: Title/Subtitle + Action buttons.
+            // FL-56: the title block is hidden on the plain Files
+            // home page (Files IS the home page); the actions stay.
             <div class="page-header-row">
-                <div class="page-header-title">
+                <Show when=move || !is_files_home() fallback=|| view! { <></> }>
+                    <div class="page-header-title">
                     <span class="page-title-icon" aria-hidden="true">
                         <Icon kind=title_icon />
                     </span>
@@ -620,31 +799,14 @@ pub fn FileBrowser(
                             }}
                         </p>
                     </div>
-                </div>
+                    </div>
+                </Show>
 
-                <Show when=move || show_create_controls fallback=|| view! { <></> }>
+                <Show when=move || show_create_controls() fallback=|| view! { <></> }>
                     <div class="page-header-actions" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
-                        <button
-                            type="button"
-                            class="btn"
-                            data-testid="new-folder-toggle"
-                            on:click=move |_| {
-                                add_menu_open.set(false);
-                                show_new_folder.update(|show| *show = !*show);
-                            }
-                        >
-                            <Icon kind="folder-plus" />
-                            <span>{move || tr("files.new_folder")}</span>
-                        </button>
-                        <button
-                            type="button"
-                            class="btn"
-                            data-testid="header-upload-button"
-                            on:click=move |_| open_header_picker.run(())
-                        >
-                            <Icon kind="upload" />
-                            <span>{move || tr("files.upload")}</span>
-                        </button>
+                        // FL-55: "Upload files" and "New folder" live
+                        // inside the Add menu only — no standalone
+                        // duplicates next to it.
                         <div class="add-dropdown-wrap">
                             <button
                                 type="button"
@@ -679,6 +841,15 @@ pub fn FileBrowser(
                                         <Icon kind="upload" />
                                         <span>{move || tr("files.upload")}</span>
                                     </button>
+                                    <button
+                                        type="button"
+                                        role="menuitem"
+                                        data-testid="header-upload-folder-button"
+                                        on:click=move |_| open_folder_picker.run(())
+                                    >
+                                        <Icon kind="folder" />
+                                        <span>{move || tr("files.upload_folder")}</span>
+                                    </button>
                                 </div>
                             </Show>
                         </div>
@@ -689,6 +860,14 @@ pub fn FileBrowser(
                             class="visually-hidden"
                             aria-label=move || tr("files.upload")
                             on:change=on_header_pick
+                        />
+                        <input
+                            node_ref=header_folder_upload_ref
+                            type="file"
+                            multiple
+                            class="visually-hidden"
+                            aria-label=move || tr("files.upload_folder")
+                            on:change=on_folder_pick
                         />
                     </div>
                 </Show>
@@ -782,7 +961,7 @@ pub fn FileBrowser(
                 </Show>
 
                 // Dropzone (Files and Folder views)
-                <Show when=move || show_create_controls fallback=|| view! { <></> }>
+                <Show when=move || show_create_controls() fallback=|| view! { <></> }>
                     <UploadZone
                         parent_id=parent_id
                         on_uploaded=move || reload.run(())
@@ -790,7 +969,7 @@ pub fn FileBrowser(
                 </Show>
 
                 // Inline New Folder creation bar (matches folder.png)
-                <Show when=move || show_create_controls && show_new_folder.get() fallback=|| view! { <></> }>
+                <Show when=move || show_create_controls() && show_new_folder.get() fallback=|| view! { <></> }>
                     <div class="inline-folder-bar" data-testid="new-folder-bar">
                         <span class="inline-folder-label">
                             <Icon kind="folder" />
@@ -822,9 +1001,18 @@ pub fn FileBrowser(
                     </div>
                 </Show>
 
+                // FL-21: the own-links list stays reachable from the
+                // Shared-with-me view (renamed "My share links").
+                <Show when=move || shared && parent_id.get().is_none() fallback=|| view! { <></> }>
+                    <div class="shared-links-row">
+                        <a class="btn btn-link" href="/shares">{move || tr("shares.my_links")}</a>
+                    </div>
+                </Show>
+
                 // Section count header (Files root only: inside a folder
-                // the mockup shows no "Files (n)" heading).
-                <Show when=move || !display_items.get().is_empty() && parent_id.get().is_none() fallback=|| view! { <></> }>
+                // the mockup shows no "Files (n)" heading; FL-56 hides
+                // it on the plain Files home page too).
+                <Show when=move || !display_items.get().is_empty() && parent_id.get().is_none() && !is_files_home() fallback=|| view! { <></> }>
                     <div class="section-count-bar">
                         <h2>
                             {move || tr(title_key)}
@@ -933,6 +1121,8 @@ pub fn FileBrowser(
                     let any_move = sel.iter().any(|i| i.capabilities.can_move);
                     let any_fav = sel.iter().any(|i| i.capabilities.can_favorite);
                     let any_delete = sel.iter().any(|i| i.capabilities.can_delete);
+                    // FL-37: trash mode restores via the bulk endpoint.
+                    let any_restore = sel.iter().any(|i| i.capabilities.can_restore);
                     let share_single = single.clone();
                     let rename_single = single.clone();
 
@@ -942,6 +1132,7 @@ pub fn FileBrowser(
                                 type="button"
                                 class="btn btn-icon"
                                 aria-label=move || tr("files.clear_selection")
+                                title=move || tr("files.clear_selection")
                                 on:click=move |_| selected_ids.set(HashSet::new())
                             >
                                 <Icon kind="close" />
@@ -961,6 +1152,7 @@ pub fn FileBrowser(
                                         type="button"
                                         class="btn btn-icon"
                                         aria-label=move || tr("files.share")
+                                        title=move || tr("files.share")
                                         on:click={
                                             let item = share_single.clone();
                                             move |_| {
@@ -978,6 +1170,7 @@ pub fn FileBrowser(
                                         type="button"
                                         class="btn btn-icon"
                                         aria-label=move || tr("files.download")
+                                        title=move || tr("files.download")
                                         on:click=download_selection
                                     >
                                         <Icon kind="download" />
@@ -988,6 +1181,7 @@ pub fn FileBrowser(
                                         type="button"
                                         class="btn btn-icon"
                                         aria-label=move || tr("files.move")
+                                        title=move || tr("files.move")
                                         on:click=move |_| modals.bulk_move_open.set(true)
                                     >
                                         <Icon kind="move" />
@@ -1008,6 +1202,7 @@ pub fn FileBrowser(
                                         type="button"
                                         class="btn btn-icon"
                                         aria-label=move || tr("files.rename")
+                                        title=move || tr("files.rename")
                                         on:click={
                                             let item = rename_single.clone();
                                             move |_| {
@@ -1020,11 +1215,23 @@ pub fn FileBrowser(
                                         <Icon kind="rename" />
                                     </button>
                                 </Show>
+                                <Show when=move || any_restore && trash fallback=|| view! { <></> }>
+                                    <button
+                                        type="button"
+                                        class="btn btn-icon"
+                                        aria-label=move || tr("files.restore")
+                                        title=move || tr("files.restore")
+                                        on:click=move |_| modals.bulk_restore_open.set(true)
+                                    >
+                                        <Icon kind="restore" />
+                                    </button>
+                                </Show>
                                 <Show when=move || any_delete fallback=|| view! { <></> }>
                                     <button
                                         type="button"
                                         class="btn btn-icon btn-danger"
                                         aria-label=move || tr("files.delete")
+                                        title=move || tr("files.delete")
                                         on:click=move |_| modals.bulk_delete_open.set(true)
                                     >
                                         <Icon kind="delete" />
@@ -1173,8 +1380,16 @@ fn ItemActions(
         let item = item.clone();
         move |_| {
             let id = item.id.clone();
+            // FL-44: folders use the folder favorite endpoints.
+            let folder = item.is_folder();
             spawn_local(async move {
-                let result = if is_fav {
+                let result = if folder {
+                    if is_fav {
+                        remove_favorite_folder(&id).await
+                    } else {
+                        add_favorite_folder(&id).await
+                    }
+                } else if is_fav {
                     remove_favorite(&id).await
                 } else {
                     add_favorite(&id).await
@@ -1188,15 +1403,17 @@ fn ItemActions(
     let download_href = StoredValue::new(download_href);
     let compressed_href = StoredValue::new(compressed_href);
     let restore_item = StoredValue::new(item.clone());
+    // FL-42: every icon button shows the item's name as its tooltip.
+    let item_name = StoredValue::new(item.name.clone());
 
     view! {
         <Show when=move || caps.can_download && !trash fallback=|| view! { <></> }>
-            <a class="btn btn-icon" href=move || download_href.get_value() data-testid="file-download" aria-label=move || tr("files.download") download>
+            <a class="btn btn-icon" href=move || download_href.get_value() data-testid="file-download" aria-label=move || tr("files.download") title=move || item_name.get_value() download>
                 <Icon kind="download" />
             </a>
         </Show>
         <Show when=move || !is_folder && has_compressed && !trash fallback=|| view! { <></> }>
-            <a class="btn btn-icon" href=move || compressed_href.get_value() aria-label=move || tr("files.download_compressed") download>
+            <a class="btn btn-icon" href=move || compressed_href.get_value() aria-label=move || tr("files.download_compressed") title=move || item_name.get_value() download>
                 <Icon kind="download" />
             </a>
         </Show>
@@ -1205,20 +1422,22 @@ fn ItemActions(
                 <button
                     type="button"
                     class="btn btn-icon"
+                    class:fav-active=move || is_fav
                     data-testid="file-favorite"
                     aria-label=move || tr(if is_fav { "files.favorite_remove" } else { "files.favorite_add" })
+                    title=move || item_name.get_value()
                     on:click=move |_| favorite_click.run(())
                 >
                     <Icon kind=if is_fav { "star-filled" } else { "star" } />
                 </button>
             </Show>
             <Show when=move || caps.can_share fallback=|| view! { <></> }>
-                <button type="button" class="btn btn-icon" data-testid="file-share" aria-label=move || tr("files.share") on:click=move |_| share_click.run(())>
+                <button type="button" class="btn btn-icon" data-testid="file-share" aria-label=move || tr("files.share") title=move || item_name.get_value() on:click=move |_| share_click.run(())>
                     <Icon kind="share" />
                 </button>
             </Show>
             <Show when=move || caps.can_comment fallback=|| view! { <></> }>
-                <button type="button" class="btn btn-icon" data-testid="file-comments" aria-label=move || tr("files.comments") on:click=move |_| comments_click.run(())>
+                <button type="button" class="btn btn-icon" data-testid="file-comments" aria-label=move || tr("files.comments") title=move || item_name.get_value() on:click=move |_| comments_click.run(())>
                     <Icon kind="comments" />
                     <Show when={move || unread > 0} fallback=|| view! { <></> }>
                         <span class="badge">{unread}</span>
@@ -1226,22 +1445,22 @@ fn ItemActions(
                 </button>
             </Show>
             <Show when=move || caps.can_rename fallback=|| view! { <></> }>
-                <button type="button" class="btn btn-icon" data-testid="file-rename" aria-label=move || tr("files.rename") on:click=move |_| rename_click.run(())>
+                <button type="button" class="btn btn-icon" data-testid="file-rename" aria-label=move || tr("files.rename") title=move || item_name.get_value() on:click=move |_| rename_click.run(())>
                     <Icon kind="rename" />
                 </button>
             </Show>
             <Show when=move || caps.can_move fallback=|| view! { <></> }>
-                <button type="button" class="btn btn-icon" data-testid="file-move" aria-label=move || tr("files.move") on:click=move |_| move_click.run(())>
+                <button type="button" class="btn btn-icon" data-testid="file-move" aria-label=move || tr("files.move") title=move || item_name.get_value() on:click=move |_| move_click.run(())>
                     <Icon kind="move" />
                 </button>
             </Show>
             <Show when=move || !is_folder fallback=|| view! { <></> }>
-                <button type="button" class="btn btn-icon" data-testid="file-versions" aria-label=move || tr("files.versions") on:click=move |_| versions_click.run(())>
+                <button type="button" class="btn btn-icon" data-testid="file-versions" aria-label=move || tr("files.versions") title=move || item_name.get_value() on:click=move |_| versions_click.run(())>
                     <Icon kind="versions" />
                 </button>
             </Show>
             <Show when=move || caps.can_delete fallback=|| view! { <></> }>
-                <button type="button" class="btn btn-icon btn-danger" data-testid="file-delete" aria-label=move || tr("files.delete") on:click=move |_| delete_click.run(())>
+                <button type="button" class="btn btn-icon btn-danger" data-testid="file-delete" aria-label=move || tr("files.delete") title=move || item_name.get_value() on:click=move |_| delete_click.run(())>
                     <Icon kind="delete" />
                 </button>
             </Show>
@@ -1250,7 +1469,7 @@ fn ItemActions(
                 <TrashRestoreButton file=restore_item.get_value() on_restored=move || on_reload.run(()) />
             </Show>
             <Show when=move || caps.can_delete fallback=|| view! { <></> }>
-                <button type="button" class="btn btn-icon btn-danger" data-testid="file-delete-permanent" aria-label=move || tr("files.delete") on:click=move |_| delete_click.run(())>
+                <button type="button" class="btn btn-icon btn-danger" data-testid="file-delete-permanent" aria-label=move || tr("files.delete") title=move || item_name.get_value() on:click=move |_| delete_click.run(())>
                     <Icon kind="delete" />
                 </button>
             </Show>
@@ -1342,11 +1561,19 @@ pub fn NodeContextMenu(
     });
     let run_fav = Callback::new({
         let id = item.id.clone();
+        // FL-44: folders use the folder favorite endpoints.
+        let folder = item.is_folder();
         move |_| {
             open_context_id.set(None);
             let id = id.clone();
             spawn_local(async move {
-                let res = if is_fav {
+                let res = if folder {
+                    if is_fav {
+                        remove_favorite_folder(&id).await
+                    } else {
+                        add_favorite_folder(&id).await
+                    }
+                } else if is_fav {
                     remove_favorite(&id).await
                 } else {
                     add_favorite(&id).await
@@ -1359,6 +1586,8 @@ pub fn NodeContextMenu(
     });
 
     let download_href = StoredValue::new(download_href);
+    // FL-42: the kebab trigger shows the item's name as its tooltip.
+    let item_name = item.name.clone();
 
     view! {
         <div class="context-menu-wrap" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
@@ -1367,6 +1596,7 @@ pub fn NodeContextMenu(
                 class="btn btn-icon context-menu-trigger"
                 data-testid="node-context-trigger"
                 aria-label=move || tr("files.actions")
+                title=item_name
                 aria-haspopup="menu"
                 aria-expanded=move || is_open.get().to_string()
                 on:click=move |_| {
@@ -1538,7 +1768,8 @@ fn FileTile(
                 type="button"
                 class="tile-preview tile-preview-folder"
                 data-testid="folder-open"
-                aria-label=folder_name
+                aria-label=folder_name.clone()
+                title=folder_name
                 on:click=move |_| open_click.run(())
             >
                 <Icon kind="folder" />
@@ -1551,6 +1782,7 @@ fn FileTile(
                 type="button"
                 class="tile-preview tile-preview-media"
                 aria-label=alt.clone()
+                title=alt.clone()
                 on:click=move |_| open_click.run(())
             >
                 <img
@@ -1593,7 +1825,8 @@ fn FileTile(
             <button
                 type="button"
                 class=extra_class
-                aria-label=alt
+                aria-label=alt.clone()
+                title=alt
                 on:click=move |_| open_click.run(())
             >
                 <Icon kind=icon_kind />
@@ -1612,8 +1845,11 @@ fn FileTile(
         .into_any()
     };
 
+    let item_dom_id = format!("item-{}", item.id);
+
     view! {
         <article
+            id=item_dom_id
             class="file-tile"
             class:selected=move || selected_ids.get().contains(&id_for_selected)
             data-testid="file-tile"
@@ -1644,8 +1880,8 @@ fn FileTile(
                         fallback={
                             let name_for_file = name_for_file.clone();
                             move || view! {
-                                <span class="file-name" dir="auto" title=name_for_file.clone()>
-                                    {name_for_file.clone()}
+                                <span class="file-name" dir="auto">
+                                    <FileName name=name_for_file.clone() />
                                 </span>
                             }
                         }
@@ -1656,7 +1892,7 @@ fn FileTile(
                             dir="auto"
                             title=name_for_folder.clone()
                             on:click=move |_| open_click.run(())
-                        >{name_for_folder.clone()}</button>
+                        ><FileName name=name_for_folder.clone() /></button>
                     </Show>
                     <NodeContextMenu
                         item=context_item
@@ -1785,9 +2021,10 @@ fn FileRow(
     });
     let compression_item = item.clone();
     let context_item = item.clone();
+    let item_dom_id = format!("item-{}", item.id);
 
     view! {
-        <tr data-testid="file-row">
+        <tr id=item_dom_id data-testid="file-row">
             <td>
                 <div class="row-name-cell">
                     <Show when=move || selectable fallback=|| view! { <></> }>
@@ -1823,8 +2060,9 @@ fn FileRow(
                                     type="button"
                                     class="btn btn-link file-name"
                                     dir="auto"
+                                    title=name_for_file.clone()
                                     on:click=move |_| open_click.run(())
-                                >{name_for_file.clone()}</button>
+                                ><FileName name=name_for_file.clone() /></button>
                             }
                         }
                     >
@@ -1832,9 +2070,10 @@ fn FileRow(
                             type="button"
                             class="btn btn-link file-name"
                             dir="auto"
+                            title=name_for_folder.clone()
                             data-testid="folder-open"
                             on:click=move |_| open_click.run(())
-                        >{name_for_folder.clone()}</button>
+                        ><FileName name=name_for_folder.clone() /></button>
                     </Show>
                 </div>
                 <Show when=move || mime_mismatch fallback=|| view! { <></> }>
@@ -1844,7 +2083,12 @@ fn FileRow(
             </td>
             <td>{size_text}</td>
             <td>{updated_at}</td>
-            <td class="row-actions">
+            <td>
+                // FL-45: the flex `.row-actions` class sat directly on
+                // the `<td>`, overriding table-cell display so the
+                // cell (and its bottom border) collapsed to content
+                // width. The `<div>` inside keeps the cell full-width.
+                <div class="row-actions">
                 <ItemActions
                     item=item
                     trash=trash
@@ -1870,6 +2114,7 @@ fn FileRow(
                     on_details=on_details
                     on_reload=on_reload
                 />
+                </div>
             </td>
         </tr>
     }
@@ -1896,6 +2141,7 @@ fn GalleryGrid(
                         .position(|candidate| candidate.id == image.id)
                         .unwrap_or(0);
                     let thumb_id = format!("thumb-{}", image.id);
+                    let item_dom_id = format!("item-{}", image.id);
                     let thumb_src = image.grid_thumbnail_url();
                     let alt = image.name.clone();
                     let selected_id_for_check = image.id.clone();
@@ -1911,7 +2157,7 @@ fn GalleryGrid(
                         format!("{dimensions} · {size}")
                     };
                     view! {
-                        <article class="gallery-card">
+                        <article class="gallery-card" id=item_dom_id>
                             <label class="gallery-select-control">
                                 <span class="visually-hidden">{move || tr("files.select_item")}</span>
                                 <input
@@ -1934,7 +2180,7 @@ fn GalleryGrid(
                                 on:click=move |_| on_open_lightbox.run(index)
                             >
                                 <img src=thumb_src alt=alt loading="lazy" width=THUMBNAIL_GRID_PX.to_string() height=THUMBNAIL_GRID_PX.to_string() />
-                                <span dir="auto">{image.name.clone()}</span>
+                                <span dir="auto"><FileName name=image.name.clone() /></span>
                                 <small>{metadata}</small>
                             </button>
                         </article>

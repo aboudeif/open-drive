@@ -29,13 +29,15 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::json;
-use sqlx::SqlitePool;
+use sqlx::{FromRow, Row, SqlitePool};
 
 use crate::audit::{ActivityEvent, Outcome};
 use crate::config::{
-    CHECKSUM_ALGORITHM, FILE_PATH_MAX_DEPTH, MAX_NAME_CHARS, MEDIA_SNIFF_BYTES, MILLIS_PER_SECOND,
-    NODE_KIND_FILE, NODE_KIND_FOLDER, PAGE_OVERFETCH_ROWS, ROOT_FOLDER_NAME, SECS_PER_DAY,
-    THUMBNAIL_GRID_PX, TRASH_RETENTION_DAYS,
+    CHECKSUM_ALGORITHM, DOWNLOAD_ZIP_MAX_ENTRIES, DOWNLOAD_ZIP_MAX_IDS,
+    DOWNLOAD_ZIP_MAX_TOTAL_BYTES, FILE_PATH_MAX_DEPTH, FOLDER_UPLOAD_MAX_DEPTH, MAX_NAME_CHARS,
+    MEDIA_SNIFF_BYTES, MILLIS_PER_SECOND, NODE_KIND_FILE, NODE_KIND_FOLDER, PAGE_OVERFETCH_ROWS,
+    RESTORE_NAME_MAX_ATTEMPTS, ROOT_FOLDER_NAME, SECS_PER_DAY, THUMBNAIL_GRID_PX,
+    TRASH_BULK_MAX_IDS, TRASH_PURGE_MAX_ITEMS_PER_RUN, TRASH_RETENTION_DAYS,
 };
 use crate::db::{
     Db, SQLITE_BUSY_CODE, SQLITE_BUSY_SNAPSHOT_CODE, SQLITE_BUSY_TIMEOUT_CODE,
@@ -48,8 +50,9 @@ use crate::storage::{BlobStore, LocalBlobStore};
 use crate::types::{Id, Page, SortOrder, SortedCursor};
 
 use super::compression::find_report_for_version;
+use super::grants::{self, GrantRole, direct_grant_roles, granted_subtree_roles, require_edit};
 use super::media::ThumbnailStore;
-use super::versions::current_usage_bytes;
+use super::versions::check_quota;
 use super::{Actor, RequestMeta, file_snapshot, folder_snapshot};
 
 /// Milliseconds in the trash-retention window (FR-F6, [`TRASH_RETENTION_DAYS`]).
@@ -188,10 +191,11 @@ impl Capabilities {
         }
     }
 
-    /// Flags for a folder. Folders cannot be favorited or commented on;
-    /// the root folder cannot be renamed, moved or deleted, and can only
-    /// be downloaded (as a ZIP) or shared. A trashed folder may only be
-    /// restored or permanently deleted.
+    /// Flags for a folder (FL-44: live non-root folders CAN be
+    /// favorited; comments stay files-only). The root folder cannot be
+    /// renamed, moved, deleted or favorited, and can only be downloaded
+    /// (as a ZIP) or shared. A trashed folder may only be restored or
+    /// permanently deleted.
     pub fn for_folder(is_deleted: bool, is_root: bool) -> Self {
         if is_deleted {
             Self {
@@ -212,8 +216,57 @@ impl Capabilities {
                 can_move: true,
                 can_delete: true,
                 can_share: true,
+                can_favorite: true,
                 ..Self::default()
             }
+        }
+    }
+
+    /// Flags for a file shared with the caller via a grant (FL-21):
+    /// a viewer may download, favorite and comment; an editor may
+    /// additionally rename, move and delete. Sharing stays
+    /// owner-only, so `can_share` is always false here. Trashed
+    /// nodes are never visible to grantees, so no deleted branch.
+    pub fn for_granted_file(role: GrantRole) -> Self {
+        match role {
+            GrantRole::Viewer => Self {
+                can_download: true,
+                can_favorite: true,
+                can_comment: true,
+                ..Self::default()
+            },
+            GrantRole::Editor => Self {
+                can_download: true,
+                can_rename: true,
+                can_move: true,
+                can_delete: true,
+                can_favorite: true,
+                can_comment: true,
+                ..Self::default()
+            },
+        }
+    }
+
+    /// Flags for a folder shared with the caller via a grant (FL-21,
+    /// FL-44): same split as [`Self::for_granted_file`], minus comments
+    /// (folders support no comments); favorites ARE supported, mirroring
+    /// files — a viewer may favorite a shared folder, an editor may
+    /// additionally rename, move and delete it.
+    pub fn for_granted_folder(role: GrantRole) -> Self {
+        match role {
+            GrantRole::Viewer => Self {
+                can_download: true,
+                can_favorite: true,
+                ..Self::default()
+            },
+            GrantRole::Editor => Self {
+                can_download: true,
+                can_rename: true,
+                can_move: true,
+                can_delete: true,
+                can_favorite: true,
+                ..Self::default()
+            },
         }
     }
 }
@@ -290,6 +343,12 @@ pub struct FileDto {
     /// listing endpoints; `false` for a plain single-row fetch).
     #[serde(default)]
     pub is_favorite: bool,
+    /// Number of comments on this file newer than the caller's read
+    /// marker (FL-10c "final look"; `0` when the count was not
+    /// computed for this fetch, e.g. a plain single-row fetch that
+    /// did not go through the listing enrichment).
+    #[serde(default)]
+    pub unread_comment_count: i64,
     /// The actions the caller may take on this file.
     #[serde(default)]
     pub capabilities: Capabilities,
@@ -323,6 +382,10 @@ pub struct FolderDto {
     /// The actions the caller may take on this folder.
     #[serde(default)]
     pub capabilities: Capabilities,
+    /// Whether the signed-in user has favorited this folder (FL-44;
+    /// enriched on listings, `false` for a plain single-row fetch).
+    #[serde(default)]
+    pub is_favorite: bool,
     pub is_deleted: bool,
     pub deleted_at: Option<i64>,
     pub created_at: i64,
@@ -470,6 +533,7 @@ impl From<FileRow> for FileDto {
             checksum_algorithm,
             thumbnail_url,
             is_favorite: false,
+            unread_comment_count: 0,
             capabilities: Capabilities::for_file(is_deleted),
             is_deleted,
             deleted_at: row.deleted_at,
@@ -506,6 +570,7 @@ impl From<FolderRow> for FolderDto {
             child_count: 0,
             size_bytes: 0,
             capabilities: Capabilities::for_folder(is_deleted, is_root),
+            is_favorite: false,
             is_deleted,
             deleted_at: row.deleted_at,
             created_at: row.created_at,
@@ -591,15 +656,144 @@ pub async fn get_folder(db: &Db, actor: &Actor, folder_id: &str) -> AppResult<Fo
     row.map(FolderDto::from).ok_or(AppError::NotFound)
 }
 
-/// Fetch a file or a folder by id, for `GET /api/v1/nodes/{id}`. Files are
-/// tried first; a trashed item is `NotFound`.
-pub async fn get_item(db: &Db, actor: &Actor, id: &str) -> AppResult<ListItem> {
-    if let Ok(file) = get_file(db, actor, id).await {
-        return Ok(ListItem::File(Box::new(file)));
+/// Fetch one file row by id, ignoring ownership and trash state.
+/// `pub(crate)`: the readable loaders below (and grant checks) need
+/// the row to decide access; callers must enforce access themselves.
+async fn load_file_row(db: &Db, file_id: &str) -> AppResult<Option<FileDto>> {
+    let mut builder = sqlx::QueryBuilder::new("SELECT ");
+    builder.push(FILE_COLUMNS);
+    builder.push(" ");
+    builder.push(FILE_VERSION_JOIN);
+    builder.push(" WHERE f.id = ");
+    builder.push_bind(file_id);
+    let row: Option<FileRow> = builder.build_query_as().fetch_optional(db.pool()).await?;
+    Ok(row.map(FileDto::from))
+}
+
+/// Fetch one live file the actor may read (FL-21): owned, or shared
+/// with the actor via a grant; admins may read any file. `NotFound`
+/// when the file does not exist, is trashed, or the actor has no
+/// grant on it (no existence oracle for unshared files).
+pub async fn get_file_readable(db: &Db, actor: &Actor, file_id: &str) -> AppResult<FileDto> {
+    let file = load_file_row(db, file_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if file.is_deleted {
+        return Err(AppError::NotFound);
     }
-    let folder = get_folder(db, actor, id).await?;
+    if actor.is_admin || file.owner_id == actor.user_id {
+        return Ok(file);
+    }
+    if grants::grant_role_for_file(db, &actor.user_id, file_id)
+        .await?
+        .is_some()
+    {
+        return Ok(file);
+    }
+    Err(AppError::NotFound)
+}
+
+/// Fetch one file the actor may act on regardless of trash state
+/// (FL-21): same access rule as [`get_file_readable`], but trashed
+/// files are returned too — restore and permanent-delete flows need
+/// them. A grantee only reaches a trashed file by id (trash listings
+/// never show grants), and still needs an editor grant to act on it.
+pub async fn get_file_any_state_readable(
+    db: &Db,
+    actor: &Actor,
+    file_id: &str,
+) -> AppResult<FileDto> {
+    let file = load_file_row(db, file_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if actor.is_admin || file.owner_id == actor.user_id {
+        return Ok(file);
+    }
+    if grants::grant_role_for_file(db, &actor.user_id, file_id)
+        .await?
+        .is_some()
+    {
+        return Ok(file);
+    }
+    Err(AppError::NotFound)
+}
+
+/// Fetch one live folder the actor may read (FL-21): owned, or shared
+/// with the actor via a grant (direct or inherited). `NotFound` when
+/// the folder does not exist, is trashed, or the actor has no grant.
+pub async fn get_folder_readable(db: &Db, actor: &Actor, folder_id: &str) -> AppResult<FolderDto> {
+    let folder = load_folder_row(db, folder_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
     if folder.is_deleted {
         return Err(AppError::NotFound);
+    }
+    if actor.is_admin || folder.owner_id == actor.user_id {
+        return Ok(folder);
+    }
+    if grants::grant_role_for_folder(db, &actor.user_id, folder_id)
+        .await?
+        .is_some()
+    {
+        return Ok(folder);
+    }
+    Err(AppError::NotFound)
+}
+
+/// Fetch one folder the actor may act on regardless of trash state
+/// (FL-21): same access rule as [`get_folder_readable`], trashed
+/// folders included, for restore and permanent-delete flows.
+pub async fn get_folder_any_state_readable(
+    db: &Db,
+    actor: &Actor,
+    folder_id: &str,
+) -> AppResult<FolderDto> {
+    let folder = load_folder_row(db, folder_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if actor.is_admin || folder.owner_id == actor.user_id {
+        return Ok(folder);
+    }
+    if grants::grant_role_for_folder(db, &actor.user_id, folder_id)
+        .await?
+        .is_some()
+    {
+        return Ok(folder);
+    }
+    Err(AppError::NotFound)
+}
+
+/// Fetch one folder row by id, ignoring ownership and trash state.
+async fn load_folder_row(db: &Db, folder_id: &str) -> AppResult<Option<FolderDto>> {
+    let row: Option<FolderRow> = sqlx::query_as("SELECT * FROM folders WHERE id = ?")
+        .bind(folder_id)
+        .fetch_optional(db.pool())
+        .await?;
+    Ok(row.map(FolderDto::from))
+}
+
+/// Fetch a file or a folder by id, for `GET /api/v1/nodes/{id}`. Files are
+/// tried first; a trashed item is `NotFound`. Granted nodes resolve
+/// for the grantee (FL-21), with grant capabilities and the unread
+/// comment count enriched on the returned item.
+pub async fn get_item(db: &Db, actor: &Actor, id: &str) -> AppResult<ListItem> {
+    if let Ok(mut file) = get_file_readable(db, actor, id).await {
+        if file.owner_id != actor.user_id && !actor.is_admin {
+            let role = grants::grant_role_for_file(db, &actor.user_id, id).await?;
+            if let Some(role) = role {
+                file.capabilities = Capabilities::for_granted_file(role);
+            }
+        }
+        let mut files = vec![file];
+        enrich_file_unread_counts(db, &actor.user_id, &mut files).await?;
+        return Ok(ListItem::File(Box::new(files.pop().expect("one item"))));
+    }
+    let mut folder = get_folder_readable(db, actor, id).await?;
+    if folder.owner_id != actor.user_id && !actor.is_admin {
+        let role = grants::grant_role_for_folder(db, &actor.user_id, id).await?;
+        if let Some(role) = role {
+            folder.capabilities = Capabilities::for_granted_folder(role);
+        }
     }
     Ok(ListItem::Folder(folder))
 }
@@ -647,6 +841,7 @@ pub async fn ensure_root_folder(db: &Db, owner_id: &str) -> AppResult<FolderDto>
         child_count: 0,
         size_bytes: 0,
         capabilities: Capabilities::for_folder(false, true),
+        is_favorite: false,
         is_deleted: false,
         deleted_at: None,
         created_at: now_ms,
@@ -666,19 +861,25 @@ pub async fn create_folder(
     validate_name(name)?;
     let parent = match parent_id {
         Some(id) => {
-            let folder = get_folder(db, actor, id).await?;
+            // A grantee with an editor grant on the parent may create
+            // folders inside it (FL-21); a viewer may not.
+            let folder = get_folder_readable(db, actor, id).await?;
             if folder.is_deleted {
                 return Err(AppError::NotFound);
             }
+            require_edit(db, actor, "folder", &folder.id, &folder.owner_id).await?;
             folder
         }
         None => ensure_root_folder(db, &actor.user_id).await?,
     };
+    // Sibling clash is scoped to the parent folder's owner: a grantee
+    // creating inside a shared folder collides with the owner's
+    // folders, not their own.
     let clash: Option<String> = sqlx::query_scalar(
         "SELECT id FROM folders WHERE parent_id = ? AND owner_id = ? AND name = ? AND is_deleted = 0",
     )
     .bind(&parent.id)
-    .bind(&actor.user_id)
+    .bind(&parent.owner_id)
     .bind(name)
     .fetch_optional(db.pool())
     .await?;
@@ -698,13 +899,17 @@ pub async fn create_folder(
     // own name.
     let (_, parent_path) = folder_snapshot(db, &parent.id).await?;
     let mut tx = db.pool().begin().await?;
+    // The new folder is owned by the parent folder's owner, not the
+    // caller: a grantee's folder inside a shared folder must appear
+    // in the grantor's listing (FL-21; same rule as uploads — the
+    // audit event actor stays the caller).
     sqlx::query(
         "INSERT INTO folders (id, parent_id, owner_id, name, version, is_deleted, created_at, updated_at) \
          VALUES (?, ?, ?, ?, 1, 0, ?, ?)",
     )
     .bind(&id)
     .bind(&parent.id)
-    .bind(&actor.user_id)
+    .bind(&parent.owner_id)
     .bind(name)
     .bind(now_ms)
     .bind(now_ms)
@@ -725,18 +930,90 @@ pub async fn create_folder(
     Ok(FolderDto {
         id,
         parent_id: Some(parent.id),
-        owner_id: actor.user_id.clone(),
+        owner_id: parent.owner_id,
         name: name.to_string(),
         kind: NODE_KIND_FOLDER.to_string(),
         version: 1,
         child_count: 0,
         size_bytes: 0,
         capabilities: Capabilities::for_folder(false, false),
+        is_favorite: false,
         is_deleted: false,
         deleted_at: None,
         created_at: now_ms,
         updated_at: now_ms,
     })
+}
+
+/// Resolve (creating as needed) the folder chain for an uploaded
+/// file's relative path (FL-35: folder upload via `webkitRelativePath`).
+/// `relative_path` is the path relative to the upload destination:
+/// `a/b/file.txt` creates `a`, then `a/b`, and returns `b`'s id for
+/// `finalize_upload`. The last segment is the FILE name and is dropped;
+/// the remaining segments are folder names. Returns the destination
+/// folder id (`None` only when the path has no folders AND no base
+/// folder was given — i.e. a root upload of a bare file).
+///
+/// The first segment is the picked folder's own name
+/// (`webkitRelativePath` includes it) and is kept as a real folder.
+/// Segments are validated by [`validate_name`] (empty / `.` / `..` /
+/// slash-containing names are rejected); a path deeper than
+/// [`FOLDER_UPLOAD_MAX_DEPTH`] folder segments is a 422
+/// (`upload.path_too_deep`). Existing live siblings are reused
+/// (lookup first, create only on miss) so re-uploading into the same
+/// tree never duplicates folders; a lost create race (409 from
+/// `create_folder`) re-reads the sibling instead of failing.
+pub async fn ensure_upload_path_folders(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    base_folder_id: Option<&str>,
+    relative_path: &str,
+) -> AppResult<Option<String>> {
+    let segments: Vec<&str> = relative_path.split('/').collect();
+    let folder_segments = &segments[..segments.len().saturating_sub(1)];
+    if folder_segments.is_empty() {
+        return Ok(base_folder_id.map(str::to_string));
+    }
+    if folder_segments.len() > FOLDER_UPLOAD_MAX_DEPTH as usize {
+        return Err(AppError::validation_failed("upload.path_too_deep"));
+    }
+    let mut parent = match base_folder_id {
+        Some(id) => get_folder_readable(db, actor, id).await?,
+        None => ensure_root_folder(db, &actor.user_id).await?,
+    };
+    for segment in folder_segments {
+        validate_name(segment)?;
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM folders WHERE parent_id = ? AND owner_id = ? AND name = ? AND is_deleted = 0",
+        )
+        .bind(&parent.id)
+        .bind(&parent.owner_id)
+        .bind(segment)
+        .fetch_optional(db.pool())
+        .await?;
+        let id = match existing {
+            Some(id) => id,
+            None => match create_folder(db, actor, meta, Some(&parent.id), segment).await {
+                Ok(folder) => folder.id,
+                Err(AppError::Conflict) => {
+                    // Lost a create race: the sibling now exists.
+                    sqlx::query_scalar(
+                        "SELECT id FROM folders WHERE parent_id = ? AND owner_id = ? AND name = ? AND is_deleted = 0",
+                    )
+                    .bind(&parent.id)
+                    .bind(&parent.owner_id)
+                    .bind(segment)
+                    .fetch_optional(db.pool())
+                    .await?
+                    .ok_or(AppError::Conflict)?
+                }
+                Err(err) => return Err(err),
+            },
+        };
+        parent = get_folder_readable(db, actor, &id).await?;
+    }
+    Ok(Some(parent.id))
 }
 
 /// Sort key for the files listing (`sort` query parameter, Phase 1
@@ -955,6 +1232,80 @@ pub async fn enrich_file_favorites(db: &Db, user_id: &str, files: &mut [FileDto]
     Ok(())
 }
 
+/// The ids of the caller's favorited folders among `folder_ids`, in one
+/// query (FL-44; mirrors [`favorite_ids`]).
+async fn favorite_folder_ids(
+    db: &Db,
+    user_id: &str,
+    folder_ids: &[String],
+) -> AppResult<std::collections::HashSet<String>> {
+    if folder_ids.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let mut builder = sqlx::QueryBuilder::new("SELECT folder_id FROM favorites WHERE user_id = ");
+    builder.push_bind(user_id);
+    builder.push(" AND folder_id IN (");
+    {
+        let mut separated = builder.separated(", ");
+        for id in folder_ids {
+            separated.push_bind(id);
+        }
+    }
+    builder.push(")");
+    let ids: Vec<String> = builder.build_query_scalar().fetch_all(db.pool()).await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Fill `is_favorite` on a batch of folder DTOs with one query (FL-44).
+/// Folders with no favorite row stay `false`.
+pub async fn enrich_folder_favorites(
+    db: &Db,
+    user_id: &str,
+    folders: &mut [FolderDto],
+) -> AppResult<()> {
+    if folders.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = folders.iter().map(|folder| folder.id.clone()).collect();
+    let fav = favorite_folder_ids(db, user_id, &ids).await?;
+    for folder in folders.iter_mut() {
+        folder.is_favorite = fav.contains(&folder.id);
+    }
+    Ok(())
+}
+
+/// The caller's favorited folders with their `favorited_at`, most
+/// recently favorited first (FL-44). Used by the favorites listing
+/// merge in [`super::favorites::list_favorites`]: folders surface on
+/// the first page only, ordered by when they were favorited (the
+/// favorites default sort). Trashed folders are excluded, like files.
+pub async fn list_favorite_folders(
+    db: &Db,
+    actor: &Actor,
+    limit: i64,
+) -> AppResult<Vec<(FolderDto, i64)>> {
+    let rows = sqlx::query(
+        "SELECT fo.id, fo.parent_id, fo.owner_id, fo.name, fo.version, \
+         fo.is_deleted, fo.deleted_at, fo.created_at, fo.updated_at, \
+         fav.created_at AS favorited_at \
+         FROM favorites fav JOIN folders fo ON fo.id = fav.folder_id \
+         WHERE fav.user_id = ? AND fav.folder_id IS NOT NULL \
+         AND fo.is_deleted = 0 \
+         ORDER BY fav.created_at DESC, fo.id DESC LIMIT ?",
+    )
+    .bind(&actor.user_id)
+    .bind(limit)
+    .fetch_all(db.pool())
+    .await?;
+    let mut out: Vec<(FolderDto, i64)> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let folder = FolderRow::from_row(row)?;
+        let favorited_at: i64 = row.try_get("favorited_at")?;
+        out.push((FolderDto::from(folder), favorited_at));
+    }
+    Ok(out)
+}
+
 /// Fill `child_count` / `size_bytes` on a batch of folder DTOs with the
 /// bulk aggregates from [`folder_aggregates`].
 pub async fn enrich_folder_aggregates(
@@ -977,12 +1328,128 @@ pub async fn enrich_folder_aggregates(
     Ok(())
 }
 
-/// Enrich one unified listing page: `is_favorite` on its files,
-/// `child_count` / `size_bytes` on its folders.
+/// Unread comment counts for a batch of files, in one grouped query
+/// (FL-10c "final look"): comments newer than the caller's read
+/// marker in `comment_read_state`. The semantics match
+/// `list_comments`' unread count — no deleted filter on comments,
+/// and a missing marker means every comment is unread. One query
+/// per page, never one per row.
+async fn unread_comment_counts(
+    db: &Db,
+    user_id: &str,
+    file_ids: &[String],
+) -> AppResult<HashMap<String, i64>> {
+    if file_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut builder = sqlx::QueryBuilder::new(
+        "SELECT c.file_id, COUNT(*) AS n FROM comments c \
+         LEFT JOIN comment_read_state r ON r.file_id = c.file_id AND r.user_id = ",
+    );
+    builder.push_bind(user_id);
+    builder.push(" WHERE c.file_id IN (");
+    {
+        let mut separated = builder.separated(", ");
+        for id in file_ids {
+            separated.push_bind(id);
+        }
+    }
+    builder.push(
+        ") AND (r.last_read_comment_at IS NULL OR c.created_at > r.last_read_comment_at) \
+         GROUP BY c.file_id",
+    );
+    let rows: Vec<(String, i64)> = builder.build_query_as().fetch_all(db.pool()).await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Fill `unread_comment_count` on a batch of file DTOs (FL-10c).
+pub async fn enrich_file_unread_counts(
+    db: &Db,
+    user_id: &str,
+    files: &mut [FileDto],
+) -> AppResult<()> {
+    let ids: Vec<String> = files.iter().map(|file| file.id.clone()).collect();
+    let counts = unread_comment_counts(db, user_id, &ids).await?;
+    for file in files.iter_mut() {
+        file.unread_comment_count = counts.get(&file.id).copied().unwrap_or(0);
+    }
+    Ok(())
+}
+
+/// Replace the owner capabilities on granted items with the grant
+/// capabilities (FL-21). `folder_roles` maps folder ids to the
+/// inherited role for files inside them (library views: every folder
+/// in a granted subtree); `default_role` is the inherited role for
+/// the whole page (folder listings: the role on the parent folder).
+/// Items the caller owns keep their owner capabilities; admin
+/// callers are untouched. A granted item with no resolvable role
+/// keeps its owner capabilities rather than failing the listing.
+/// `pub(crate)`: the favorites listing needs the same enrichment.
+pub(crate) async fn apply_grant_capabilities(
+    db: &Db,
+    actor: &Actor,
+    items: &mut [ListItem],
+    folder_roles: &HashMap<String, GrantRole>,
+    default_role: Option<GrantRole>,
+) -> AppResult<()> {
+    if actor.is_admin {
+        return Ok(());
+    }
+    let file_ids: Vec<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            ListItem::File(file) if file.owner_id != actor.user_id => Some(file.id.clone()),
+            _ => None,
+        })
+        .collect();
+    let folder_ids: Vec<String> = items
+        .iter()
+        .filter_map(|item| match item {
+            ListItem::Folder(folder) if folder.owner_id != actor.user_id => Some(folder.id.clone()),
+            _ => None,
+        })
+        .collect();
+    if file_ids.is_empty() && folder_ids.is_empty() {
+        return Ok(());
+    }
+    let direct = direct_grant_roles(db, &actor.user_id, &file_ids, &folder_ids).await?;
+    for item in items.iter_mut() {
+        match item {
+            ListItem::File(file) if file.owner_id != actor.user_id => {
+                let role = direct
+                    .files
+                    .get(&file.id)
+                    .copied()
+                    .or_else(|| folder_roles.get(&file.folder_id).copied())
+                    .or(default_role);
+                if let Some(role) = role {
+                    file.capabilities = Capabilities::for_granted_file(role);
+                }
+            }
+            ListItem::Folder(folder) if folder.owner_id != actor.user_id => {
+                let role = direct.folders.get(&folder.id).copied().or(default_role);
+                if let Some(role) = role {
+                    folder.capabilities = Capabilities::for_granted_folder(role);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Enrich one unified listing page: `is_favorite` and
+/// `unread_comment_count` on its files, `child_count` / `size_bytes`
+/// on its folders. `aggregates_owner_id` is the owner whose rows the
+/// folder aggregates are computed over — the listing owner's id for
+/// library views, the parent folder's owner for folder listings
+/// (FL-21: a grantee listing a shared folder sees the owner's
+/// children).
 pub async fn enrich_list_items(
     db: &Db,
     actor: &Actor,
     items: &mut [ListItem],
+    aggregates_owner_id: &str,
     trash: bool,
 ) -> AppResult<()> {
     let file_ids: Vec<String> = items
@@ -1000,11 +1467,17 @@ pub async fn enrich_list_items(
         })
         .collect();
     let fav = favorite_ids(db, &actor.user_id, &file_ids).await?;
-    let aggregates = folder_aggregates(db, &actor.user_id, &folder_ids, trash).await?;
+    let fav_folders = favorite_folder_ids(db, &actor.user_id, &folder_ids).await?;
+    let aggregates = folder_aggregates(db, aggregates_owner_id, &folder_ids, trash).await?;
+    let unread = unread_comment_counts(db, &actor.user_id, &file_ids).await?;
     for item in items.iter_mut() {
         match item {
-            ListItem::File(file) => file.is_favorite = fav.contains(&file.id),
+            ListItem::File(file) => {
+                file.is_favorite = fav.contains(&file.id);
+                file.unread_comment_count = unread.get(&file.id).copied().unwrap_or(0);
+            }
             ListItem::Folder(folder) => {
+                folder.is_favorite = fav_folders.contains(&folder.id);
                 if let Some((count, size)) = aggregates.get(&folder.id) {
                     folder.child_count = *count;
                     folder.size_bytes = *size;
@@ -1050,6 +1523,7 @@ impl FolderSizeRow {
                 child_count: 0,
                 size_bytes: agg_size,
                 capabilities: Capabilities::for_folder(is_deleted, is_root),
+                is_favorite: false,
                 is_deleted,
                 deleted_at: self.deleted_at,
                 created_at: self.created_at,
@@ -1076,6 +1550,9 @@ pub struct ListChildrenParams<'a> {
 /// grouped into one struct for the same reason.
 struct ChildrenFetch<'a> {
     parent_id: &'a str,
+    /// The row owner (the parent folder's owner — a grantee listing a
+    /// shared folder sees the owner's children, FL-21).
+    owner_id: &'a str,
     trash: bool,
     sort: NodeSortKey,
     order: SortOrder,
@@ -1088,7 +1565,7 @@ struct ChildrenFetch<'a> {
 /// recovered from the DTO itself by the caller.
 async fn fetch_folders(
     db: &Db,
-    actor: &Actor,
+    _actor: &Actor,
     fetch: &ChildrenFetch<'_>,
 ) -> AppResult<Vec<FolderDto>> {
     let sort = fetch.sort;
@@ -1108,7 +1585,7 @@ async fn fetch_folders(
         "is_deleted = 0"
     };
     let mut builder = sqlx::QueryBuilder::new("SELECT * FROM folders WHERE owner_id = ");
-    builder.push_bind(&actor.user_id);
+    builder.push_bind(fetch.owner_id);
     builder.push(" AND parent_id = ");
     builder.push_bind(fetch.parent_id);
     builder.push(" AND ");
@@ -1135,7 +1612,7 @@ async fn fetch_folders(
 /// Returns each DTO with its sort key (the subtree size).
 async fn fetch_folders_by_size(
     db: &Db,
-    actor: &Actor,
+    _actor: &Actor,
     fetch: &ChildrenFetch<'_>,
 ) -> AppResult<Vec<(FolderDto, i64)>> {
     let order = fetch.order;
@@ -1153,7 +1630,7 @@ async fn fetch_folders_by_size(
         "WITH RECURSIVE subtree(root_id, folder_id) AS ( \
          SELECT id, id FROM folders WHERE owner_id = ",
     );
-    builder.push_bind(&actor.user_id);
+    builder.push_bind(fetch.owner_id);
     builder.push(" AND parent_id = ");
     builder.push_bind(fetch.parent_id);
     builder.push(" AND ");
@@ -1162,7 +1639,7 @@ async fn fetch_folders_by_size(
         " UNION ALL SELECT s.root_id, f.id FROM folders f \
          JOIN subtree s ON f.parent_id = s.folder_id WHERE f.owner_id = ",
     );
-    builder.push_bind(&actor.user_id);
+    builder.push_bind(fetch.owner_id);
     builder.push(" AND f.");
     builder.push(folder_deleted);
     builder.push(
@@ -1172,14 +1649,14 @@ async fn fetch_folders_by_size(
          FROM folders f JOIN subtree s ON s.root_id = f.id \
          LEFT JOIN files fl ON fl.folder_id = s.folder_id AND fl.owner_id = ",
     );
-    builder.push_bind(&actor.user_id);
+    builder.push_bind(fetch.owner_id);
     builder.push(" AND ");
     builder.push(file_deleted);
     builder.push(
         " LEFT JOIN versions v ON v.id = fl.current_version_id \
          WHERE f.owner_id = ",
     );
-    builder.push_bind(&actor.user_id);
+    builder.push_bind(fetch.owner_id);
     builder.push(" AND f.parent_id = ");
     builder.push_bind(fetch.parent_id);
     builder.push(" AND f.");
@@ -1215,6 +1692,21 @@ async fn fetch_folders_by_size(
         .collect())
 }
 
+/// How [`fetch_files_in_scope`] scopes rows to a caller (FL-21).
+enum OwnerFilter<'a> {
+    /// One owner's rows (`f.owner_id = ?`) — folder listings, where
+    /// the parent folder's owner is the row owner.
+    One(&'a str),
+    /// The caller's own rows plus rows shared with them (library
+    /// views): owner = caller, or a direct file grant, or a folder
+    /// inside a granted subtree. Grants never apply to trash.
+    MineAndShared {
+        user_id: &'a str,
+        file_ids: &'a [String],
+        folder_ids: &'a [String],
+    },
+}
+
 struct FileScopeFetch<'a> {
     parent_id: Option<&'a str>,
     trash: bool,
@@ -1223,13 +1715,14 @@ struct FileScopeFetch<'a> {
     cursor: Option<&'a SortedCursor>,
     fetch: i64,
     category: Option<Category>,
+    owner_filter: OwnerFilter<'a>,
 }
 
 /// Fetch one page of files for [`list_children`] or [`list_all_files`],
 /// ordered by the sort key. A file with no current version sorts as size `0`.
 async fn fetch_files_in_scope(
     db: &Db,
-    actor: &Actor,
+    _actor: &Actor,
     query: &FileScopeFetch<'_>,
 ) -> AppResult<Vec<FileDto>> {
     let sort = query.sort;
@@ -1249,8 +1742,42 @@ async fn fetch_files_in_scope(
     builder.push(FILE_COLUMNS);
     builder.push(" ");
     builder.push(FILE_VERSION_JOIN);
-    builder.push(" WHERE f.owner_id = ");
-    builder.push_bind(&actor.user_id);
+    builder.push(" WHERE ");
+    match &query.owner_filter {
+        OwnerFilter::One(owner_id) => {
+            builder.push("f.owner_id = ");
+            builder.push_bind(*owner_id);
+        }
+        OwnerFilter::MineAndShared {
+            user_id,
+            file_ids,
+            folder_ids,
+        } => {
+            builder.push("(f.owner_id = ");
+            builder.push_bind(*user_id);
+            if !file_ids.is_empty() {
+                builder.push(" OR f.id IN (");
+                {
+                    let mut separated = builder.separated(", ");
+                    for id in file_ids.iter() {
+                        separated.push_bind(id);
+                    }
+                }
+                builder.push(")");
+            }
+            if !folder_ids.is_empty() {
+                builder.push(" OR f.folder_id IN (");
+                {
+                    let mut separated = builder.separated(", ");
+                    for id in folder_ids.iter() {
+                        separated.push_bind(id);
+                    }
+                }
+                builder.push(")");
+            }
+            builder.push(")");
+        }
+    }
     if let Some(parent_id) = query.parent_id {
         builder.push(" AND f.folder_id = ");
         builder.push_bind(parent_id);
@@ -1295,6 +1822,7 @@ async fn fetch_files(
             cursor: fetch.cursor,
             fetch: fetch.fetch,
             category,
+            owner_filter: OwnerFilter::One(fetch.owner_id),
         },
     )
     .await
@@ -1321,6 +1849,25 @@ pub async fn list_all_files(
         None => None,
     };
     let fetch_limit = i64::from(page_size) + PAGE_OVERFETCH_ROWS;
+    // Grant visibility (FL-21): direct file grants plus every folder
+    // inside a granted subtree. Trash views never show grants.
+    let (grant_file_ids, grant_folder_ids, subtree_roles) = if trash || actor.is_admin {
+        (Vec::new(), Vec::new(), HashMap::new())
+    } else {
+        let file_ids = grants::granted_file_ids(db, &actor.user_id).await?;
+        let subtree = granted_subtree_roles(db, &actor.user_id).await?;
+        let folder_ids: Vec<String> = subtree.keys().cloned().collect();
+        (file_ids, folder_ids, subtree)
+    };
+    let owner_filter = if trash {
+        OwnerFilter::One(&actor.user_id)
+    } else {
+        OwnerFilter::MineAndShared {
+            user_id: &actor.user_id,
+            file_ids: &grant_file_ids,
+            folder_ids: &grant_folder_ids,
+        }
+    };
     let mut files = fetch_files_in_scope(
         db,
         actor,
@@ -1332,6 +1879,7 @@ pub async fn list_all_files(
             cursor: cursor.as_ref(),
             fetch: fetch_limit,
             category,
+            owner_filter,
         },
     )
     .await?;
@@ -1358,7 +1906,8 @@ pub async fn list_all_files(
         .into_iter()
         .map(|file| ListItem::File(Box::new(file)))
         .collect();
-    enrich_list_items(db, actor, &mut items, trash).await?;
+    enrich_list_items(db, actor, &mut items, &actor.user_id, trash).await?;
+    apply_grant_capabilities(db, actor, &mut items, &subtree_roles, None).await?;
     Ok(Page {
         items,
         next_page_token,
@@ -1399,7 +1948,9 @@ pub async fn list_children(
     };
     let parent = match parent_id {
         Some(id) => {
-            let folder = get_folder(db, actor, id).await?;
+            // A grantee listing a shared folder sees the owner's
+            // children (FL-21); an unshared user gets `NotFound`.
+            let folder = get_folder_readable(db, actor, id).await?;
             if folder.is_deleted {
                 return Err(AppError::NotFound);
             }
@@ -1409,6 +1960,7 @@ pub async fn list_children(
     };
     let fetch = ChildrenFetch {
         parent_id: &parent.id,
+        owner_id: &parent.owner_id,
         trash,
         sort,
         order,
@@ -1482,7 +2034,15 @@ pub async fn list_children(
         None
     };
     let mut items: Vec<ListItem> = merged.into_iter().map(|(item, _)| item).collect();
-    enrich_list_items(db, actor, &mut items, trash).await?;
+    enrich_list_items(db, actor, &mut items, &parent.owner_id, trash).await?;
+    // A grantee's role on the parent folder is the inherited role for
+    // every child in the page (FL-21); the owner needs no lookup.
+    let inherited = if parent.owner_id != actor.user_id && !actor.is_admin {
+        grants::grant_role_for_folder(db, &actor.user_id, &parent.id).await?
+    } else {
+        None
+    };
+    apply_grant_capabilities(db, actor, &mut items, &HashMap::new(), inherited).await?;
     Ok(Page {
         items,
         next_page_token,
@@ -1514,16 +2074,27 @@ pub async fn rename_or_move_file(
     if let Some(name) = new_name {
         validate_name(name)?;
     }
-    let file = get_file(db, actor, file_id).await?;
+    let file = get_file_readable(db, actor, file_id).await?;
+    // An editor grant on the file may rename/move it (FL-21); a
+    // viewer may not.
+    require_edit(db, actor, "file", file_id, &file.owner_id).await?;
     if base_version != file.version {
         return Err(AppError::Conflict);
     }
     let target_name = new_name.unwrap_or(&file.name).to_string();
     let target_folder = match new_parent_id {
         Some(id) => {
-            let folder = get_folder(db, actor, id).await?;
+            let folder = get_folder_readable(db, actor, id).await?;
             if folder.is_deleted {
                 return Err(AppError::NotFound);
+            }
+            // A move needs edit rights on the destination too, and a
+            // node may never cross owners: folder listings are
+            // owner-scoped, so a file owned by A inside B's folder
+            // would vanish from both owners' listings.
+            require_edit(db, actor, "folder", &folder.id, &folder.owner_id).await?;
+            if folder.owner_id != file.owner_id {
+                return Err(AppError::validation_failed("file.cross_owner_move"));
             }
             folder.id
         }
@@ -1535,7 +2106,7 @@ pub async fn rename_or_move_file(
              AND is_deleted = 0 AND id <> ?",
         )
         .bind(&target_folder)
-        .bind(&actor.user_id)
+        .bind(&file.owner_id)
         .bind(&target_name)
         .bind(file_id)
         .fetch_optional(db.pool())
@@ -1600,7 +2171,7 @@ pub async fn rename_or_move_file(
         crate::audit::record(&mut tx, &event).await?;
     }
     tx.commit().await?;
-    get_file(db, actor, file_id).await
+    get_file_readable(db, actor, file_id).await
 }
 
 /// Rename and/or move a folder (FR-F1, FR-F5). `base_version` must equal
@@ -1621,10 +2192,11 @@ pub async fn rename_or_move_folder(
     if let Some(name) = new_name {
         validate_name(name)?;
     }
-    let folder = get_folder(db, actor, folder_id).await?;
+    let folder = get_folder_readable(db, actor, folder_id).await?;
     if folder.is_deleted {
         return Err(AppError::NotFound);
     }
+    require_edit(db, actor, "folder", folder_id, &folder.owner_id).await?;
     if folder.parent_id.is_none() {
         return Err(AppError::validation_failed("folder.cannot_move_root"));
     }
@@ -1634,9 +2206,15 @@ pub async fn rename_or_move_folder(
     let target_name = new_name.unwrap_or(&folder.name).to_string();
     let target_parent = match new_parent_id {
         Some(id) => {
-            let parent = get_folder(db, actor, id).await?;
+            let parent = get_folder_readable(db, actor, id).await?;
             if parent.is_deleted {
                 return Err(AppError::NotFound);
+            }
+            // Same rules as files: edit rights on the destination,
+            // and no cross-owner moves.
+            require_edit(db, actor, "folder", &parent.id, &parent.owner_id).await?;
+            if parent.owner_id != folder.owner_id {
+                return Err(AppError::validation_failed("folder.cross_owner_move"));
             }
             parent.id
         }
@@ -1652,7 +2230,7 @@ pub async fn rename_or_move_folder(
              AND is_deleted = 0 AND id <> ?",
         )
         .bind(&target_parent)
-        .bind(&actor.user_id)
+        .bind(&folder.owner_id)
         .bind(&target_name)
         .bind(folder_id)
         .fetch_optional(db.pool())
@@ -1719,7 +2297,7 @@ pub async fn rename_or_move_folder(
         crate::audit::record(&mut tx, &event).await?;
     }
     tx.commit().await?;
-    get_folder(db, actor, folder_id).await
+    get_folder_readable(db, actor, folder_id).await
 }
 
 /// One segment of a node's breadcrumb path (`GET /api/v1/nodes/{id}/path`,
@@ -1750,7 +2328,7 @@ pub async fn move_node(
 ) -> AppResult<ListItem> {
     let target_parent = match parent_id {
         Some(id) => {
-            let folder = get_folder(db, actor, id).await?;
+            let folder = get_folder_readable(db, actor, id).await?;
             if folder.is_deleted {
                 return Err(AppError::NotFound);
             }
@@ -1758,7 +2336,7 @@ pub async fn move_node(
         }
         None => ensure_root_folder(db, &actor.user_id).await?.id,
     };
-    if let Ok(file) = get_file(db, actor, id).await {
+    if let Ok(file) = get_file_readable(db, actor, id).await {
         if file.folder_id == target_parent {
             return Ok(ListItem::File(Box::new(file)));
         }
@@ -1774,7 +2352,7 @@ pub async fn move_node(
         .await?;
         return Ok(ListItem::File(Box::new(moved)));
     }
-    let folder = get_folder(db, actor, id).await?;
+    let folder = get_folder_readable(db, actor, id).await?;
     if folder.is_deleted {
         return Err(AppError::NotFound);
     }
@@ -1803,7 +2381,7 @@ pub async fn move_node(
 pub async fn node_path(db: &Db, actor: &Actor, id: &str) -> AppResult<Vec<PathSegment>> {
     let mut segments: Vec<PathSegment> = Vec::new();
     let mut current_parent: Option<String>;
-    if let Ok(file) = get_file(db, actor, id).await {
+    if let Ok(file) = get_file_readable(db, actor, id).await {
         current_parent = Some(file.folder_id.clone());
         segments.push(PathSegment {
             id: file.id,
@@ -1811,7 +2389,7 @@ pub async fn node_path(db: &Db, actor: &Actor, id: &str) -> AppResult<Vec<PathSe
             kind: NODE_KIND_FILE.to_string(),
         });
     } else {
-        let folder = get_folder(db, actor, id).await?;
+        let folder = get_folder_readable(db, actor, id).await?;
         if folder.is_deleted {
             return Err(AppError::NotFound);
         }
@@ -1828,7 +2406,13 @@ pub async fn node_path(db: &Db, actor: &Actor, id: &str) -> AppResult<Vec<PathSe
             return Err(AppError::Internal);
         }
         depth += 1;
-        let folder = get_folder(db, actor, &parent_id).await?;
+        // Ancestors are loaded on the raw row: a grantee's path runs
+        // through the owner's folders above the granted node, which
+        // the grantee has no grant on — but the node itself was
+        // already access-checked, and its breadcrumb is part of it.
+        let folder = load_folder_row(db, &parent_id)
+            .await?
+            .ok_or(AppError::Internal)?;
         current_parent = folder.parent_id.clone();
         segments.push(PathSegment {
             id: folder.id,
@@ -1864,8 +2448,12 @@ async fn is_descendant_of(db: &Db, candidate_id: &str, ancestor_id: &str) -> App
 }
 
 /// All folder ids in the subtree rooted at `folder_id`, including the
-/// root itself (recursive CTE).
-async fn subtree_folder_ids(pool: &SqlitePool, folder_id: &str) -> AppResult<Vec<String>> {
+/// root itself (recursive CTE). `pub(crate)`: grant resolution
+/// (`grants.rs`) needs the same subtree walk.
+pub(crate) async fn subtree_folder_ids(
+    pool: &SqlitePool,
+    folder_id: &str,
+) -> AppResult<Vec<String>> {
     let rows: Vec<(String,)> = sqlx::query_as(
         "WITH RECURSIVE subtree(id) AS ( \
              SELECT id FROM folders WHERE id = ? \
@@ -1889,7 +2477,9 @@ pub async fn trash_file(
     meta: &RequestMeta,
     file_id: &str,
 ) -> AppResult<FileDto> {
-    let file = get_file(db, actor, file_id).await?;
+    let file = get_file_readable(db, actor, file_id).await?;
+    // An editor grant on the file may trash it (FL-21).
+    require_edit(db, actor, "file", file_id, &file.owner_id).await?;
     let current_version_id = file.current_version_id.clone().ok_or(AppError::Conflict)?;
     let (blob_hash, size_bytes) = current_version_blob(db.pool(), &current_version_id).await?;
     let next_version = next_version_number(db.pool(), file_id).await?;
@@ -1908,18 +2498,19 @@ pub async fn trash_file(
     .bind(&marker_id)
     .bind(file_id)
     .bind(next_version)
-    .bind(&actor.user_id)
+    .bind(&file.owner_id)
     .bind(&blob_hash)
     .bind(size_bytes)
     .bind(&actor.user_id)
     .bind(now_ms)
     .execute(&mut *tx)
     .await?;
-    // The marker costs one refcount on the actor's own blob row (the
-    // file belongs to the actor — `get_file` enforces ownership).
+    // The marker costs one refcount on the file owner's blob row
+    // (versions and blobs are owner-scoped, not actor-scoped — a
+    // grantee trashing a shared file must not touch their own rows).
     sqlx::query("UPDATE blobs SET ref_count = ref_count + 1 WHERE hash = ? AND owner_id = ?")
         .bind(&blob_hash)
-        .bind(&actor.user_id)
+        .bind(&file.owner_id)
         .execute(&mut *tx)
         .await?;
     let changed = sqlx::query(
@@ -1946,9 +2537,104 @@ pub async fn trash_file(
     apply_meta(&mut event, meta);
     crate::audit::record(&mut tx, &event).await?;
     tx.commit().await?;
-    get_file_any_state(db.pool(), &actor.user_id, file_id)
-        .await?
-        .ok_or(AppError::NotFound)
+    get_file_any_state_readable(db, actor, file_id).await
+}
+
+/// Split a file name into stem + extension (extension = after the
+/// last `.`, unless the name starts with `.` or has no `.`).
+fn split_file_name(name: &str) -> (&str, Option<&str>) {
+    match name.rfind('.') {
+        Some(0) | None => (name, None),
+        Some(at) => (&name[..at], Some(&name[at + 1..])),
+    }
+}
+
+/// The name a trashed file restores under (FL-24): its own name when
+/// no live sibling has it, else `"name (restored)"` with numeric
+/// suffixing (`"name (restored 2)"`, ...), extension preserved
+/// (`report (restored).txt`). Checks live siblings only, in the
+/// file's own folder, scoped to the file's owner. Bounded by
+/// [`RESTORE_NAME_MAX_ATTEMPTS`]: when the namespace is exhausted
+/// (never in practice) the original name is returned unchanged and
+/// the caller must surface the clash as a 409.
+async fn restore_name_for_file(db: &Db, file: &FileDto) -> AppResult<(String, bool)> {
+    let clash: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM files WHERE folder_id = ? AND owner_id = ? AND name = ? \
+         AND is_deleted = 0 AND id <> ?",
+    )
+    .bind(&file.folder_id)
+    .bind(&file.owner_id)
+    .bind(&file.name)
+    .bind(&file.id)
+    .fetch_optional(db.pool())
+    .await?;
+    if clash.is_none() {
+        return Ok((file.name.clone(), false));
+    }
+    let (stem, extension) = split_file_name(&file.name);
+    for attempt in 1..=RESTORE_NAME_MAX_ATTEMPTS {
+        let candidate = match extension {
+            Some(extension) if attempt == 1 => format!("{stem} (restored).{extension}"),
+            Some(extension) => format!("{stem} (restored {attempt}).{extension}"),
+            None if attempt == 1 => format!("{stem} (restored)"),
+            None => format!("{stem} (restored {attempt})"),
+        };
+        let taken: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM files WHERE folder_id = ? AND owner_id = ? AND name = ? \
+             AND is_deleted = 0 AND id <> ?",
+        )
+        .bind(&file.folder_id)
+        .bind(&file.owner_id)
+        .bind(&candidate)
+        .bind(&file.id)
+        .fetch_optional(db.pool())
+        .await?;
+        if taken.is_none() {
+            return Ok((candidate, true));
+        }
+    }
+    Ok((file.name.clone(), false))
+}
+
+/// The name a trashed folder restores under (FL-24): same rule as
+/// files, but the suffix goes on the full name (folders have no
+/// extension split). Only the top folder is renamed — its children
+/// restore into their own restored parent, so they cannot collide.
+async fn restore_name_for_folder(db: &Db, folder: &FolderDto) -> AppResult<(String, bool)> {
+    let clash: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM folders WHERE parent_id = ? AND owner_id = ? AND name = ? \
+         AND is_deleted = 0 AND id <> ?",
+    )
+    .bind(&folder.parent_id)
+    .bind(&folder.owner_id)
+    .bind(&folder.name)
+    .bind(&folder.id)
+    .fetch_optional(db.pool())
+    .await?;
+    if clash.is_none() {
+        return Ok((folder.name.clone(), false));
+    }
+    for attempt in 1..=RESTORE_NAME_MAX_ATTEMPTS {
+        let candidate = if attempt == 1 {
+            format!("{} (restored)", folder.name)
+        } else {
+            format!("{} (restored {attempt})", folder.name)
+        };
+        let taken: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM folders WHERE parent_id = ? AND owner_id = ? AND name = ? \
+             AND is_deleted = 0 AND id <> ?",
+        )
+        .bind(&folder.parent_id)
+        .bind(&folder.owner_id)
+        .bind(&candidate)
+        .bind(&folder.id)
+        .fetch_optional(db.pool())
+        .await?;
+        if taken.is_none() {
+            return Ok((candidate, true));
+        }
+    }
+    Ok((folder.name.clone(), false))
 }
 
 /// Restore a trashed file (FR-F6). When the current version is a delete
@@ -1961,12 +2647,16 @@ pub async fn restore_file(
     meta: &RequestMeta,
     file_id: &str,
 ) -> AppResult<FileDto> {
-    let file = get_file_any_state(db.pool(), &actor.user_id, file_id)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let file = get_file_any_state_readable(db, actor, file_id).await?;
     if !file.is_deleted {
         return Err(AppError::Conflict);
     }
+    // An editor grant on the file may restore it (FL-21).
+    require_edit(db, actor, "file", file_id, &file.owner_id).await?;
+    // FL-24: a live sibling may have taken the name while this file
+    // was trashed — restore under a suffixed name instead of
+    // overwriting or failing.
+    let (restored_name, renamed) = restore_name_for_file(db, &file).await?;
     let now_ms = now_epoch_ms();
     let current_version_id = file.current_version_id.clone().ok_or(AppError::Conflict)?;
     let is_marker: i64 = sqlx::query_scalar("SELECT is_delete_marker FROM versions WHERE id = ?")
@@ -1999,7 +2689,7 @@ pub async fn restore_file(
         .bind(&version_id)
         .bind(file_id)
         .bind(next_version)
-        .bind(&actor.user_id)
+        .bind(&file.owner_id)
         .bind(&blob_hash)
         .bind(size_bytes)
         .bind(&actor.user_id)
@@ -2008,17 +2698,18 @@ pub async fn restore_file(
         .await?;
         sqlx::query("UPDATE blobs SET ref_count = ref_count + 1 WHERE hash = ? AND owner_id = ?")
             .bind(&blob_hash)
-            .bind(&actor.user_id)
+            .bind(&file.owner_id)
             .execute(&mut *tx)
             .await?;
         restored_version_id = Some(version_id);
     }
     let changed = match &restored_version_id {
         Some(version_id) => sqlx::query(
-            "UPDATE files SET is_deleted = 0, deleted_at = NULL, current_version_id = ?, \
+            "UPDATE files SET is_deleted = 0, deleted_at = NULL, name = ?, current_version_id = ?, \
                  metadata_version = metadata_version + 1, updated_at = ? \
                  WHERE id = ? AND current_version_id IS ?",
         )
+        .bind(&restored_name)
         .bind(version_id)
         .bind(now_ms)
         .bind(file_id)
@@ -2027,10 +2718,11 @@ pub async fn restore_file(
         .await?
         .rows_affected(),
         None => sqlx::query(
-            "UPDATE files SET is_deleted = 0, deleted_at = NULL, \
+            "UPDATE files SET is_deleted = 0, deleted_at = NULL, name = ?, \
                  metadata_version = metadata_version + 1, updated_at = ? \
                  WHERE id = ? AND is_deleted = 1",
         )
+        .bind(&restored_name)
         .bind(now_ms)
         .bind(file_id)
         .execute(&mut *tx)
@@ -2042,14 +2734,24 @@ pub async fn restore_file(
         return Err(AppError::Conflict);
     }
     let mut event =
-        ActivityEvent::file_action(&actor.user_id, "file.restored", file_id, &file.name);
+        ActivityEvent::file_action(&actor.user_id, "file.restored", file_id, &restored_name);
     event.file_name_snapshot = name_snapshot;
     event.file_path_snapshot = path_snapshot;
     event.version_id = restored_version_id;
+    // FL-24: record the rename in the event details when a collision
+    // forced one, so the frontend can tell the user why the name
+    // changed.
+    if renamed {
+        event.details = json!({
+            "restored_name": restored_name,
+            "original_name": file.name,
+            "name_collision": true,
+        });
+    }
     apply_meta(&mut event, meta);
     crate::audit::record(&mut tx, &event).await?;
     tx.commit().await?;
-    get_file(db, actor, file_id).await
+    get_file_readable(db, actor, file_id).await
 }
 
 /// Permanently delete a trashed file (FR-F6). Only allowed after the
@@ -2067,12 +2769,12 @@ pub async fn permanently_delete_file(
     file_id: &str,
     thumbnail_store: &ThumbnailStore,
 ) -> AppResult<()> {
-    let file = get_file_any_state(db.pool(), &actor.user_id, file_id)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let file = get_file_any_state_readable(db, actor, file_id).await?;
     if !file.is_deleted {
         return Err(AppError::validation_failed("file.not_trashed"));
     }
+    // An editor grant on the file may permanently delete it (FL-21).
+    require_edit(db, actor, "file", file_id, &file.owner_id).await?;
     let deleted_at = file.deleted_at.unwrap_or(0);
     if now_epoch_ms() - deleted_at < TRASH_RETENTION_MS {
         return Err(AppError::Conflict);
@@ -2116,10 +2818,9 @@ pub async fn trash_folder(
     meta: &RequestMeta,
     folder_id: &str,
 ) -> AppResult<FolderDto> {
-    let folder = get_folder(db, actor, folder_id).await?;
-    if folder.is_deleted {
-        return Err(AppError::Conflict);
-    }
+    let folder = get_folder_readable(db, actor, folder_id).await?;
+    // An editor grant on the folder may trash it (FL-21).
+    require_edit(db, actor, "folder", folder_id, &folder.owner_id).await?;
     if folder.parent_id.is_none() {
         return Err(AppError::validation_failed("folder.cannot_delete_root"));
     }
@@ -2163,7 +2864,7 @@ pub async fn trash_folder(
     apply_meta(&mut event, meta);
     crate::audit::record(&mut tx, &event).await?;
     tx.commit().await?;
-    get_folder(db, actor, folder_id).await
+    get_folder_any_state_readable(db, actor, folder_id).await
 }
 
 /// Restore a trashed folder and everything under it (FR-F6). The parent
@@ -2174,16 +2875,29 @@ pub async fn restore_folder(
     meta: &RequestMeta,
     folder_id: &str,
 ) -> AppResult<FolderDto> {
-    let folder = get_folder(db, actor, folder_id).await?;
+    let folder = get_folder_any_state_readable(db, actor, folder_id).await?;
     if !folder.is_deleted {
         return Err(AppError::Conflict);
     }
+    // An editor grant on the folder may restore it (FL-21).
+    require_edit(db, actor, "folder", folder_id, &folder.owner_id).await?;
     if let Some(parent_id) = &folder.parent_id {
-        let parent = get_folder(db, actor, parent_id).await?;
+        // The parent's deleted state is checked on the raw row: a
+        // grantee restoring a granted subfolder has no grant on the
+        // parent itself, and must not need one to see that the
+        // parent is live.
+        let parent = load_folder_row(db, parent_id)
+            .await?
+            .ok_or(AppError::NotFound)?;
         if parent.is_deleted {
             return Err(AppError::Conflict);
         }
     }
+    // FL-24: a live sibling may have taken the name while this folder
+    // was trashed — restore under a suffixed name. Only the top
+    // folder is renamed; its children restore into their own
+    // restored parent, so they cannot collide.
+    let (restored_name, renamed) = restore_name_for_folder(db, &folder).await?;
     let ids = subtree_folder_ids(db.pool(), folder_id).await?;
     let now_ms = now_epoch_ms();
     // Snapshot BEFORE opening the transaction (see `create_folder`):
@@ -2192,7 +2906,21 @@ pub async fn restore_folder(
     // nor the path.
     let (name_snapshot, path_snapshot) = folder_snapshot(db, folder_id).await?;
     let mut tx = db.pool().begin().await?;
+    // The top folder restores under its (possibly suffixed) name;
+    // descendants restore under their own names.
+    sqlx::query(
+        "UPDATE folders SET is_deleted = 0, deleted_at = NULL, name = ?, updated_at = ? \
+         WHERE id = ? AND is_deleted = 1",
+    )
+    .bind(&restored_name)
+    .bind(now_ms)
+    .bind(folder_id)
+    .execute(&mut *tx)
+    .await?;
     for id in &ids {
+        if id == folder_id {
+            continue;
+        }
         sqlx::query(
             "UPDATE folders SET is_deleted = 0, deleted_at = NULL, updated_at = ? \
              WHERE id = ? AND is_deleted = 1",
@@ -2237,16 +2965,25 @@ pub async fn restore_folder(
         builder.build().execute(&mut *tx).await?;
     }
     let mut event =
-        ActivityEvent::file_action(&actor.user_id, "folder.restored", folder_id, &folder.name);
+        ActivityEvent::file_action(&actor.user_id, "folder.restored", folder_id, &restored_name);
     event.target_type = Some("folder".to_string());
     event.target_id = Some(folder_id.to_string());
     event.file_id = None;
     event.file_name_snapshot = name_snapshot;
     event.file_path_snapshot = path_snapshot;
+    // FL-24: record the rename in the event details when a collision
+    // forced one.
+    if renamed {
+        event.details = json!({
+            "restored_name": restored_name,
+            "original_name": folder.name,
+            "name_collision": true,
+        });
+    }
     apply_meta(&mut event, meta);
     crate::audit::record(&mut tx, &event).await?;
     tx.commit().await?;
-    get_folder(db, actor, folder_id).await
+    get_folder_any_state_readable(db, actor, folder_id).await
 }
 
 /// Permanently delete a trashed folder and everything under it (FR-F6).
@@ -2262,10 +2999,12 @@ pub async fn permanently_delete_folder(
     folder_id: &str,
     thumbnail_store: &ThumbnailStore,
 ) -> AppResult<()> {
-    let folder = get_folder(db, actor, folder_id).await?;
+    let folder = get_folder_any_state_readable(db, actor, folder_id).await?;
     if !folder.is_deleted {
         return Err(AppError::validation_failed("file.not_trashed"));
     }
+    // An editor grant on the folder may permanently delete it (FL-21).
+    require_edit(db, actor, "folder", folder_id, &folder.owner_id).await?;
     if folder.parent_id.is_none() {
         return Err(AppError::validation_failed("folder.cannot_delete_root"));
     }
@@ -2323,6 +3062,249 @@ pub async fn permanently_delete_folder(
     Ok(())
 }
 
+/// One item's result in a bulk trash operation (FL-23).
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkTrashItemResult {
+    pub id: String,
+    /// `"file"`, `"folder"`, or `"unknown"` (the id names nothing).
+    pub kind: String,
+    /// `"ok"` or `"failed"`.
+    pub status: String,
+    /// `None` on success; a message key on failure (`"not_found"`,
+    /// `"conflict"`, `"forbidden"`, ...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The outcome of a bulk trash operation (FL-23): one result per
+/// requested id, in request order, plus totals.
+#[derive(Debug, Clone, Serialize)]
+pub struct BulkTrashOutcome {
+    pub results: Vec<BulkTrashItemResult>,
+    pub succeeded: usize,
+    pub failed: usize,
+}
+
+/// Resolve an id to its node kind for a bulk result, without an
+/// access check: the per-item service call decides access, and an
+/// unknown id is reported, never probed further.
+async fn bulk_node_kind(db: &Db, id: &str) -> AppResult<Option<&'static str>> {
+    if load_file_row(db, id).await?.is_some() {
+        return Ok(Some("file"));
+    }
+    if load_folder_row(db, id).await?.is_some() {
+        return Ok(Some("folder"));
+    }
+    Ok(None)
+}
+
+/// Restore a batch of trashed nodes (FL-23,
+/// `POST /api/v1/trash/restore`): each id goes through the
+/// single-item path (its own transaction, its own
+/// `file.restored` / `folder.restored` event), so one failure never
+/// rolls back the others. Unknown, unshared, live, or
+/// parent-trashed ids fail per-item with a reason. A folder id
+/// restores its whole subtree; a child id listed alongside its
+/// trashed parent fails (restore the parent first).
+pub async fn restore_trash_bulk(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    ids: &[String],
+) -> AppResult<BulkTrashOutcome> {
+    if ids.len() > TRASH_BULK_MAX_IDS {
+        return Err(AppError::validation_failed("trash.bulk_too_many_ids"));
+    }
+    let mut results = Vec::with_capacity(ids.len());
+    let mut succeeded = 0;
+    for id in ids {
+        let kind = bulk_node_kind(db, id).await?;
+        let outcome: AppResult<()> = match kind {
+            Some("file") => restore_file(db, actor, meta, id).await.map(|_| ()),
+            Some("folder") => restore_folder(db, actor, meta, id).await.map(|_| ()),
+            _ => Err(AppError::NotFound),
+        };
+        match outcome {
+            Ok(()) => {
+                succeeded += 1;
+                results.push(BulkTrashItemResult {
+                    id: id.clone(),
+                    kind: kind.unwrap_or("unknown").to_string(),
+                    status: "ok".to_string(),
+                    reason: None,
+                });
+            }
+            Err(err) => results.push(BulkTrashItemResult {
+                id: id.clone(),
+                kind: kind.unwrap_or("unknown").to_string(),
+                status: "failed".to_string(),
+                reason: Some(err.message_key().to_string()),
+            }),
+        }
+    }
+    let failed = results.len() - succeeded;
+    Ok(BulkTrashOutcome {
+        results,
+        succeeded,
+        failed,
+    })
+}
+
+/// Permanently delete a batch of trashed nodes (FL-23,
+/// `POST /api/v1/trash/delete`): same per-item, transactional
+/// shape as [`restore_trash_bulk`], through the single-item
+/// permanent-delete path (retention window still enforced per item
+/// — an item trashed yesterday fails with a conflict, never deletes
+/// early).
+pub async fn delete_trash_bulk(
+    db: &Db,
+    actor: &Actor,
+    meta: &RequestMeta,
+    thumbnail_store: &ThumbnailStore,
+    ids: &[String],
+) -> AppResult<BulkTrashOutcome> {
+    if ids.len() > TRASH_BULK_MAX_IDS {
+        return Err(AppError::validation_failed("trash.bulk_too_many_ids"));
+    }
+    let mut results = Vec::with_capacity(ids.len());
+    let mut succeeded = 0;
+    for id in ids {
+        let kind = bulk_node_kind(db, id).await?;
+        let outcome: AppResult<()> = match kind {
+            Some("file") => permanently_delete_file(db, actor, meta, id, thumbnail_store).await,
+            Some("folder") => permanently_delete_folder(db, actor, meta, id, thumbnail_store).await,
+            _ => Err(AppError::NotFound),
+        };
+        match outcome {
+            Ok(()) => {
+                succeeded += 1;
+                results.push(BulkTrashItemResult {
+                    id: id.clone(),
+                    kind: kind.unwrap_or("unknown").to_string(),
+                    status: "ok".to_string(),
+                    reason: None,
+                });
+            }
+            Err(err) => results.push(BulkTrashItemResult {
+                id: id.clone(),
+                kind: kind.unwrap_or("unknown").to_string(),
+                status: "failed".to_string(),
+                reason: Some(err.message_key().to_string()),
+            }),
+        }
+    }
+    let failed = results.len() - succeeded;
+    Ok(BulkTrashOutcome {
+        results,
+        succeeded,
+        failed,
+    })
+}
+
+/// Permanently delete trashed items past the retention window
+/// (FL-25 "final look"): files and top-most trashed folders whose
+/// `deleted_at` is older than [`TRASH_RETENTION_DAYS`]. Each item
+/// goes through the manual permanent-delete path (same retention
+/// check, same blob refcount decrement, same thumbnail cleanup), so
+/// a purge can never delete something the manual path would refuse.
+/// Runs as the item OWNER's actor per item, so the owner-scoped
+/// loaders work. Bounded by [`TRASH_PURGE_MAX_ITEMS_PER_RUN`] per
+/// run; the hourly maintenance sweep picks up the rest. Returns
+/// `(files_purged, folders_purged)`; the caller records one
+/// `system.trash_purged` summary event per run when either count is
+/// non-zero (plus the per-item `file.deleted` / `folder.deleted`
+/// permanent events the delete path already emits).
+pub async fn purge_expired_trash(
+    db: &Db,
+    meta: &RequestMeta,
+    thumbnail_store: &ThumbnailStore,
+) -> AppResult<(usize, usize)> {
+    let cutoff = now_epoch_ms() - TRASH_RETENTION_MS;
+    let cap = TRASH_PURGE_MAX_ITEMS_PER_RUN as i64;
+    let expired_files: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, owner_id FROM files WHERE is_deleted != 0 AND deleted_at IS NOT NULL \
+         AND deleted_at <= ? ORDER BY deleted_at ASC LIMIT ?",
+    )
+    .bind(cutoff)
+    .bind(cap)
+    .fetch_all(db.pool())
+    .await?;
+    let expired_folders: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, owner_id, parent_id FROM folders WHERE is_deleted != 0 \
+         AND deleted_at IS NOT NULL AND deleted_at <= ? ORDER BY deleted_at ASC LIMIT ?",
+    )
+    .bind(cutoff)
+    .bind(cap)
+    .fetch_all(db.pool())
+    .await?;
+    // Top-most trashed folders only: a folder whose parent is also
+    // trashed goes away with its parent's subtree purge.
+    let trashed_folder_ids: std::collections::HashSet<String> = expired_folders
+        .iter()
+        .map(|(id, _, _)| id.clone())
+        .collect();
+    let mut files_purged = 0;
+    let mut folders_purged = 0;
+    for (file_id, owner_id) in expired_files {
+        if files_purged + folders_purged >= TRASH_PURGE_MAX_ITEMS_PER_RUN {
+            break;
+        }
+        let owner_actor = Actor::new(&owner_id, false);
+        match permanently_delete_file(db, &owner_actor, meta, &file_id, thumbnail_store).await {
+            Ok(()) => files_purged += 1,
+            // Already gone via a parent folder's purge in this run.
+            Err(AppError::NotFound) => {}
+            Err(err) => {
+                tracing::warn!(file_id = %file_id, error = %err, "purge: file permanent delete failed, skipping");
+            }
+        }
+    }
+    for (folder_id, owner_id, parent_id) in expired_folders {
+        if files_purged + folders_purged >= TRASH_PURGE_MAX_ITEMS_PER_RUN {
+            break;
+        }
+        if let Some(parent_id) = &parent_id
+            && trashed_folder_ids.contains(parent_id.as_str())
+        {
+            continue;
+        }
+        let owner_actor = Actor::new(&owner_id, false);
+        match permanently_delete_folder(db, &owner_actor, meta, &folder_id, thumbnail_store).await {
+            Ok(()) => folders_purged += 1,
+            Err(AppError::NotFound) => {}
+            Err(err) => {
+                tracing::warn!(folder_id = %folder_id, error = %err, "purge: folder permanent delete failed, skipping");
+            }
+        }
+    }
+    if files_purged + folders_purged > 0 {
+        let mut tx = db.pool().begin().await?;
+        let event = crate::audit::ActivityEvent {
+            actor_id: None,
+            actor_kind: crate::audit::ActorKind::System,
+            actor_label: None,
+            actor_ip: meta.actor_ip.clone(),
+            user_agent: meta.user_agent.clone(),
+            action: "system.trash_purged".to_string(),
+            target_type: Some("trash".to_string()),
+            target_id: None,
+            file_id: None,
+            outcome: crate::audit::Outcome::Success,
+            file_name_snapshot: None,
+            file_path_snapshot: None,
+            version_id: None,
+            details: json!({
+                "files_purged": files_purged,
+                "folders_purged": folders_purged,
+            }),
+            correlation_id: meta.correlation_id.clone(),
+        };
+        crate::audit::record(&mut tx, &event).await?;
+        tx.commit().await?;
+    }
+    Ok((files_purged, folders_purged))
+}
+
 /// What a download needs: the blob address, its size, the stored
 /// detected MIME type (never the extension, FR-F9) and the ETag.
 #[derive(Debug, Clone)]
@@ -2358,7 +3340,8 @@ pub async fn load_download_variant(
     file_id: &str,
     variant: Option<&str>,
 ) -> AppResult<DownloadTarget> {
-    let file = get_file(db, actor, file_id).await?;
+    // A viewer grantee may download a shared file (FL-21).
+    let file = get_file_readable(db, actor, file_id).await?;
     let version_id = file.current_version_id.clone().ok_or(AppError::NotFound)?;
     let is_marker: i64 = sqlx::query_scalar("SELECT is_delete_marker FROM versions WHERE id = ?")
         .bind(&version_id)
@@ -2405,9 +3388,9 @@ pub struct FolderZipEntry {
 /// current versions only. Returns `(folder_name, entries)` with entries
 /// sorted by archive path, so the archive is deterministic.
 ///
-/// Access: the folder must belong to `actor` (another owner's id is
-/// `NotFound`, as everywhere else); every entry is that owner's live
-/// file in the subtree. Nothing live is skipped silently: trashed files
+/// Access: the folder must belong to `actor` or be shared with them
+/// (FL-21); every entry is the folder owner's live file in the
+/// subtree. Nothing live is skipped silently: trashed files
 /// (`is_deleted`) and files whose current version is a delete marker
 /// are not live content, so the query excludes them — a folder whose
 /// subtree holds no live file produces a valid empty archive.
@@ -2418,7 +3401,7 @@ pub async fn collect_folder_zip_entries(
     actor: &Actor,
     folder_id: &str,
 ) -> AppResult<(String, Vec<FolderZipEntry>)> {
-    let folder = get_folder(db, actor, folder_id).await?;
+    let folder = get_folder_readable(db, actor, folder_id).await?;
     if folder.is_deleted {
         return Err(AppError::NotFound);
     }
@@ -2426,10 +3409,12 @@ pub async fn collect_folder_zip_entries(
     // Folder names + parents for the whole subtree, in two bulk
     // queries. Both `IN (...)` lists hold one bound parameter per id —
     // no id is ever interpolated into the SQL text (same shape as the
-    // restore path's `IN` list).
+    // restore path's `IN` list). The owner filter is the folder's
+    // owner: a grantee downloading a shared folder gets the owner's
+    // files, not their own.
     let mut folder_builder =
         sqlx::QueryBuilder::new("SELECT id, parent_id, name FROM folders WHERE owner_id = ");
-    folder_builder.push_bind(&actor.user_id);
+    folder_builder.push_bind(&folder.owner_id);
     folder_builder.push(" AND id IN (");
     for (index, id) in ids.iter().enumerate() {
         if index > 0 {
@@ -2451,7 +3436,7 @@ pub async fn collect_folder_zip_entries(
          FROM files f JOIN versions v ON v.id = f.current_version_id \
          WHERE f.owner_id = ",
     );
-    file_builder.push_bind(&actor.user_id);
+    file_builder.push_bind(&folder.owner_id);
     file_builder.push(" AND f.is_deleted = 0 AND v.is_delete_marker = 0 AND f.folder_id IN (");
     for (index, id) in ids.iter().enumerate() {
         if index > 0 {
@@ -2479,6 +3464,102 @@ pub async fn collect_folder_zip_entries(
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((folder.name, entries))
+}
+
+/// Collect the entries for a multi-node ZIP download (FL-26
+/// "final look", `POST /api/v1/nodes/download-zip`): each selected
+/// file contributes one entry named by the file, each selected folder
+/// contributes its whole subtree (via
+/// [`collect_folder_zip_entries`]) with paths prefixed by the folder
+/// name. Entries are sorted by archive path, so the archive is
+/// deterministic.
+///
+/// Access: every id must name a live file or folder the caller owns
+/// or has a grant on — an unknown id, a trashed id, or an unshared
+/// id fails the WHOLE request with `NotFound` (no partial archive,
+/// no existence oracle). Archive paths are deduplicated with
+/// `" (2)"`, `" (3)"` suffixes (a file and a folder may share a
+/// name). The total size is capped by
+/// [`DOWNLOAD_ZIP_MAX_TOTAL_BYTES`]: the cap is checked before any
+/// blob is read, and exceeding it is a validation error
+/// (`download.zip_too_large`), not a truncated archive.
+pub async fn collect_download_zip_entries(
+    db: &Db,
+    actor: &Actor,
+    ids: &[String],
+) -> AppResult<Vec<FolderZipEntry>> {
+    if ids.len() > DOWNLOAD_ZIP_MAX_IDS {
+        return Err(AppError::validation_failed("download.zip_too_many_ids"));
+    }
+    let mut entries: Vec<FolderZipEntry> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for id in ids {
+        if let Ok(file) = get_file_readable(db, actor, id).await {
+            let version_id = file.current_version_id.clone().ok_or(AppError::NotFound)?;
+            let is_marker: i64 =
+                sqlx::query_scalar("SELECT is_delete_marker FROM versions WHERE id = ?")
+                    .bind(&version_id)
+                    .fetch_optional(db.pool())
+                    .await?
+                    .ok_or(AppError::NotFound)?;
+            if is_marker != 0 {
+                return Err(AppError::NotFound);
+            }
+            let (blob_hash, size_bytes) = current_version_blob(db.pool(), &version_id).await?;
+            total_bytes = total_bytes.saturating_add(u64::try_from(size_bytes).unwrap_or(0));
+            entries.push(FolderZipEntry {
+                path: file.name,
+                blob_hash,
+                size_bytes: u64::try_from(size_bytes).unwrap_or(0),
+            });
+        } else if let Ok((folder_name, mut folder_entries)) =
+            collect_folder_zip_entries(db, actor, id).await
+        {
+            for entry in folder_entries.drain(..) {
+                total_bytes = total_bytes.saturating_add(entry.size_bytes);
+                entries.push(FolderZipEntry {
+                    path: format!("{folder_name}/{}", entry.path),
+                    blob_hash: entry.blob_hash,
+                    size_bytes: entry.size_bytes,
+                });
+            }
+        } else {
+            return Err(AppError::NotFound);
+        }
+        if entries.len() > DOWNLOAD_ZIP_MAX_ENTRIES {
+            return Err(AppError::validation_failed("download.zip_too_many_entries"));
+        }
+        if total_bytes > DOWNLOAD_ZIP_MAX_TOTAL_BYTES {
+            return Err(AppError::validation_failed("download.zip_too_large"));
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    // Deduplicate archive paths: a file and a folder may share a
+    // name, and two folders may contain same-named files at the same
+    // relative path. The suffix goes on the final component's stem,
+    // extension preserved (same shape as the FL-24 restore suffix).
+    let mut seen: HashMap<String, u32> = HashMap::new();
+    for entry in entries.iter_mut() {
+        let count = seen.entry(entry.path.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            let (dir, base) = match entry.path.rfind('/') {
+                Some(at) => (&entry.path[..at], &entry.path[at + 1..]),
+                None => ("", entry.path.as_str()),
+            };
+            let (stem, extension) = split_file_name(base);
+            let renamed = match extension {
+                Some(extension) => format!("{stem} ({count}).{extension}"),
+                None => format!("{stem} ({count})"),
+            };
+            entry.path = if dir.is_empty() {
+                renamed
+            } else {
+                format!("{dir}/{renamed}")
+            };
+        }
+    }
+    Ok(entries)
 }
 
 /// Path of `folder_id` relative to `root_id`, as `/`-joined folder
@@ -2756,6 +3837,7 @@ pub async fn finalize_upload(
     staging_path: &Path,
     declared_size: u64,
     expected_sha256_hex: Option<&str>,
+    default_quota_bytes: u64,
 ) -> AppResult<CompletedUpload> {
     validate_name(name)?;
     let outcome = finalize_upload_inner(
@@ -2769,6 +3851,7 @@ pub async fn finalize_upload(
         staging_path,
         declared_size,
         expected_sha256_hex,
+        default_quota_bytes,
     )
     .await;
     // The staging file is owned by this function on every path.
@@ -2788,17 +3871,27 @@ async fn finalize_upload_inner(
     staging_path: &Path,
     declared_size: u64,
     expected_sha256_hex: Option<&str>,
+    default_quota_bytes: u64,
 ) -> AppResult<CompletedUpload> {
     let folder = match folder_id {
         Some(id) => {
-            let folder = get_folder(db, actor, id).await?;
+            // A grantee with an editor grant on the folder may upload
+            // into it (FL-21); a viewer may not.
+            let folder = get_folder_readable(db, actor, id).await?;
             if folder.is_deleted {
                 return Err(AppError::NotFound);
             }
+            require_edit(db, actor, "folder", &folder.id, &folder.owner_id).await?;
             folder
         }
         None => ensure_root_folder(db, &actor.user_id).await?,
     };
+    // The effective owner of everything this upload creates is the
+    // destination folder's owner, not the uploader (FL-21): a
+    // grantee's file inside a shared folder must appear in the
+    // grantor's listing, and dedup/quota are per-owner. The audit
+    // event actor and `created_by` stay the uploader.
+    let owner_id = folder.owner_id.clone();
     // No size cap is enforced here: the multipart route enforces
     // SMALL_UPLOAD_MAX_BYTES while streaming, and tus creation enforces
     // TUS_MAX_UPLOAD_BYTES — this function serves both paths.
@@ -2811,22 +3904,15 @@ async fn finalize_upload_inner(
     {
         return Err(AppError::validation_failed("upload.checksum_mismatch"));
     }
-    // Quota (FR-V4): every upload counts its full size against the
-    // uploader's quota. Dedup is per-user (FR-V2), so another user's
-    // identical bytes never make this upload free — and the blob is
-    // always written below, never skipped on a cross-user hit.
-    let quota: Option<Option<i64>> =
-        sqlx::query_scalar("SELECT quota_bytes FROM users WHERE id = ?")
-            .bind(&actor.user_id)
-            .fetch_optional(db.pool())
-            .await?;
-    if let Some(Some(quota_bytes)) = quota {
-        let quota_bytes = u64::try_from(quota_bytes).unwrap_or(0);
-        let used = current_usage_bytes(db, &actor.user_id).await?;
-        if used.saturating_add(counted) > quota_bytes {
-            return Err(AppError::PayloadTooLarge);
-        }
-    }
+    // Quota (FR-V4, FL-57): every upload counts its full size against
+    // the effective owner's quota — the stored per-user override, or
+    // the deployment default (never unlimited). Dedup is per-user
+    // (FR-V2), so another user's identical bytes never make this upload
+    // free — and the blob is always written below, never skipped on a
+    // cross-user hit. This is the finalisation-time enforcement with
+    // the actual size; tus creation enforces the same rule earlier
+    // with the declared size.
+    check_quota(db, &owner_id, counted, default_quota_bytes).await?;
     let file = tokio::fs::File::open(staging_path).await?;
     blobs.put(&blob_hash, Box::pin(file)).await?;
     // One transaction: blob refcount + file version + audit event. On a
@@ -2838,6 +3924,7 @@ async fn finalize_upload_inner(
         match finalize_transaction(
             db,
             actor,
+            &owner_id,
             meta,
             &folder,
             name,
@@ -2867,8 +3954,10 @@ async fn finalize_upload_inner(
     // of the staged file now, so the listing shows a detected MIME /
     // category immediately instead of waiting for the background jobs.
     // The jobs re-classify from the full bytes anyway, and a failure
-    // here is logged, never fatal to the upload.
-    classify_staged_file(db, actor, &completed.file_id, name, staging_path).await;
+    // here is logged, never fatal to the upload. Classification is
+    // owner-scoped, so it runs as the effective owner (FL-21).
+    let owner_actor = Actor::new(&owner_id, false);
+    classify_staged_file(db, &owner_actor, &completed.file_id, name, staging_path).await;
     // Background jobs, after the commit (cross-stream contract: enqueue
     // by kind string; Streams 4/6 own the handlers).
     let payload = json!({
@@ -2891,6 +3980,11 @@ async fn finalize_upload_inner(
 async fn finalize_transaction(
     db: &Db,
     actor: &Actor,
+    // The effective owner of the blob/file/version rows: the
+    // destination folder's owner (FL-21 — a grantee's upload is
+    // owned by the grantor). `created_by` and the audit event actor
+    // stay `actor`.
+    owner_id: &str,
     meta: &RequestMeta,
     folder: &FolderDto,
     name: &str,
@@ -2915,7 +4009,7 @@ async fn finalize_transaction(
          ON CONFLICT(owner_id, hash) DO UPDATE SET ref_count = ref_count + 1 \
          RETURNING ref_count",
     )
-    .bind(&actor.user_id)
+    .bind(owner_id)
     .bind(blob_hash)
     .bind(i64::try_from(size_bytes).unwrap_or(i64::MAX))
     .bind(sha256_hex)
@@ -2927,7 +4021,7 @@ async fn finalize_transaction(
         "SELECT id, current_version_id FROM files \
          WHERE owner_id = ? AND folder_id = ? AND name = ? AND is_deleted = 0 LIMIT 1",
     )
-    .bind(&actor.user_id)
+    .bind(owner_id)
     .bind(&folder.id)
     .bind(name)
     .fetch_optional(&mut *tx)
@@ -2944,7 +4038,7 @@ async fn finalize_transaction(
         )
         .bind(&file_id)
         .bind(&folder.id)
-        .bind(&actor.user_id)
+        .bind(owner_id)
         .bind(name)
         .bind(now_ms)
         .bind(now_ms)
@@ -2960,7 +4054,7 @@ async fn finalize_transaction(
     .bind(&version_id)
     .bind(&file_id)
     .bind(next_version)
-    .bind(&actor.user_id)
+    .bind(owner_id)
     .bind(blob_hash)
     .bind(i64::try_from(size_bytes).unwrap_or(i64::MAX))
     .bind(&actor.user_id)
@@ -3379,6 +4473,7 @@ mod tests {
             &first_path,
             data.len() as u64,
             None,
+            crate::config::DEFAULT_QUOTA_BYTES,
         )
         .await
         .expect("first upload");
@@ -3396,6 +4491,7 @@ mod tests {
             &second_path,
             data.len() as u64,
             None,
+            crate::config::DEFAULT_QUOTA_BYTES,
         )
         .await
         .expect("second upload");
@@ -3413,6 +4509,98 @@ mod tests {
             .expect("blob count");
         assert_eq!(blob_rows, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FL-57: an upload past the effective cap is rejected with
+    /// `storage.quota_exceeded` (413) and stores nothing. The stored
+    /// per-user override (10 bytes here) wins over the 100 GB default.
+    #[tokio::test]
+    async fn finalize_rejects_upload_past_the_quota() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        sqlx::query("UPDATE users SET quota_bytes = 10 WHERE id = ?")
+            .bind(TEST_USER_ID)
+            .execute(db.pool())
+            .await
+            .expect("set tiny quota");
+        let dir = std::env::temp_dir().join(format!("od-files-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let blobs = crate::storage::LocalBlobStore::new(dir.join("blobs"));
+        let jobs = JobQueue::new(db.clone());
+        let data = b"eleven bytes!";
+        assert_eq!(data.len(), 13);
+        let path = write_staging(&dir, data).await;
+        let err = finalize_upload(
+            &db,
+            &blobs,
+            &jobs,
+            &actor(),
+            &meta(),
+            None,
+            "big.txt",
+            &path,
+            data.len() as u64,
+            None,
+            crate::config::DEFAULT_QUOTA_BYTES,
+        )
+        .await
+        .expect_err("over-quota upload must fail");
+        assert!(matches!(err, AppError::QuotaExceeded));
+        assert_eq!(err.code(), "storage.quota_exceeded");
+        let files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM files")
+            .fetch_one(db.pool())
+            .await
+            .expect("file count");
+        assert_eq!(files, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FL-35: a relative path creates the folder chain and returns the
+    /// deepest folder; re-resolving the same path reuses the folders
+    /// (no duplicates); a bare filename resolves to the base folder;
+    /// `..` segments and over-deep paths are rejected.
+    #[tokio::test]
+    async fn upload_path_folders_create_and_reuse() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        let first =
+            ensure_upload_path_folders(&db, &actor(), &meta(), None, "picked/sub/deep/file.txt")
+                .await
+                .expect("path must resolve");
+        let deep_id = first.expect("deepest folder id");
+        let second =
+            ensure_upload_path_folders(&db, &actor(), &meta(), None, "picked/sub/deep/other.txt")
+                .await
+                .expect("re-resolve must work");
+        assert_eq!(second.as_deref(), Some(deep_id.as_str()));
+        let folders: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM folders WHERE owner_id = ? AND name IN ('picked', 'sub', 'deep')",
+        )
+        .bind(TEST_USER_ID)
+        .fetch_one(db.pool())
+        .await
+        .expect("folder count");
+        assert_eq!(folders, 3);
+        // Bare filename: no folders created, base (root) returned.
+        let base = ensure_upload_path_folders(&db, &actor(), &meta(), None, "file.txt")
+            .await
+            .expect("bare file must resolve");
+        assert!(base.is_none());
+        // Traversal segments are rejected.
+        assert!(matches!(
+            ensure_upload_path_folders(&db, &actor(), &meta(), None, "a/../b/file.txt").await,
+            Err(AppError::ValidationFailed { .. })
+        ));
+        // Over-deep paths are rejected.
+        let deep = (0..FOLDER_UPLOAD_MAX_DEPTH + 2)
+            .map(|n| format!("d{n}"))
+            .collect::<Vec<_>>()
+            .join("/")
+            + "/file.txt";
+        assert!(matches!(
+            ensure_upload_path_folders(&db, &actor(), &meta(), None, &deep).await,
+            Err(AppError::ValidationFailed { .. })
+        ));
     }
 
     /// Item 2.8 regression: an MP3 whose ID3v1 tag lives at
@@ -3442,6 +4630,7 @@ mod tests {
             &path,
             data.len() as u64,
             None,
+            crate::config::DEFAULT_QUOTA_BYTES,
         )
         .await
         .expect("upload");
@@ -3489,6 +4678,7 @@ mod tests {
                 &path,
                 data.len() as u64,
                 None,
+                crate::config::DEFAULT_QUOTA_BYTES,
             )
             .await
             .expect("upload")
@@ -3561,6 +4751,7 @@ mod tests {
             &first_path,
             data.len() as u64,
             None,
+            crate::config::DEFAULT_QUOTA_BYTES,
         )
         .await
         .expect("first upload");
@@ -3576,6 +4767,7 @@ mod tests {
             &second_path,
             data.len() as u64,
             None,
+            crate::config::DEFAULT_QUOTA_BYTES,
         )
         .await
         .expect("second upload");
@@ -3647,6 +4839,7 @@ mod tests {
             &first_path,
             b"version one".len() as u64,
             None,
+            crate::config::DEFAULT_QUOTA_BYTES,
         )
         .await
         .expect("v1");
@@ -3662,6 +4855,7 @@ mod tests {
             &second_path,
             b"version two!".len() as u64,
             None,
+            crate::config::DEFAULT_QUOTA_BYTES,
         )
         .await
         .expect("v2");
@@ -3770,7 +4964,9 @@ mod tests {
         let live_folder = Capabilities::for_folder(false, false);
         assert!(live_folder.can_download);
         assert!(live_folder.can_move);
-        assert!(!live_folder.can_favorite);
+        // FL-44: live non-root folders CAN be favorited; comments stay
+        // files-only.
+        assert!(live_folder.can_favorite);
         assert!(!live_folder.can_comment);
         let root = Capabilities::for_folder(false, true);
         assert!(root.can_download);
@@ -3778,8 +4974,367 @@ mod tests {
         assert!(!root.can_rename);
         assert!(!root.can_move);
         assert!(!root.can_delete);
+        assert!(!root.can_favorite);
         let trashed_folder = Capabilities::for_folder(true, false);
         assert!(trashed_folder.can_restore);
         assert!(!trashed_folder.can_download);
+    }
+
+    #[test]
+    fn granted_capabilities_split_viewer_and_editor() {
+        let viewer_file = Capabilities::for_granted_file(GrantRole::Viewer);
+        assert!(viewer_file.can_download);
+        assert!(viewer_file.can_favorite);
+        assert!(viewer_file.can_comment);
+        assert!(!viewer_file.can_rename);
+        assert!(!viewer_file.can_move);
+        assert!(!viewer_file.can_delete);
+        assert!(!viewer_file.can_share);
+        let editor_file = Capabilities::for_granted_file(GrantRole::Editor);
+        assert!(editor_file.can_download);
+        assert!(editor_file.can_rename);
+        assert!(editor_file.can_move);
+        assert!(editor_file.can_delete);
+        assert!(!editor_file.can_share);
+        let viewer_folder = Capabilities::for_granted_folder(GrantRole::Viewer);
+        assert!(viewer_folder.can_download);
+        // FL-44: a viewer may favorite a shared folder, mirroring files.
+        assert!(viewer_folder.can_favorite);
+        assert!(!viewer_folder.can_rename);
+        assert!(!viewer_folder.can_delete);
+        let editor_folder = Capabilities::for_granted_folder(GrantRole::Editor);
+        assert!(editor_folder.can_rename);
+        assert!(editor_folder.can_delete);
+        assert!(editor_folder.can_favorite);
+    }
+
+    /// Upload helper for the "final look" tests: one file, via the
+    /// real finalize path, into `folder_id` (or the root).
+    async fn upload_to(
+        db: &Db,
+        dir: &std::path::Path,
+        actor: &Actor,
+        folder_id: Option<&str>,
+        name: &str,
+        data: &[u8],
+    ) -> CompletedUpload {
+        let blobs = crate::storage::LocalBlobStore::new(dir.join("blobs"));
+        let jobs = JobQueue::new(db.clone());
+        let path = write_staging(dir, data).await;
+        finalize_upload(
+            db,
+            &blobs,
+            &jobs,
+            actor,
+            &meta(),
+            folder_id,
+            name,
+            &path,
+            data.len() as u64,
+            None,
+            crate::config::DEFAULT_QUOTA_BYTES,
+        )
+        .await
+        .expect("upload")
+    }
+
+    /// FL-24: restoring a file whose name was taken while it was
+    /// trashed restores it as `"name (restored)"` (extension
+    /// preserved) and records the rename in the event details.
+    #[tokio::test]
+    async fn restore_renames_file_on_name_collision() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        let dir = std::env::temp_dir().join(format!("od-files-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let first = upload_to(&db, &dir, &actor(), None, "report.txt", b"v1").await;
+        trash_file(&db, &actor(), &meta(), &first.file_id)
+            .await
+            .expect("trash first");
+        let _second = upload_to(&db, &dir, &actor(), None, "report.txt", b"v2").await;
+        let restored = restore_file(&db, &actor(), &meta(), &first.file_id)
+            .await
+            .expect("restore");
+        assert_eq!(restored.name, "report (restored).txt");
+        let details: String = sqlx::query_scalar(
+            "SELECT details FROM activity_events WHERE event_type = 'file.restored' AND file_id = ?",
+        )
+        .bind(&first.file_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("restored event");
+        let details: serde_json::Value = serde_json::from_str(&details).expect("details JSON");
+        assert_eq!(details["name_collision"], true);
+        assert_eq!(details["restored_name"], "report (restored).txt");
+        assert_eq!(details["original_name"], "report.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FL-24 (folders): same rule, suffix on the full name.
+    #[tokio::test]
+    async fn restore_renames_folder_on_name_collision() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        let first = create_folder(&db, &actor(), &meta(), None, "Docs")
+            .await
+            .expect("create folder");
+        trash_folder(&db, &actor(), &meta(), &first.id)
+            .await
+            .expect("trash folder");
+        let _second = create_folder(&db, &actor(), &meta(), None, "Docs")
+            .await
+            .expect("recreate folder");
+        let restored = restore_folder(&db, &actor(), &meta(), &first.id)
+            .await
+            .expect("restore");
+        assert_eq!(restored.name, "Docs (restored)");
+    }
+
+    /// FL-23: bulk restore reports per-item results; one failure
+    /// never rolls back the others.
+    #[tokio::test]
+    async fn bulk_trash_restore_reports_per_item_results() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        let dir = std::env::temp_dir().join(format!("od-files-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let first = upload_to(&db, &dir, &actor(), None, "a.txt", b"a").await;
+        let second = upload_to(&db, &dir, &actor(), None, "b.txt", b"b").await;
+        for file_id in [&first.file_id, &second.file_id] {
+            trash_file(&db, &actor(), &meta(), file_id)
+                .await
+                .expect("trash");
+        }
+        let outcome = restore_trash_bulk(
+            &db,
+            &actor(),
+            &meta(),
+            &[
+                first.file_id.clone(),
+                "missing-id".to_string(),
+                second.file_id.clone(),
+            ],
+        )
+        .await
+        .expect("bulk restore");
+        assert_eq!(outcome.succeeded, 2);
+        assert_eq!(outcome.failed, 1);
+        assert_eq!(outcome.results[1].status, "failed");
+        assert_eq!(outcome.results[1].reason.as_deref(), Some("not_found"));
+        assert_eq!(outcome.results[1].kind, "unknown");
+        let restored = get_file(&db, &actor(), &first.file_id)
+            .await
+            .expect("restored file is live");
+        assert!(!restored.is_deleted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FL-25: the purge removes only trashed items past the
+    /// retention window and records the summary event.
+    #[tokio::test]
+    async fn purge_expired_trash_removes_only_expired_items() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        let dir = std::env::temp_dir().join(format!("od-files-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let old_file = upload_to(&db, &dir, &actor(), None, "old.txt", b"old").await;
+        let fresh_file = upload_to(&db, &dir, &actor(), None, "fresh.txt", b"fresh").await;
+        for file_id in [&old_file.file_id, &fresh_file.file_id] {
+            trash_file(&db, &actor(), &meta(), file_id)
+                .await
+                .expect("trash");
+        }
+        let old = now_epoch_ms() - TRASH_RETENTION_MS - SECS_PER_DAY as i64 * MILLIS_PER_SECOND;
+        sqlx::query("UPDATE files SET deleted_at = ? WHERE id = ?")
+            .bind(old)
+            .bind(&old_file.file_id)
+            .execute(db.pool())
+            .await
+            .expect("fake trash age");
+        let store =
+            ThumbnailStore::new(std::env::temp_dir().join(format!("od-thumbs-test-{}", Id::new())));
+        let (files_purged, folders_purged) = purge_expired_trash(&db, &meta(), &store)
+            .await
+            .expect("purge");
+        assert_eq!((files_purged, folders_purged), (1, 0));
+        assert!(
+            get_file_any_state(db.pool(), TEST_USER_ID, &old_file.file_id)
+                .await
+                .expect("load old")
+                .is_none(),
+            "expired file must be gone"
+        );
+        let fresh = get_file_any_state(db.pool(), TEST_USER_ID, &fresh_file.file_id)
+            .await
+            .expect("load fresh")
+            .expect("fresh file row");
+        assert!(fresh.is_deleted, "fresh trash must survive the purge");
+        let summary: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_events WHERE event_type = 'system.trash_purged'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("summary event count");
+        assert_eq!(summary, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FL-26: the multi-node ZIP collects files plus folder subtrees
+    /// with deterministic archive paths, and fails the whole request
+    /// on an unknown id.
+    #[tokio::test]
+    async fn download_zip_collects_files_and_folder_subtrees() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        let dir = std::env::temp_dir().join(format!("od-files-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let top = upload_to(&db, &dir, &actor(), None, "a.txt", b"aaa").await;
+        let sub = create_folder(&db, &actor(), &meta(), None, "Sub")
+            .await
+            .expect("create folder");
+        let _inner = upload_to(&db, &dir, &actor(), Some(&sub.id), "b.txt", b"bb").await;
+        let entries =
+            collect_download_zip_entries(&db, &actor(), &[top.file_id.clone(), sub.id.clone()])
+                .await
+                .expect("collect");
+        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, vec!["Sub/b.txt", "a.txt"]);
+        let total: u64 = entries.iter().map(|entry| entry.size_bytes).sum();
+        assert_eq!(total, 5);
+        assert!(
+            collect_download_zip_entries(&db, &actor(), &["missing-id".to_string()])
+                .await
+                .is_err(),
+            "an unknown id must fail the whole request"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FL-20/FL-21: a viewer grantee listing a shared folder sees
+    /// the owner's children with viewer capabilities, and cannot
+    /// trash (a viewer may not edit); an editor grantee can.
+    #[tokio::test]
+    async fn grantee_listing_and_edit_rules_follow_the_grant_role() {
+        use crate::services::grants::{CreateGrantRequest, create_grant};
+        let db = test_db().await;
+        seed_user(&db).await;
+        seed_user_with_id(&db, TEST_USER_2_ID, TEST_USER_2_EMAIL).await;
+        let dir = std::env::temp_dir().join(format!("od-files-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let folder = create_folder(&db, &actor(), &meta(), None, "Shared")
+            .await
+            .expect("create folder");
+        let uploaded = upload_to(&db, &dir, &actor(), Some(&folder.id), "note.txt", b"n").await;
+        let grantee = actor_for(TEST_USER_2_ID);
+        create_grant(
+            &db,
+            &actor(),
+            &meta(),
+            &folder.id,
+            &CreateGrantRequest {
+                grantee_user_id: TEST_USER_2_ID.to_string(),
+                role: "viewer".to_string(),
+            },
+        )
+        .await
+        .expect("grant viewer");
+        let page = list_children(
+            &db,
+            &grantee,
+            ListChildrenParams {
+                parent_id: Some(&folder.id),
+                category: None,
+                trash: false,
+                page_size: 10,
+                sort: NodeSortKey::CreatedAt,
+                order: SortOrder::Desc,
+                cursor: None,
+            },
+        )
+        .await
+        .expect("grantee listing");
+        assert_eq!(page.items.len(), 1);
+        match &page.items[0] {
+            ListItem::File(file) => {
+                assert_eq!(file.id, uploaded.file_id);
+                assert!(file.capabilities.can_download);
+                assert!(!file.capabilities.can_rename);
+                assert!(!file.capabilities.can_share);
+            }
+            ListItem::Folder(_) => panic!("expected the file"),
+        }
+        assert!(
+            trash_file(&db, &grantee, &meta(), &uploaded.file_id)
+                .await
+                .is_err(),
+            "a viewer must not trash a shared file"
+        );
+        // Upgrade the grant to editor: the same grantee can now trash.
+        create_grant(
+            &db,
+            &actor(),
+            &meta(),
+            &folder.id,
+            &CreateGrantRequest {
+                grantee_user_id: TEST_USER_2_ID.to_string(),
+                role: "editor".to_string(),
+            },
+        )
+        .await
+        .expect("grant editor");
+        trash_file(&db, &grantee, &meta(), &uploaded.file_id)
+            .await
+            .expect("editor may trash");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FL-10c: the unread count counts comments newer than the
+    /// caller's read marker, in one grouped query for the page.
+    #[tokio::test]
+    async fn unread_comment_count_uses_the_read_marker() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        let dir = std::env::temp_dir().join(format!("od-files-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let uploaded = upload_to(&db, &dir, &actor(), None, "doc.txt", b"d").await;
+        for (id, created_at) in [("c1", 1_000_i64), ("c2", 2_000_i64)] {
+            sqlx::query(
+                "INSERT INTO comments (id, file_id, author_id, body, created_at, updated_at) \
+                 VALUES (?, ?, ?, 'hello', ?, ?)",
+            )
+            .bind(id)
+            .bind(&uploaded.file_id)
+            .bind(TEST_USER_ID)
+            .bind(created_at)
+            .bind(created_at)
+            .execute(db.pool())
+            .await
+            .expect("seed comment");
+        }
+        let mut files = vec![
+            get_file(&db, &actor(), &uploaded.file_id)
+                .await
+                .expect("file"),
+        ];
+        enrich_file_unread_counts(&db, TEST_USER_ID, &mut files)
+            .await
+            .expect("enrich");
+        assert_eq!(files[0].unread_comment_count, 2);
+        sqlx::query(
+            "INSERT INTO comment_read_state (file_id, user_id, last_read_comment_at, last_read_comment_id) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(&uploaded.file_id)
+        .bind(TEST_USER_ID)
+        .bind(1_000_i64)
+        .bind("c1")
+        .execute(db.pool())
+        .await
+        .expect("seed read marker");
+        enrich_file_unread_counts(&db, TEST_USER_ID, &mut files)
+            .await
+            .expect("enrich again");
+        assert_eq!(files[0].unread_comment_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

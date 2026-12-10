@@ -10,8 +10,10 @@
 //! pages render without the shell.
 
 mod api;
+mod click_outside;
 mod components;
 mod constants;
+mod dom;
 mod format;
 mod i18n;
 mod pages;
@@ -34,7 +36,9 @@ use crate::i18n::{provide_locale, tr, use_locale};
 use crate::theme::{provide_theme, use_theme};
 use pages::activity_page::ActivityPage;
 use pages::auth::{LoginPage, RegisterPage};
-use pages::files::{FavoritesPage, FilesPage, FolderPage, RecentPage, TrashPage};
+use pages::files::{
+    DocumentsPage, FavoritesPage, FilesPage, FolderPage, RecentPage, SharedPage, TrashPage,
+};
 use pages::images::ImagesPage;
 use pages::music::MusicPage;
 use pages::settings::SettingsPage;
@@ -107,6 +111,8 @@ fn App() -> impl IntoView {
                     <Route path=path!("files") view=FilesPage />
                     <Route path=path!("folders/:id") view=FolderPage />
                     <Route path=path!("recent") view=RecentPage />
+                    <Route path=path!("shared-with-me") view=SharedPage />
+                    <Route path=path!("documents") view=DocumentsPage />
                     <Route path=path!("shares") view=SharesPage />
                     <Route path=path!("trash") view=TrashPage />
                     <Route path=path!("favorites") view=FavoritesPage />

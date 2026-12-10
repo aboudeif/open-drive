@@ -169,6 +169,97 @@ pub fn t(key: &str, locale: Locale) -> String {
             "activity.file.unfavorited" => {
                 Some("{actor} removed {file} from favorites".to_string())
             }
+            "activity.folder.favorited" => Some("{actor} added {file} to favorites".to_string()),
+            "activity.folder.unfavorited" => {
+                Some("{actor} removed {file} from favorites".to_string())
+            }
+            "nav.shared_with_me" => Some("Shared with me".to_string()),
+            "files.shared_subtitle" => {
+                Some("Files and folders others shared with you.".to_string())
+            }
+            "nav.documents" => Some("Documents".to_string()),
+            "files.documents_subtitle" => Some("Documents across your drive.".to_string()),
+            "shares.my_links" => Some("My share links".to_string()),
+            "common.back" => Some("Back".to_string()),
+            "files.upload_folder" => Some("Upload folder".to_string()),
+            "search.shortcut_ctrl_k" => Some("Ctrl K".to_string()),
+            "format.mp4" => Some("MP4".to_string()),
+            "format.webm" => Some("WebM".to_string()),
+            "format.jpeg" => Some("JPEG".to_string()),
+            "format.png" => Some("PNG".to_string()),
+            "format.webp" => Some("WebP".to_string()),
+            "format.gif" => Some("GIF".to_string()),
+            "format.mp3" => Some("MP3".to_string()),
+            "format.wav" => Some("WAV".to_string()),
+            "format.flac" => Some("FLAC".to_string()),
+            "notifications.share_granted" => {
+                Some("Someone shared {file} with you".to_string())
+            }
+            "files.restore_title" => Some("Restore from trash".to_string()),
+            "files.restore_confirm" => Some(
+                "The selected items will be restored to their original location.".to_string(),
+            ),
+            "files.bulk_delete_partial" => {
+                Some("{succeeded} deleted, {failed} could not be deleted.".to_string())
+            }
+            "files.bulk_restore_partial" => {
+                Some("{succeeded} restored, {failed} could not be restored.".to_string())
+            }
+            "preview.unavailable" => Some(
+                "Preview not available for this file type — download it instead.".to_string(),
+            ),
+            "preview.truncated" => {
+                Some("Preview truncated — showing the first part of the file.".to_string())
+            }
+            "error.storage_quota_exceeded" => Some(
+                "Storage is full — this upload would exceed your storage cap.".to_string(),
+            ),
+            "error.invalid_quota" => {
+                Some("Enter a storage cap greater than 0 GB.".to_string())
+            }
+            "error.quota_not_editable" => Some(
+                "The storage cap is set by your administrator/deployment and cannot be changed here."
+                    .to_string(),
+            ),
+            "error.unknown_grantee" => Some("Enter a user ID to share with.".to_string()),
+            "settings.quota_cap" => Some("Storage cap (GB)".to_string()),
+            "settings.quota_apply" => Some("Apply".to_string()),
+            "settings.quota_reset_default" => Some("Reset to default".to_string()),
+            "settings.quota_remaining" => Some("{remaining} remaining of {total}".to_string()),
+            "settings.quota_not_editable" => Some(
+                "The storage cap is set by your administrator/deployment and cannot be changed here."
+                    .to_string(),
+            ),
+            "settings.quota_uses_default" => {
+                Some("No override set — using the deployment default.".to_string())
+            }
+            "settings.notifications" => Some("Notifications".to_string()),
+            "settings.notifications_hint" => {
+                Some("Choose which events send you a notification.".to_string())
+            }
+            "notifications.kind_comment_reply" => Some("Replies to your comments".to_string()),
+            "notifications.kind_comment_mention" => {
+                Some("Mentions of you in comments".to_string())
+            }
+            "notifications.kind_comment_top_level" => Some("New top-level comments".to_string()),
+            "notifications.kind_share_granted" => Some("Files shared with you".to_string()),
+            "music.unknown_album" => Some("Unknown album".to_string()),
+            "music.unknown_artist" => Some("Unknown artist".to_string()),
+            "music.albums" => Some("Albums".to_string()),
+            "music.artists" => Some("Artists".to_string()),
+            "share.grants_title" => Some("Shared with specific people".to_string()),
+            "share.grant_user_id" => Some("User ID".to_string()),
+            "share.grant_user_id_hint" => Some(
+                "Enter the user's ID (not their email — email lookup is not available yet.)"
+                    .to_string(),
+            ),
+            "share.grant_create" => Some("Share".to_string()),
+            "share.grant_created" => Some("Shared.".to_string()),
+            "upload.remaining_space" => Some("{remaining} remaining of {total}".to_string()),
+            "upload.swipe_hint" => {
+                Some("Swipe left or right to cancel or dismiss".to_string())
+            }
+            "storage.used_only" => Some("{used} used".to_string()),
             "error.request_id" => Some("Request ID: {id}".to_string()),
             _ => None,
         })

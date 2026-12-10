@@ -95,9 +95,19 @@ pub const TUS_COMPLETION_POLL_INTERVAL_MS: u64 = 500;
 /// Maximum completion polls before giving up waiting for promotion.
 pub const TUS_COMPLETION_POLL_ATTEMPTS: u32 = 20;
 
-/// Thumbnail width/height in pixels for the grid view (MIRROR of core
-/// `THUMBNAIL_GRID_PX`, doc 02 FR-D4).
-pub const THUMBNAIL_GRID_PX: u32 = 256;
+/// Thumbnail width/height in pixels for grid/gallery tiles (FL-07:
+/// 512 px — the mockups' tiles render larger than 256 px, and 256 px
+/// thumbnails looked blurry). MIRROR of core `THUMBNAIL_SIZES_PX`'s
+/// 512 entry (doc 02 FR-D4); the 256 px variant is
+/// [`THUMBNAIL_REFERENCE_PX`].
+pub const THUMBNAIL_GRID_PX: u32 = 512;
+
+/// Thumbnail width/height in pixels the server's DTO reference
+/// carries (`files/{id}/thumbnail?size=256`, core
+/// `THUMBNAIL_GRID_PX`). Also the size for rendered boxes provably
+/// ≤ 256 px (track thumbs, persistent-player art). The grid size is
+/// [`THUMBNAIL_GRID_PX`] (512 px, FL-07).
+pub const THUMBNAIL_REFERENCE_PX: u32 = 256;
 
 /// Thumbnail width/height in pixels for the lightbox view (MIRROR of core
 /// `THUMBNAIL_LIGHTBOX_PX`, doc 02 FR-D4). The lightbox image is a
@@ -107,6 +117,50 @@ pub const THUMBNAIL_LIGHTBOX_PX: u32 = 1280;
 /// Minimum horizontal swipe distance in pixels that moves the lightbox
 /// to the previous/next image (doc 02 FR-D3).
 pub const LIGHTBOX_SWIPE_THRESHOLD_PX: i32 = 50;
+
+/// Minimum horizontal swipe distance in pixels that cancels (or
+/// dismisses, when finished) an upload row (FL-53: swipe-to-cancel,
+/// like on mobile). Same scale as the lightbox swipe threshold.
+pub const UPLOAD_SWIPE_CANCEL_THRESHOLD_PX: i32 = 50;
+
+/// How long the `?select=` highlight ring stays on its target
+/// (FL-03) before clearing itself; any user interaction clears it
+/// sooner via `clear_select_highlight`.
+pub const SELECT_HIGHLIGHT_MS: u64 = 2_500;
+
+/// Maximum bytes of a text preview rendered inline (FL-04). Larger
+/// text files show the start of the file up to this cap with a
+/// truncation note, never the whole file in the DOM.
+pub const PREVIEW_MAX_BYTES: usize = 65_536;
+
+/// Video frame-capture time for client-side session posters (FL-06):
+/// capture at 1 second into the video (or 10% of the duration when
+/// that is earlier — see [`VIDEO_POSTER_CAPTURE_FRACTION`]). Never
+/// t = 0: the first frame is often black.
+pub const VIDEO_POSTER_CAPTURE_TIME_SECS: f64 = 1.0;
+
+/// Video frame-capture fraction for client-side session posters
+/// (FL-06): capture at 10% of the duration when that is earlier than
+/// [`VIDEO_POSTER_CAPTURE_TIME_SECS`].
+pub const VIDEO_POSTER_CAPTURE_FRACTION: f64 = 0.10;
+
+/// JPEG quality of a client-side session poster (FL-06): the
+/// captured frame is a stand-in preview, not an archival image, so
+/// 0.7 keeps the data URL small.
+pub const VIDEO_POSTER_JPEG_QUALITY: f64 = 0.7;
+
+/// Maximum entries in the header Recent menu (FL-50): the 20 most
+/// recently modified items, most recent first.
+pub const RECENT_MENU_MAX_ITEMS: usize = 20;
+
+/// Minimum height in pixels for the "4K" resolution class (FL-38).
+pub const RESOLUTION_4K_MIN_HEIGHT: u32 = 2160;
+
+/// Minimum height in pixels for the "FHD" resolution class (FL-38).
+pub const RESOLUTION_FHD_MIN_HEIGHT: u32 = 1080;
+
+/// Minimum height in pixels for the "HD" resolution class (FL-38).
+pub const RESOLUTION_HD_MIN_HEIGHT: u32 = 720;
 
 /// JPEG quality slider minimum (MIRROR of core `JPEG_QUALITY_MIN`,
 /// doc 02 FR-C6).

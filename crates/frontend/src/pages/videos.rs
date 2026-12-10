@@ -7,10 +7,12 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
 use crate::api::{ApiError, FileItem, list_files_all};
+use crate::click_outside::use_click_outside;
 use crate::components::icons::Icon;
 use crate::components::nav::use_storage_refresh;
 use crate::components::upload_zone::{enqueue_files_to_store, use_uploads};
 use crate::components::video_player::VideoPlayer;
+use crate::dom::select_param;
 use crate::i18n::tr;
 
 /// Videos view.
@@ -27,16 +29,16 @@ pub fn VideosPage() -> impl IntoView {
     let upload_input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
     let add_menu_open: RwSignal<bool> = RwSignal::new(false);
 
-    let initial_selected = Signal::derive(move || {
-        location
-            .search
-            .get()
-            .trim_start_matches('?')
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("select="))
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-    });
+    let initial_selected = Signal::derive(move || select_param(&location.search.get()));
+
+    // FL-51: the Add menu also closes when clicking anywhere
+    // outside it (the section `on:click` only covers clicks
+    // inside the section).
+    use_click_outside(
+        add_menu_open.into(),
+        &[".add-dropdown-wrap"],
+        Callback::new(move |_| add_menu_open.set(false)),
+    );
 
     let load_page: Callback<(Option<String>, bool)> =
         Callback::new(move |(token, reset): (Option<String>, bool)| {
@@ -114,11 +116,9 @@ pub fn VideosPage() -> impl IntoView {
                         <p class="page-subtitle">{move || tr("video.subtitle")}</p>
                     </div>
                 </div>
+                // FL-55: no standalone Upload button next to the Add
+                // menu — Upload lives inside Add only.
                 <div class="page-header-actions" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
-                    <button type="button" class="btn" on:click=move |_| trigger_upload.run(())>
-                        <Icon kind="upload" />
-                        <span>{move || tr("video.upload")}</span>
-                    </button>
                     <div class="add-dropdown-wrap">
                         <button
                             type="button"

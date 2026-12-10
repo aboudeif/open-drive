@@ -68,7 +68,10 @@ pub fn SharesPage() -> impl IntoView {
                         <Icon kind="share" />
                     </span>
                     <div>
-                        <h1>{move || tr("nav.shares")}</h1>
+                        // FL-20/21 decided label: this page is "My
+                        // share links" (own links); the sidebar entry
+                        // is Shared with me (`/shared-with-me`).
+                        <h1>{move || tr("shares.my_links")}</h1>
                         <p class="page-subtitle">{move || tr("share.manage_subtitle")}</p>
                     </div>
                 </div>
@@ -139,7 +142,12 @@ pub fn SharesPage() -> impl IntoView {
                                             <td>{move || tr(&role_key)}</td>
                                             <td>{downloads}</td>
                                             <td>{expiry}</td>
-                                            <td class="row-actions" style="opacity:1">
+                                            // FL-45: the flex `.row-actions` class
+                                            // lives on a div inside the cell, never
+                                            // on the `<td>` itself, so the row
+                                            // divider spans the full table width.
+                                            <td>
+                                                <div class="row-actions">
                                                 <button
                                                     type="button"
                                                     class="btn"
@@ -158,6 +166,7 @@ pub fn SharesPage() -> impl IntoView {
                                                 >
                                                     {move || tr("share.revoke")}
                                                 </button>
+                                                </div>
                                             </td>
                                         </tr>
                                     }

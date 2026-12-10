@@ -59,15 +59,6 @@ impl Theme {
             Self::System => "system",
         }
     }
-
-    /// The opposite theme (what the toggle switches to).
-    pub fn toggled(&self) -> Self {
-        match self {
-            Self::Light => Self::Dark,
-            Self::Dark => Self::Light,
-            Self::System => Self::Light,
-        }
-    }
 }
 
 /// Read the persisted theme from localStorage (wasm only). Native test
@@ -183,7 +174,5 @@ mod tests {
         assert_eq!(Theme::from_str("light"), Theme::Light);
         assert_eq!(Theme::from_str("unknown"), Theme::Light);
         assert_eq!(Theme::Dark.as_str(), "dark");
-        assert_eq!(Theme::Light.toggled(), Theme::Dark);
-        assert_eq!(Theme::Dark.toggled(), Theme::Light);
     }
 }

@@ -52,6 +52,7 @@ use crate::hash::sha256_hex;
 use crate::types::{Cursor, Id, Page, PageParams, SortOrder};
 
 use super::compression::resolve_preset;
+use super::versions::effective_quota_bytes;
 
 /// The `kind` claim of an API (login) JWT.
 pub const TOKEN_KIND_API: &str = "api";
@@ -333,7 +334,9 @@ pub struct CreatedSession {
 
 /// Quota usage for `GET /api/v1/storage/usage` (FR-V4: only the current
 /// version counts towards the quota; older versions are reported
-/// separately so versioning cannot become a quota loophole).
+/// separately so versioning cannot become a quota loophole). FL-57:
+/// `quota_bytes` is the EFFECTIVE cap (the stored per-user override,
+/// or the deployment default) — never `None`, never unlimited.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuotaInfo {
     pub user_id: String,
@@ -364,12 +367,25 @@ pub struct TypedUserProfile {
 
 /// Typed account settings for `GET/PATCH /api/v1/settings` (Phase 1,
 /// item 1.2): locale, theme and compression preset, all stored
-/// server-side in the `users` table (decision D-05).
+/// server-side in the `users` table (decision D-05). FL-57:
+/// `quota_bytes` is the STORED per-user override (`None` = the
+/// deployment default cap applies); `quota_user_editable` is the
+/// deployment flag that decides whether the user may change it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSettings {
     pub locale: String,
     pub theme: String,
     pub compression_preset: String,
+    #[serde(default)]
+    pub quota_bytes: Option<u64>,
+    #[serde(default = "default_quota_user_editable")]
+    pub quota_user_editable: bool,
+}
+
+/// Serde default for `UserSettings::quota_user_editable`: editable
+/// unless the server says otherwise.
+fn default_quota_user_editable() -> bool {
+    true
 }
 
 /// Typed compression settings for `GET/PUT /api/v1/settings/compression`
@@ -387,17 +403,23 @@ pub struct CompressionSettings {
     pub future_uploads_only: bool,
 }
 
-/// Used-only storage usage for `GET /api/v1/storage/usage` (Phase 1,
-/// item 1.3). There is no quota: no `quota_bytes`, no `total_bytes`,
-/// no plan/upsell fields anywhere in this shape. `used_bytes` and the
-/// per-category sums count current versions only (the same rule as
-/// [`QuotaInfo::used_bytes`]); `versions_bytes` counts older versions.
+/// Storage usage for `GET /api/v1/storage/usage` (Phase 1, item 1.3;
+/// FL-57 adds the cap). `total_bytes` is the EFFECTIVE cap (stored
+/// per-user override, or the deployment default) — real data, never
+/// invented; the UI renders the used-vs-cap meter from it.
+/// `quota_user_editable` is the deployment flag (FL-57 gating rule).
+/// `used_bytes` and the per-category sums count current versions only
+/// (the same rule as [`QuotaInfo::used_bytes`]); `versions_bytes`
+/// counts older versions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageUsage {
     pub used_bytes: u64,
     pub versions_bytes: u64,
     pub by_category: StorageByCategory,
     pub calculated_at: i64,
+    pub total_bytes: u64,
+    #[serde(default = "default_quota_user_editable")]
+    pub quota_user_editable: bool,
 }
 
 /// Current-version bytes by file category. The keys are the stored
@@ -1161,10 +1183,14 @@ impl AuthService {
         self.get_profile(user_id).await
     }
 
-    /// Quota usage (FR-V4): `used_bytes` counts current versions only;
-    /// `versions_bytes` counts every non-current version.
+    /// Quota usage (FR-V4, FL-57): `used_bytes` counts current versions
+    /// only; `versions_bytes` counts every non-current version.
+    /// `quota_bytes` is the EFFECTIVE cap (stored override, or the
+    /// deployment default); `unlimited` is always `false` — the
+    /// default cap always applies.
     pub async fn quota(&self, user_id: &str) -> AppResult<QuotaInfo> {
-        let profile = self.get_profile(user_id).await?;
+        // Existence check (`Err(NotFound)` when there is no user).
+        self.get_profile(user_id).await?;
         let used_bytes: i64 = sqlx::query_scalar(
             "SELECT COALESCE(SUM(v.size_bytes), 0) FROM files f \
              JOIN versions v ON v.id = f.current_version_id \
@@ -1182,12 +1208,14 @@ impl AuthService {
         .bind(user_id)
         .fetch_one(self.db.pool())
         .await?;
+        let effective =
+            effective_quota_bytes(&self.db, user_id, self.config.default_quota_bytes).await?;
         Ok(QuotaInfo {
             user_id: user_id.to_string(),
-            quota_bytes: profile.quota_bytes,
+            quota_bytes: Some(effective),
             used_bytes: u64::try_from(used_bytes).unwrap_or(0),
             versions_bytes: u64::try_from(versions_bytes).unwrap_or(0),
-            unlimited: profile.quota_bytes.is_none(),
+            unlimited: false,
         })
     }
 
@@ -1262,28 +1290,38 @@ impl AuthService {
 
     /// Typed settings for `GET /api/v1/settings`.
     pub async fn get_settings(&self, user_id: &str) -> AppResult<UserSettings> {
-        let row: Option<(String, String, String)> =
-            sqlx::query_as("SELECT locale, theme, compression_preset FROM users WHERE id = ?")
-                .bind(user_id)
-                .fetch_optional(self.db.pool())
-                .await?;
-        let (locale, theme, compression_preset) = row.ok_or(AppError::NotFound)?;
+        let row: Option<(String, String, String, Option<i64>)> = sqlx::query_as(
+            "SELECT locale, theme, compression_preset, quota_bytes FROM users WHERE id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let (locale, theme, compression_preset, quota_bytes) = row.ok_or(AppError::NotFound)?;
         Ok(UserSettings {
             locale,
             theme,
             compression_preset,
+            quota_bytes: quota_bytes.map(|value| u64::try_from(value).unwrap_or(0)),
+            quota_user_editable: self.config.quota_user_editable,
         })
     }
 
     /// Update typed settings (`PATCH /api/v1/settings`). Each `Some`
     /// value is validated against the named constants; `None` leaves
-    /// the stored value alone.
+    /// the stored value alone. `quota` is tri-state (FL-57): `None`
+    /// leaves the stored override alone, `Some(None)` resets it to the
+    /// deployment default (stores NULL), `Some(Some(bytes))` sets a new
+    /// override (must be positive). A quota change when
+    /// `quota_user_editable` is false is a 422
+    /// (`settings.quota_not_editable`) — the server enforces the flag,
+    /// never the UI alone.
     pub async fn update_settings(
         &self,
         user_id: &str,
         locale: Option<String>,
         theme: Option<String>,
         compression_preset: Option<String>,
+        quota: Option<Option<u64>>,
     ) -> AppResult<UserSettings> {
         let current = self.get_settings(user_id).await?;
         let locale = match locale {
@@ -1307,13 +1345,35 @@ impl AuthService {
             }
             None => current.compression_preset.clone(),
         };
+        let quota_bytes: Option<i64> = match quota {
+            None => current
+                .quota_bytes
+                .map(|value| i64::try_from(value).unwrap_or(0)),
+            Some(change) => {
+                // Any quota change — set or reset — is refused when the
+                // deployment flag forbids user edits (FL-57 gating).
+                if !self.config.quota_user_editable {
+                    return Err(AppError::validation_failed("settings.quota_not_editable"));
+                }
+                match change {
+                    None => None,
+                    Some(bytes) => {
+                        if bytes == 0 {
+                            return Err(AppError::validation_failed("settings.invalid_quota"));
+                        }
+                        Some(i64::try_from(bytes).unwrap_or(i64::MAX))
+                    }
+                }
+            }
+        };
         sqlx::query(
             "UPDATE users SET locale = ?, theme = ?, compression_preset = ?, \
-             updated_at = ? WHERE id = ?",
+             quota_bytes = ?, updated_at = ? WHERE id = ?",
         )
         .bind(&locale)
         .bind(&theme)
         .bind(&compression_preset)
+        .bind(quota_bytes)
         .bind(now_epoch_ms())
         .bind(user_id)
         .execute(self.db.pool())
@@ -1409,11 +1469,12 @@ impl AuthService {
         self.get_compression_settings(user_id).await
     }
 
-    /// Used-only storage usage for `GET /api/v1/storage/usage`
-    /// (Phase 1, item 1.3): live aggregates, no quota, no total, no
-    /// plan. `used_bytes` and the per-category sums count current
+    /// Storage usage for `GET /api/v1/storage/usage`
+    /// (Phase 1, item 1.3; FL-57 adds the effective cap). Live
+    /// aggregates; `used_bytes` and the per-category sums count current
     /// versions only (the [`AuthService::quota`] rule); the sums are
-    /// grouped by the stored `files.category` value.
+    /// grouped by the stored `files.category` value. `total_bytes` is
+    /// the effective cap; `quota_user_editable` is the deployment flag.
     pub async fn storage_usage(&self, user_id: &str) -> AppResult<StorageUsage> {
         let quota = self.quota(user_id).await?;
         let rows: Vec<(String, i64)> = sqlx::query_as(
@@ -1439,6 +1500,8 @@ impl AuthService {
             versions_bytes: quota.versions_bytes,
             by_category,
             calculated_at: now_epoch_ms(),
+            total_bytes: quota.quota_bytes.unwrap_or(self.config.default_quota_bytes),
+            quota_user_editable: self.config.quota_user_editable,
         })
     }
 }
@@ -2085,6 +2148,7 @@ async fn ensure_folder_within_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_QUOTA_BYTES;
     use sqlx::SqlitePool;
 
     /// Test-only secret; never a real secret.
@@ -2467,8 +2531,52 @@ mod tests {
         let quota = service.quota(&profile.id).await.expect("quota must work");
         assert_eq!(quota.used_bytes, 0);
         assert_eq!(quota.versions_bytes, 0);
-        assert!(quota.unlimited);
-        assert_eq!(quota.quota_bytes, None);
+        // FL-57: a new user has no stored override, so the effective
+        // cap is the deployment default (100 GB) — never unlimited.
+        assert!(!quota.unlimited);
+        assert_eq!(quota.quota_bytes, Some(DEFAULT_QUOTA_BYTES));
+    }
+
+    #[tokio::test]
+    async fn storage_usage_reports_the_effective_cap() {
+        let service = test_service().await;
+        let profile = registered_user(&service).await;
+        let usage = service
+            .storage_usage(&profile.id)
+            .await
+            .expect("usage must work");
+        assert_eq!(usage.used_bytes, 0);
+        assert_eq!(usage.total_bytes, DEFAULT_QUOTA_BYTES);
+        assert!(usage.quota_user_editable);
+    }
+
+    #[tokio::test]
+    async fn settings_quota_override_and_reset() {
+        let service = test_service().await;
+        let profile = registered_user(&service).await;
+        // Set a 1 GiB override: stored, and the effective cap follows.
+        let updated = service
+            .update_settings(&profile.id, None, None, None, Some(Some(1_073_741_824)))
+            .await
+            .expect("quota set must work");
+        assert_eq!(updated.quota_bytes, Some(1_073_741_824));
+        let quota = service.quota(&profile.id).await.expect("quota must work");
+        assert_eq!(quota.quota_bytes, Some(1_073_741_824));
+        // Reset to the default: stored NULL again.
+        let reset = service
+            .update_settings(&profile.id, None, None, None, Some(None))
+            .await
+            .expect("quota reset must work");
+        assert_eq!(reset.quota_bytes, None);
+        let quota = service.quota(&profile.id).await.expect("quota must work");
+        assert_eq!(quota.quota_bytes, Some(DEFAULT_QUOTA_BYTES));
+        // Zero is not a quota.
+        assert!(matches!(
+            service
+                .update_settings(&profile.id, None, None, None, Some(Some(0)))
+                .await,
+            Err(AppError::ValidationFailed { .. })
+        ));
     }
 
     #[tokio::test]

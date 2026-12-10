@@ -18,7 +18,7 @@
 //! metadata and a log line.
 //!
 //! Thumbnails (FR-D4): generated server-side at upload, 256 px grid +
-//! 1280 px lightbox, via the `image` crate. Full originals are never
+//! 512 px desktop grid + 1280 px lightbox, via the `image` crate. Full originals are never
 //! served into a grid. Thumbnails are derived files, not blobs: they
 //! live under `<blob_root>/thumbnails/<file_id>/<size>.png` (see
 //! [`ThumbnailStore`]) and are regenerable, so they get no table of
@@ -35,7 +35,7 @@ use crate::calendar::days_from_civil;
 use crate::config::{
     AUDIO_ARTWORK_MAX_BYTES, IMAGE_BYTES_PER_PIXEL_RGBA, MAX_DECODED_BYTES, MAX_IMAGE_PIXELS,
     MEDIA_SNIFF_BYTES, MILLIS_PER_SECOND, MIME_ALIASES, SECS_PER_DAY, SECS_PER_HOUR,
-    SECS_PER_MINUTE, THUMBNAIL_DIR_NAME, THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX,
+    SECS_PER_MINUTE, THUMBNAIL_DIR_NAME, THUMBNAIL_SIZES_PX,
 };
 use crate::error::{AppError, AppResult};
 
@@ -768,11 +768,15 @@ pub fn generate_thumbnail_png(bytes: &[u8], long_edge_px: u32) -> AppResult<Vec<
     Ok(buf.into_inner())
 }
 
-/// Generate both MVP thumbnail sizes (256 px grid + 1280 px lightbox,
-/// FR-D4) from one decode each. Returns `(size_px, png_bytes)` pairs.
+/// Generate all thumbnail sizes (256 px grid + 512 px desktop grid +
+/// 1280 px lightbox, FR-D4 / FL-07) from one decode each. Returns
+/// `(size_px, png_bytes)` pairs. The sizes come from the single
+/// [`THUMBNAIL_SIZES_PX`] list in `config.rs` — the thumbnails job
+/// and the thumbnail endpoint allowlist read the same list, so a new
+/// size is added in exactly one place.
 pub fn generate_thumbnails(bytes: &[u8]) -> AppResult<Vec<(u32, Vec<u8>)>> {
-    let mut out = Vec::with_capacity(2);
-    for size_px in [THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX] {
+    let mut out = Vec::with_capacity(THUMBNAIL_SIZES_PX.len());
+    for size_px in THUMBNAIL_SIZES_PX {
         out.push((size_px, generate_thumbnail_png(bytes, size_px)?));
     }
     Ok(out)
@@ -801,6 +805,7 @@ fn map_image_error(err: image::ImageError) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{THUMBNAIL_GRID_LARGE_PX, THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX};
 
     /// Test-only image width in pixels.
     const TEST_IMAGE_WIDTH: u32 = 4;
@@ -1359,12 +1364,13 @@ mod tests {
     }
 
     #[test]
-    fn thumbnails_are_generated_at_both_mvp_sizes() {
+    fn thumbnails_are_generated_at_all_configured_sizes() {
         let png = test_png_bytes();
         let thumbnails = generate_thumbnails(&png).expect("thumbnails must generate");
-        assert_eq!(thumbnails.len(), 2);
+        assert_eq!(thumbnails.len(), THUMBNAIL_SIZES_PX.len());
         assert_eq!(thumbnails[0].0, THUMBNAIL_GRID_PX);
-        assert_eq!(thumbnails[1].0, THUMBNAIL_LIGHTBOX_PX);
+        assert_eq!(thumbnails[1].0, THUMBNAIL_GRID_LARGE_PX);
+        assert_eq!(thumbnails[2].0, THUMBNAIL_LIGHTBOX_PX);
         for (size_px, bytes) in &thumbnails {
             let decoded = image::load_from_memory(bytes).expect("thumbnail must decode");
             assert!(decoded.width() <= *size_px);

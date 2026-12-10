@@ -46,7 +46,7 @@ use crate::error::{AppError, AppResult};
 use crate::types::{Cursor, Id, PageParams, SortOrder};
 
 use super::notifications::{NotificationKind, notify as notify_user};
-use super::{Actor, RequestMeta, file_snapshot, require_file_access};
+use super::{Actor, RequestMeta, file_snapshot, require_file_read_access};
 
 /// One comment as returned by the API. `body` is `None` exactly when
 /// the comment was soft-deleted (the tombstone); `deleted` tells the UI
@@ -377,7 +377,7 @@ pub async fn create_comment(
     req: &CreateCommentRequest,
     meta: &RequestMeta,
 ) -> AppResult<CommentView> {
-    require_file_access(db, actor, file_id).await?;
+    require_file_read_access(db, actor, file_id).await?;
     let body = validate_body(&req.body)?;
     let tokens = parse_mentions(&body);
     let mention_targets = resolve_mention_targets(db, &tokens, file_id).await?;
@@ -447,7 +447,7 @@ pub async fn create_reply(
     req: &ReplyRequest,
     meta: &RequestMeta,
 ) -> AppResult<CommentView> {
-    require_file_access(db, actor, file_id).await?;
+    require_file_read_access(db, actor, file_id).await?;
     let parent = find_comment_row(db, parent_comment_id).await?;
     let Some(parent) = parent else {
         return Err(AppError::NotFound);
@@ -584,7 +584,7 @@ pub async fn edit_comment(
     req: &EditCommentRequest,
     meta: &RequestMeta,
 ) -> AppResult<CommentView> {
-    require_file_access(db, actor, file_id).await?;
+    require_file_read_access(db, actor, file_id).await?;
     let comment = find_comment_row(db, comment_id).await?;
     let Some(comment) = comment else {
         return Err(AppError::NotFound);
@@ -638,7 +638,7 @@ pub async fn delete_comment(
     comment_id: &str,
     meta: &RequestMeta,
 ) -> AppResult<CommentView> {
-    require_file_access(db, actor, file_id).await?;
+    require_file_read_access(db, actor, file_id).await?;
     let comment = find_comment_row(db, comment_id).await?;
     let Some(comment) = comment else {
         return Err(AppError::NotFound);
@@ -699,7 +699,7 @@ pub async fn mark_comments_read(
     file_id: &str,
     last_read_comment_id: &str,
 ) -> AppResult<()> {
-    require_file_access(db, actor, file_id).await?;
+    require_file_read_access(db, actor, file_id).await?;
     let created_at: Option<i64> =
         sqlx::query_scalar("SELECT created_at FROM comments WHERE id = ? AND file_id = ?")
             .bind(last_read_comment_id)
@@ -740,7 +740,7 @@ pub async fn list_comments(
     include_deleted: bool,
     order: SortOrder,
 ) -> AppResult<CommentsPage> {
-    require_file_access(db, actor, file_id).await?;
+    require_file_read_access(db, actor, file_id).await?;
     let page_size = params.page_size();
     let cursor = params.cursor()?;
 

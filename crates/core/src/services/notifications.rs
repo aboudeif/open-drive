@@ -11,15 +11,17 @@
 //! caused them, so a failed comment write leaves no orphan notification
 //! (NFR-R1).
 
-use serde::Serialize;
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 
 use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::types::{Cursor, Id, Page, PageParams, SortOrder};
 
-/// Notification kinds (FR-M6). The stored strings are the contract and
-/// are data, not code: see [`NOTIFICATION_KINDS`].
+/// Notification kinds (FR-M6, FL-22 "final look"). The stored strings
+/// are the contract and are data, not code: see [`NOTIFICATION_KINDS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationKind {
@@ -29,6 +31,9 @@ pub enum NotificationKind {
     Mention,
     /// Someone wrote a top-level comment on a file you own/collaborate on.
     TopLevel,
+    /// Someone shared a file or folder with you (FL-22: emitted when
+    /// a grant is created; never on revoke).
+    ShareGranted,
 }
 
 impl NotificationKind {
@@ -38,6 +43,7 @@ impl NotificationKind {
             Self::Reply => "comment.reply",
             Self::Mention => "comment.mention",
             Self::TopLevel => "comment.top_level",
+            Self::ShareGranted => "share.granted",
         }
     }
 
@@ -47,6 +53,7 @@ impl NotificationKind {
             "comment.reply" => Ok(Self::Reply),
             "comment.mention" => Ok(Self::Mention),
             "comment.top_level" => Ok(Self::TopLevel),
+            "share.granted" => Ok(Self::ShareGranted),
             _ => Err(AppError::validation_failed("notification.unknown_kind")),
         }
     }
@@ -55,7 +62,28 @@ impl NotificationKind {
 /// The authoritative list of notification kinds (NFR-C5: data, not an
 /// inline table in a handler). The migration's CHECK constraint mirrors
 /// this list.
-pub const NOTIFICATION_KINDS: [&str; 3] = ["comment.reply", "comment.mention", "comment.top_level"];
+pub const NOTIFICATION_KINDS: [&str; 4] = [
+    "comment.reply",
+    "comment.mention",
+    "comment.top_level",
+    "share.granted",
+];
+
+/// One per-kind notification preference (FL-34 "final look"): whether
+/// the user wants notifications of this kind. Absent rows mean
+/// enabled (the default); only explicit opt-outs are stored.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationPreference {
+    pub kind: String,
+    pub enabled: bool,
+}
+
+/// Client-supplied preference update body
+/// (`PATCH /api/v1/notifications/preferences`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetPreferencesRequest {
+    pub preferences: Vec<NotificationPreference>,
+}
 
 /// One notification as returned to its owner.
 #[derive(Debug, Clone, Serialize)]
@@ -63,6 +91,11 @@ pub struct NotificationView {
     pub id: String,
     pub kind: String,
     pub file_id: String,
+    /// The shared folder's id, for `share.granted` notifications on
+    /// folders (FL-22). Absent for file notifications and comment
+    /// notifications; `file_id` is empty for folder grants.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
     pub file_name: Option<String>,
     pub comment_id: Option<String>,
     pub is_read: bool,
@@ -73,7 +106,8 @@ pub struct NotificationView {
 struct NotificationRow {
     id: String,
     kind: String,
-    file_id: String,
+    file_id: Option<String>,
+    folder_id: Option<String>,
     file_name: Option<String>,
     comment_id: Option<String>,
     is_read: i64,
@@ -85,7 +119,8 @@ impl NotificationRow {
         NotificationView {
             id: self.id,
             kind: self.kind,
-            file_id: self.file_id,
+            file_id: self.file_id.unwrap_or_default(),
+            folder_id: self.folder_id,
             file_name: self.file_name,
             comment_id: self.comment_id,
             is_read: self.is_read != 0,
@@ -94,9 +129,29 @@ impl NotificationRow {
     }
 }
 
+/// Whether `user_id` wants notifications of `kind`: `false` only when
+/// an explicit opt-out row exists (FL-34). No row means enabled (the
+/// default). Read inside the caller's transaction so the check and
+/// the insert commit or roll back together.
+async fn kind_enabled_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: &str,
+    kind: &str,
+) -> AppResult<bool> {
+    let enabled: Option<i64> = sqlx::query_scalar(
+        "SELECT enabled FROM notification_preferences WHERE user_id = ? AND kind = ?",
+    )
+    .bind(user_id)
+    .bind(kind)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(enabled.map(|value| value != 0).unwrap_or(true))
+}
+
 /// Insert a notification inside the caller's transaction. No-ops when
 /// `recipient_id == actor_id` (you never notify yourself) — the caller
 /// must already have verified the recipient has access to the file.
+/// Also no-ops when the recipient disabled this kind (FL-34).
 pub async fn notify(
     tx: &mut Transaction<'_, Sqlite>,
     recipient_id: &str,
@@ -108,9 +163,12 @@ pub async fn notify(
     if recipient_id == actor_id {
         return Ok(());
     }
+    if !kind_enabled_in_tx(tx, recipient_id, kind.as_str()).await? {
+        return Ok(());
+    }
     sqlx::query(
-        "INSERT INTO notifications (id, user_id, kind, file_id, comment_id, is_read, created_at) \
-         VALUES (?, ?, ?, ?, ?, 0, ?)",
+        "INSERT INTO notifications (id, user_id, kind, file_id, folder_id, comment_id, is_read, created_at) \
+         VALUES (?, ?, ?, ?, NULL, ?, 0, ?)",
     )
     .bind(Id::new().to_string())
     .bind(recipient_id)
@@ -121,6 +179,95 @@ pub async fn notify(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Insert a `share.granted` notification inside the caller's
+/// transaction (FL-22): the grantee learns a file or folder was
+/// shared with them. Exactly one of `file_id` / `folder_id` is set.
+/// No-ops when the recipient is the granter, and when the recipient
+/// disabled the `share.granted` kind (FL-34). There is deliberately
+/// no revoke counterpart: revocation is silent.
+pub async fn notify_share_granted(
+    tx: &mut Transaction<'_, Sqlite>,
+    recipient_id: &str,
+    actor_id: &str,
+    file_id: Option<&str>,
+    folder_id: Option<&str>,
+) -> AppResult<()> {
+    if recipient_id == actor_id {
+        return Ok(());
+    }
+    if !kind_enabled_in_tx(tx, recipient_id, NotificationKind::ShareGranted.as_str()).await? {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO notifications (id, user_id, kind, file_id, folder_id, comment_id, is_read, created_at) \
+         VALUES (?, ?, 'share.granted', ?, ?, NULL, 0, ?)",
+    )
+    .bind(Id::new().to_string())
+    .bind(recipient_id)
+    .bind(file_id)
+    .bind(folder_id)
+    .bind(now_epoch_ms())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Per-kind notification preferences for a user (FL-34): every kind
+/// in [`NOTIFICATION_KINDS`] with its effective setting — an explicit
+/// row when one exists, enabled by default otherwise.
+pub async fn get_notification_preferences(
+    db: &Db,
+    user_id: &str,
+) -> AppResult<Vec<NotificationPreference>> {
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT kind, enabled FROM notification_preferences WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_all(db.pool())
+            .await?;
+    let stored: HashMap<String, bool> = rows
+        .into_iter()
+        .map(|(kind, enabled)| (kind, enabled != 0))
+        .collect();
+    Ok(NOTIFICATION_KINDS
+        .iter()
+        .map(|kind| NotificationPreference {
+            kind: kind.to_string(),
+            enabled: stored.get(*kind).copied().unwrap_or(true),
+        })
+        .collect())
+}
+
+/// Store per-kind notification preferences (FL-34): each entry must
+/// name a known kind (an unknown kind is a validation error, never
+/// stored), and each is upserted in one transaction. Kinds absent
+/// from the request keep their current setting.
+pub async fn set_notification_preferences(
+    db: &Db,
+    user_id: &str,
+    req: &SetPreferencesRequest,
+) -> AppResult<Vec<NotificationPreference>> {
+    for preference in &req.preferences {
+        NotificationKind::from_db_value(&preference.kind)?;
+    }
+    let now_ms = now_epoch_ms();
+    let mut tx = db.pool().begin().await?;
+    for preference in &req.preferences {
+        sqlx::query(
+            "INSERT INTO notification_preferences (user_id, kind, enabled, updated_at) \
+             VALUES (?, ?, ?, ?) \
+             ON CONFLICT(user_id, kind) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
+        )
+        .bind(user_id)
+        .bind(&preference.kind)
+        .bind(i64::from(preference.enabled))
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    get_notification_preferences(db, user_id).await
 }
 
 /// List the caller's notifications, newest first, cursor-paginated on
@@ -134,8 +281,9 @@ pub async fn list_notifications(
     let page_size = params.page_size();
     let cursor = params.cursor()?;
     let mut query = sqlx::QueryBuilder::new(
-        "SELECT n.id, n.kind, n.file_id, f.name AS file_name, n.comment_id, n.is_read, n.created_at \
-         FROM notifications n LEFT JOIN files f ON f.id = n.file_id WHERE n.user_id = ",
+        "SELECT n.id, n.kind, n.file_id, n.folder_id, COALESCE(f.name, fo.name) AS file_name, n.comment_id, n.is_read, n.created_at \
+         FROM notifications n LEFT JOIN files f ON f.id = n.file_id \
+         LEFT JOIN folders fo ON fo.id = n.folder_id WHERE n.user_id = ",
     );
     query.push_bind(user_id);
     if let Some(cursor) = &cursor {
@@ -236,6 +384,30 @@ pub async fn mark_all_read(db: &Db, user_id: &str) -> AppResult<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::SqlitePool;
+
+    async fn test_db() -> Db {
+        let pool = SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("in-memory pool");
+        sqlx::migrate!("../../migrations")
+            .run(&pool)
+            .await
+            .expect("migrations must apply");
+        Db::from_pool(pool)
+    }
+
+    async fn seed_user(db: &Db, id: &str) {
+        sqlx::query(
+            "INSERT INTO users (id, email, password_hash, display_name, created_at, updated_at) \
+             VALUES (?, ?, 'x', 'Test', 0, 0)",
+        )
+        .bind(id)
+        .bind(format!("{id}@example.invalid"))
+        .execute(db.pool())
+        .await
+        .expect("seed user");
+    }
 
     #[test]
     fn kinds_round_trip_and_match_the_data_list() {
@@ -244,5 +416,53 @@ mod tests {
             assert_eq!(kind.as_str(), kind_str);
         }
         assert!(NotificationKind::from_db_value("email.sent").is_err());
+    }
+
+    #[tokio::test]
+    async fn notification_preferences_default_enabled_and_opt_out_persists() {
+        let db = test_db().await;
+        seed_user(&db, "user-1").await;
+        let prefs = get_notification_preferences(&db, "user-1")
+            .await
+            .expect("preferences");
+        assert_eq!(prefs.len(), NOTIFICATION_KINDS.len());
+        assert!(prefs.iter().all(|preference| preference.enabled));
+        let updated = set_notification_preferences(
+            &db,
+            "user-1",
+            &SetPreferencesRequest {
+                preferences: vec![NotificationPreference {
+                    kind: "share.granted".to_string(),
+                    enabled: false,
+                }],
+            },
+        )
+        .await
+        .expect("set preferences");
+        let granted = updated
+            .iter()
+            .find(|preference| preference.kind == "share.granted")
+            .expect("share.granted preference");
+        assert!(!granted.enabled);
+        // The other kinds keep their default (enabled).
+        assert!(
+            updated
+                .iter()
+                .filter(|preference| preference.kind != "share.granted")
+                .all(|preference| preference.enabled)
+        );
+        // An unknown kind is rejected, never stored.
+        let bad = set_notification_preferences(
+            &db,
+            "user-1",
+            &SetPreferencesRequest {
+                preferences: vec![NotificationPreference {
+                    kind: "email.sent".to_string(),
+                    enabled: false,
+                }],
+            },
+        )
+        .await;
+        assert!(bad.is_err());
     }
 }

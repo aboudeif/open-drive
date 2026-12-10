@@ -1,8 +1,10 @@
 //! User-scoped file favorites.
 //!
 //! Favorites are a small preference relation, not a permission model.
-//! The service therefore proves access through `get_file` before every
-//! mutation and only returns the caller's non-trashed files.
+//! The service therefore proves read access through
+//! `get_file_readable` before every mutation (FL-21: a grantee may
+//! favorite a shared file) and only returns the caller's non-trashed
+//! files.
 
 use sqlx::FromRow;
 use sqlx::Row;
@@ -12,13 +14,16 @@ use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::types::{Page, SortOrder, SortedCursor};
 
-use super::files::{FILE_COLUMNS, FileDto, FileRow, ListItem, SortKeyValue, push_keyset_predicate};
-use super::{Actor, file_snapshot};
+use super::files::{
+    FILE_COLUMNS, FileDto, FileRow, FolderDto, ListItem, SortKeyValue, enrich_folder_aggregates,
+    get_folder_readable, list_favorite_folders, push_keyset_predicate,
+};
+use super::{Actor, file_snapshot, folder_snapshot};
 use crate::audit::ActivityEvent;
 
 /// Add a file to the caller's favorites. Repeating the operation is safe.
 pub async fn add_favorite(db: &Db, actor: &Actor, file_id: &str) -> AppResult<()> {
-    let file = super::files::get_file(db, actor, file_id).await?;
+    let file = super::files::get_file_readable(db, actor, file_id).await?;
     let (name, path) = file_snapshot(db, file_id).await?;
     let mut tx = db.pool().begin().await?;
     let inserted = sqlx::query(
@@ -43,7 +48,7 @@ pub async fn add_favorite(db: &Db, actor: &Actor, file_id: &str) -> AppResult<()
 
 /// Remove a file from the caller's favorites. Repeating the operation is safe.
 pub async fn remove_favorite(db: &Db, actor: &Actor, file_id: &str) -> AppResult<()> {
-    let file = super::files::get_file(db, actor, file_id).await?;
+    let file = super::files::get_file_readable(db, actor, file_id).await?;
     let (name, path) = file_snapshot(db, file_id).await?;
     let mut tx = db.pool().begin().await?;
     let removed = sqlx::query("DELETE FROM favorites WHERE user_id = ? AND file_id = ?")
@@ -55,6 +60,71 @@ pub async fn remove_favorite(db: &Db, actor: &Actor, file_id: &str) -> AppResult
     if removed != 0 {
         let mut event =
             ActivityEvent::file_action(&actor.user_id, "file.unfavorited", file_id, &file.name);
+        event.file_name_snapshot = name;
+        event.file_path_snapshot = path;
+        crate::audit::record(&mut tx, &event).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Add a folder to the caller's favorites (FL-44). The root folder
+/// cannot be favorited (`can_favorite` is false for it, so the UI
+/// never offers it — this is a backstop). Repeating the operation is
+/// safe. A grantee may favorite a shared folder (read access is proven
+/// through `get_folder_readable`, mirroring files).
+pub async fn add_favorite_folder(db: &Db, actor: &Actor, folder_id: &str) -> AppResult<()> {
+    let folder = get_folder_readable(db, actor, folder_id).await?;
+    if folder.parent_id.is_none() {
+        return Err(AppError::validation_failed("favorite.root_folder"));
+    }
+    let (name, path) = folder_snapshot(db, folder_id).await?;
+    let mut tx = db.pool().begin().await?;
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO favorites (user_id, folder_id, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(&actor.user_id)
+    .bind(folder_id)
+    .bind(now_epoch_ms())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if inserted != 0 {
+        let mut event =
+            ActivityEvent::file_action(&actor.user_id, "folder.favorited", folder_id, &folder.name);
+        event.target_type = Some("folder".to_string());
+        event.target_id = Some(folder_id.to_string());
+        event.file_id = None;
+        event.file_name_snapshot = name;
+        event.file_path_snapshot = path;
+        crate::audit::record(&mut tx, &event).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Remove a folder from the caller's favorites (FL-44). Repeating the
+/// operation is safe.
+pub async fn remove_favorite_folder(db: &Db, actor: &Actor, folder_id: &str) -> AppResult<()> {
+    let folder = get_folder_readable(db, actor, folder_id).await?;
+    let (name, path) = folder_snapshot(db, folder_id).await?;
+    let mut tx = db.pool().begin().await?;
+    let removed = sqlx::query("DELETE FROM favorites WHERE user_id = ? AND folder_id = ?")
+        .bind(&actor.user_id)
+        .bind(folder_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if removed != 0 {
+        let mut event = ActivityEvent::file_action(
+            &actor.user_id,
+            "folder.unfavorited",
+            folder_id,
+            &folder.name,
+        );
+        event.target_type = Some("folder".to_string());
+        event.target_id = Some(folder_id.to_string());
+        event.file_id = None;
         event.file_name_snapshot = name;
         event.file_path_snapshot = path;
         crate::audit::record(&mut tx, &event).await?;
@@ -182,14 +252,70 @@ pub async fn list_favorites(
     } else {
         None
     };
+    // Unread comment counts (FL-10c), one grouped query for the page.
+    let mut file_rows: Vec<(FileDto, i64)> = rows;
+    let mut file_dtos: Vec<FileDto> = file_rows.iter().map(|(file, _)| file.clone()).collect();
+    super::files::enrich_file_unread_counts(db, &actor.user_id, &mut file_dtos).await?;
+    for (index, file) in file_dtos.iter().enumerate() {
+        file_rows[index].0.unread_comment_count = file.unread_comment_count;
+        file_rows[index].0.is_favorite = true;
+    }
+    // Folder favorites (FL-44): first page of the default
+    // `favorited_at` sort only. Folders are ADDITIVE — they interleave
+    // by favorited_at without displacing files — so the file cursor
+    // stays exact: truncating the merged page to `page_size` would
+    // silently drop files from the listing (they sit before the
+    // next-page token). Subsequent pages are files-only, and other
+    // sorts stay files-only (the folder arm is ordered by favorited_at).
+    let mut merged: Vec<(i64, ListItem)> = Vec::with_capacity(file_rows.len());
+    for (file, favorited_at) in file_rows {
+        merged.push((favorited_at, ListItem::File(Box::new(file))));
+    }
+    if cursor.is_none() && sort == FavoriteSortKey::FavoritedAt {
+        let mut folders =
+            list_favorite_folders(db, actor, i64::from(page_size) + PAGE_OVERFETCH_ROWS).await?;
+        // Aggregates are per-owner: enrich each owner group separately
+        // (a granted folder's subtree sums belong to its owner).
+        let mut owners: Vec<String> = folders
+            .iter()
+            .map(|(folder, _)| folder.owner_id.clone())
+            .collect();
+        owners.sort();
+        owners.dedup();
+        for owner in owners {
+            let mut group: Vec<FolderDto> = folders
+                .iter()
+                .filter(|(folder, _)| folder.owner_id == owner)
+                .map(|(folder, _)| folder.clone())
+                .collect();
+            enrich_folder_aggregates(db, &owner, &mut group, false).await?;
+            for dto in group {
+                if let Some(slot) = folders.iter_mut().find(|(folder, _)| folder.id == dto.id) {
+                    slot.0.child_count = dto.child_count;
+                    slot.0.size_bytes = dto.size_bytes;
+                }
+            }
+        }
+        for (mut folder, favorited_at) in folders {
+            folder.is_favorite = true;
+            merged.push((favorited_at, ListItem::Folder(folder)));
+        }
+        match order {
+            SortOrder::Desc => merged.sort_by_key(|a| std::cmp::Reverse(a.0)),
+            SortOrder::Asc => merged.sort_by_key(|a| a.0),
+        }
+    }
+    let mut items: Vec<ListItem> = merged.into_iter().map(|(_, item)| item).collect();
+    // Grant capabilities (FL-21): a favorite of a shared file shows
+    // the grant capabilities, not the owner's.
+    let subtree_roles = if actor.is_admin {
+        std::collections::HashMap::new()
+    } else {
+        super::grants::granted_subtree_roles(db, &actor.user_id).await?
+    };
+    super::files::apply_grant_capabilities(db, actor, &mut items, &subtree_roles, None).await?;
     Ok(Page {
-        items: rows
-            .into_iter()
-            .map(|(mut file, _)| {
-                file.is_favorite = true;
-                ListItem::File(Box::new(file))
-            })
-            .collect(),
+        items,
         next_page_token,
     })
 }

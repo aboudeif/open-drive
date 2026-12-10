@@ -337,9 +337,15 @@ pub async fn terminate_upload_session(upload_url: &str) -> Result<(), ApiError> 
 /// more: the session stays resumable, so a failed upload can resume
 /// from its offset instead of restarting from zero (Phase 2, item
 /// 2.1). Cancelling is what terminates a session.
+///
+/// `relative_path` is the `webkitRelativePath` of a folder upload
+/// (FL-35): it travels in the tus metadata so the server recreates
+/// the folder tree during finalisation; `None` uploads into
+/// `parent_id` directly.
 pub async fn tus_upload(
     file: &web_sys::File,
     parent_id: Option<&str>,
+    relative_path: Option<&str>,
     driver: &TusDriver,
 ) -> Result<FileItem, ApiError> {
     let size = file.size() as u64;
@@ -351,13 +357,24 @@ pub async fn tus_upload(
     // live long enough.
     let size_text = size.to_string();
     let idempotency_key = idempotency_key();
-    let metadata = match parent_id {
-        Some(parent_id) => format!(
+    let metadata = match (parent_id, relative_path) {
+        (Some(parent_id), Some(relative_path)) => format!(
+            "filename {},parent_id {},relative_path {}",
+            base64_encode(name.as_bytes()),
+            base64_encode(parent_id.as_bytes()),
+            base64_encode(relative_path.as_bytes())
+        ),
+        (Some(parent_id), None) => format!(
             "filename {},parent_id {}",
             base64_encode(name.as_bytes()),
             base64_encode(parent_id.as_bytes())
         ),
-        None => format!("filename {}", base64_encode(name.as_bytes())),
+        (None, Some(relative_path)) => format!(
+            "filename {},relative_path {}",
+            base64_encode(name.as_bytes()),
+            base64_encode(relative_path.as_bytes())
+        ),
+        (None, None) => format!("filename {}", base64_encode(name.as_bytes())),
     };
     let create_headers: Vec<(&str, &str)> = vec![
         ("Tus-Resumable", TUS_RESUMABLE),

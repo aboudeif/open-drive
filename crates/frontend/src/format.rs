@@ -12,9 +12,44 @@
 
 use crate::constants::{
     BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB, MILLIS_PER_DAY, MILLIS_PER_HOUR,
-    MILLIS_PER_MINUTE, MILLIS_PER_SECOND, SECONDS_PER_MINUTE,
+    MILLIS_PER_MINUTE, MILLIS_PER_SECOND, RESOLUTION_4K_MIN_HEIGHT, RESOLUTION_FHD_MIN_HEIGHT,
+    RESOLUTION_HD_MIN_HEIGHT, SECONDS_PER_MINUTE,
 };
 use crate::i18n::{tr_now, tr_params_now};
+
+/// Split a file name into stem + extension (FL-09, single place).
+/// The extension is the part after the LAST dot; the stem is the
+/// rest. Dotfiles (`.gitignore`) have no extension; names without a
+/// dot have none; multi-dot names keep everything but the last part
+/// as the stem (`archive.tar.gz` → stem `archive.tar`, ext `gz`); a
+/// trailing dot (`file.`) has no extension and keeps the dot in the
+/// stem. The returned extension never includes the dot.
+pub fn split_file_name(name: &str) -> (&str, Option<&str>) {
+    match name.rfind('.') {
+        // No dot, or a leading dot with nothing before it (dotfile).
+        None | Some(0) => (name, None),
+        // Trailing dot: no extension.
+        Some(dot) if dot == name.len() - 1 => (name, None),
+        Some(dot) => (&name[..dot], Some(&name[dot + 1..])),
+    }
+}
+
+/// Resolution class for a video/image height (FL-38, display-only):
+/// height ≥ 2160 → "4K", ≥ 1080 → "FHD", ≥ 720 → "HD", else "SD".
+/// `None` when the height is unknown (no class is shown, never a
+/// fabricated one).
+pub fn resolution_class(height_px: Option<u32>) -> Option<&'static str> {
+    let height = height_px?;
+    Some(if height >= RESOLUTION_4K_MIN_HEIGHT {
+        "4K"
+    } else if height >= RESOLUTION_FHD_MIN_HEIGHT {
+        "FHD"
+    } else if height >= RESOLUTION_HD_MIN_HEIGHT {
+        "HD"
+    } else {
+        "SD"
+    })
+}
 
 /// Human-readable byte size, e.g. `512 B`, `1.5 KB`, `3.8 MB`, `2.0 GB`.
 /// One decimal place for KB and above; whole bytes below one kibibyte.
@@ -366,5 +401,37 @@ mod tests {
         assert_eq!(format_item_count(0), "0 files");
         assert_eq!(format_item_count(1), "1 file");
         assert_eq!(format_item_count(5), "5 files");
+    }
+
+    #[test]
+    fn file_names_split_into_stem_and_extension() {
+        assert_eq!(split_file_name("photo.jpg"), ("photo", Some("jpg")));
+        assert_eq!(
+            split_file_name("archive.tar.gz"),
+            ("archive.tar", Some("gz"))
+        );
+        // Dotfiles have no extension.
+        assert_eq!(split_file_name(".gitignore"), (".gitignore", None));
+        // No dot at all.
+        assert_eq!(split_file_name("README"), ("README", None));
+        // Trailing dot: no extension, dot stays in the stem.
+        assert_eq!(split_file_name("file."), ("file.", None));
+        // Hidden file with an extension splits on the last dot.
+        assert_eq!(split_file_name(".config.json"), (".config", Some("json")));
+        // Empty name.
+        assert_eq!(split_file_name(""), ("", None));
+    }
+
+    #[test]
+    fn resolution_classes_follow_height_thresholds() {
+        assert_eq!(resolution_class(None), None);
+        assert_eq!(resolution_class(Some(480)), Some("SD"));
+        assert_eq!(resolution_class(Some(719)), Some("SD"));
+        assert_eq!(resolution_class(Some(720)), Some("HD"));
+        assert_eq!(resolution_class(Some(1079)), Some("HD"));
+        assert_eq!(resolution_class(Some(1080)), Some("FHD"));
+        assert_eq!(resolution_class(Some(2159)), Some("FHD"));
+        assert_eq!(resolution_class(Some(2160)), Some("4K"));
+        assert_eq!(resolution_class(Some(4320)), Some("4K"));
     }
 }

@@ -13,15 +13,18 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
 use crate::api::{ApiError, FileItem, add_favorite, list_files_all, remove_favorite};
+use crate::click_outside::use_click_outside;
 use crate::components::dialogs::{
     MediaSelectionBar, NodeDialogs, NodeInspectorTabs, NodeModalState,
 };
 use crate::components::file_browser::NodeContextMenu;
+use crate::components::file_name::FileName;
 use crate::components::icons::Icon;
 use crate::components::lightbox::Lightbox;
 use crate::components::nav::use_storage_refresh;
 use crate::components::upload_zone::{enqueue_files_to_store, use_uploads};
 use crate::constants::{THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX};
+use crate::dom::{flash_element_by_id, focus_element_by_id, select_param};
 use crate::format::{format_short_date_ms, format_size};
 use crate::i18n::tr;
 
@@ -136,17 +139,39 @@ pub fn ImagesPage() -> AnyView {
     // Respect `?select=<id>` from Search or Activity.
     Effect::new(move |_| {
         let search_str = location.search.get();
-        if let Some(id) = search_str
-            .trim_start_matches('?')
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("select="))
-            .filter(|v| !v.is_empty())
-        {
-            active_id.set(Some(id.to_string()));
+        if let Some(id) = select_param(&search_str) {
+            active_id.set(Some(id));
             preview_failed.set(false);
             preview_retry.set(0);
         }
     });
+
+    // FL-03: the preview panel opens AND the originating card/row
+    // flashes once it is rendered.
+    Effect::new(move |_| {
+        let Some(id) = select_param(&location.search.get()) else {
+            return;
+        };
+        if display_images.get().iter().any(|img| img.id == id) {
+            flash_element_by_id(&format!("thumb-{id}"));
+            flash_element_by_id(&format!("item-{id}"));
+        }
+    });
+
+    // FL-51: the Add menu and the context menu also close when
+    // clicking anywhere outside them (the section `on:click` only
+    // covers clicks inside the section).
+    use_click_outside(
+        add_menu_open.into(),
+        &[".add-dropdown-wrap"],
+        Callback::new(move |_| add_menu_open.set(false)),
+    );
+    let context_menu_open: Signal<bool> = Signal::derive(move || open_context_id.get().is_some());
+    use_click_outside(
+        context_menu_open,
+        &[".context-menu-wrap"],
+        Callback::new(move |_| open_context_id.set(None)),
+    );
 
     let on_upload_pick = move |ev: leptos::ev::Event| {
         let input = leptos::prelude::event_target::<HtmlInputElement>(&ev);
@@ -213,16 +238,9 @@ pub fn ImagesPage() -> AnyView {
                         <p class="page-subtitle">{move || tr("images.subtitle")}</p>
                     </div>
                 </div>
+                // FL-55: no standalone Upload button next to the Add
+                // menu — Upload lives inside Add only.
                 <div class="page-header-actions" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
-                    <button
-                        type="button"
-                        class="btn"
-                        data-testid="upload-images-button"
-                        on:click=move |_| trigger_upload.run(())
-                    >
-                        <Icon kind="upload" />
-                        <span>{move || tr("images.upload")}</span>
-                    </button>
                     <div class="add-dropdown-wrap">
                         <button
                             type="button"
@@ -267,10 +285,10 @@ pub fn ImagesPage() -> AnyView {
                         <Icon kind="image" />
                         <span>{move || format!("{} ({})", tr("files.filter_all"), images.get().len())}</span>
                     </button>
-                    <button type="button" class:chip-active=move || filter.get() == "jpeg" on:click=move |_| filter.set("jpeg".to_string())>"JPEG"</button>
-                    <button type="button" class:chip-active=move || filter.get() == "png" on:click=move |_| filter.set("png".to_string())>"PNG"</button>
-                    <button type="button" class:chip-active=move || filter.get() == "webp" on:click=move |_| filter.set("webp".to_string())>"WebP"</button>
-                    <button type="button" class:chip-active=move || filter.get() == "gif" on:click=move |_| filter.set("gif".to_string())>"GIF"</button>
+                    <button type="button" class:chip-active=move || filter.get() == "jpeg" on:click=move |_| filter.set("jpeg".to_string())>{move || tr("format.jpeg")}</button>
+                    <button type="button" class:chip-active=move || filter.get() == "png" on:click=move |_| filter.set("png".to_string())>{move || tr("format.png")}</button>
+                    <button type="button" class:chip-active=move || filter.get() == "webp" on:click=move |_| filter.set("webp".to_string())>{move || tr("format.webp")}</button>
+                    <button type="button" class:chip-active=move || filter.get() == "gif" on:click=move |_| filter.set("gif".to_string())>{move || tr("format.gif")}</button>
                     <button type="button" class:chip-active=move || filter.get() == "favorites" on:click=move |_| filter.set("favorites".to_string())>
                         <Icon kind="star" />
                         <span>{move || tr("files.favorites_title")}</span>
@@ -278,8 +296,8 @@ pub fn ImagesPage() -> AnyView {
                 </div>
                 <div class="toolbar-controls">
                     <div class="view-toggle">
-                        <button type="button" class:chip-active=move || !view_list.get() aria-label=move || tr("files.grid_view") on:click=move |_| view_list.set(false)><Icon kind="grid" /></button>
-                        <button type="button" class:chip-active=move || view_list.get() aria-label=move || tr("files.list_view") on:click=move |_| view_list.set(true)><Icon kind="list" /></button>
+                        <button type="button" class:chip-active=move || !view_list.get() aria-label=move || tr("files.grid_view") title=move || tr("files.grid_view") on:click=move |_| view_list.set(false)><Icon kind="grid" /></button>
+                        <button type="button" class:chip-active=move || view_list.get() aria-label=move || tr("files.list_view") title=move || tr("files.list_view") on:click=move |_| view_list.set(true)><Icon kind="list" /></button>
                     </div>
                     <label class="toolbar-sort">
                         <span class="visually-hidden">{move || tr("files.sort_modified")}</span>
@@ -345,8 +363,10 @@ pub fn ImagesPage() -> AnyView {
                                                     let size_txt = format_size(img.size_bytes);
                                                     let date_txt = format_short_date_ms(img.updated_at);
                                                     let ctx_item = img.clone();
+                                                    let row_id = format!("item-{}", img.id);
+                                                    let row_name = img.name.clone();
                                                     view! {
-                                                        <tr class:selected=move || active_id.get().as_deref() == Some(id_sel.as_str())>
+                                                        <tr id=row_id class:selected=move || active_id.get().as_deref() == Some(id_sel.as_str())>
                                                             <td>
                                                                 <div class="row-name-cell">
                                                                     <label class="row-select-control">
@@ -365,18 +385,24 @@ pub fn ImagesPage() -> AnyView {
                                                                         type="button"
                                                                         class="btn btn-link file-name"
                                                                         dir="auto"
+                                                                        title=row_name.clone()
                                                                         on:click=move |_| {
                                                                             active_id.set(Some(img_click.id.clone()));
                                                                             preview_failed.set(false);
             preview_retry.set(0);
                                                                         }
-                                                                    >{img.name.clone()}</button>
+                                                                    ><FileName name=row_name.clone() /></button>
                                                                 </div>
                                                             </td>
                                                             <td>{dims}</td>
                                                             <td>{size_txt}</td>
                                                             <td>{date_txt}</td>
-                                                            <td class="row-actions" style="opacity:1">
+                                                            // FL-45: the flex `.row-actions` class
+                                                            // lives on a div inside the cell, never
+                                                            // on the `<td>` itself, so the row
+                                                            // divider spans the full table width.
+                                                            <td>
+                                                                <div class="row-actions">
                                                                 <NodeContextMenu
                                                                     item=ctx_item
                                                                     trash=false
@@ -391,6 +417,7 @@ pub fn ImagesPage() -> AnyView {
                                                                     on_details=details_cb
                                                                     on_reload=reload
                                                                 />
+                                                                </div>
                                                             </td>
                                                         </tr>
                                                     }
@@ -428,8 +455,10 @@ pub fn ImagesPage() -> AnyView {
                                             format!("{dimensions} · {size}")
                                         };
                                         let ctx_item = image.clone();
+                                        let card_dom_id = format!("item-{}", image.id);
                                         view! {
                                             <article
+                                                id=card_dom_id
                                                 class="gallery-card"
                                                 class:active=move || active_id.get().as_deref() == Some(active_check.as_str())
                                                 class:selected=move || selected_ids.get().contains(&selected_card_check)
@@ -488,9 +517,9 @@ pub fn ImagesPage() -> AnyView {
                                                     }
                                                 >
                                                     <img src=thumb_src alt=alt loading="lazy" width=THUMBNAIL_GRID_PX.to_string() height=THUMBNAIL_GRID_PX.to_string() />
-                                                    <span class="gallery-card-name" dir="auto">
+                                                    <span class="gallery-card-name" dir="auto" title=image.name.clone()>
                                                         <Icon kind="image" />
-                                                        <span>{image.name.clone()}</span>
+                                                        <FileName name=image.name.clone() />
                                                     </span>
                                                     <small>{metadata}</small>
                                                 </button>
@@ -535,6 +564,26 @@ pub fn ImagesPage() -> AnyView {
 
                             Some(view! {
                                 <aside class="preview-panel" data-testid="image-preview-panel">
+                                    // FL-08: back clears the preview and
+                                    // returns focus to the originating
+                                    // card/row.
+                                    <button
+                                        type="button"
+                                        class="btn btn-icon panel-back"
+                                        data-testid="image-preview-back"
+                                        aria-label=move || tr("common.back")
+                                        title=move || tr("common.back")
+                                        on:click={
+                                            let back_id = item.id.clone();
+                                            move |_| {
+                                                active_id.set(None);
+                                                focus_element_by_id(&format!("thumb-{back_id}"));
+                                                focus_element_by_id(&format!("item-{back_id}"));
+                                            }
+                                        }
+                                    >
+                                        <Icon kind="chevron-left" />
+                                    </button>
                                     <div class="preview-stage" class:zoomed=move || preview_zoom.get()>
                                         <Show
                                             when=move || !preview_failed.get()
@@ -577,6 +626,7 @@ pub fn ImagesPage() -> AnyView {
                                                 class="btn btn-icon preview-expand-btn"
                                                 class:active-toggle=move || preview_zoom.get()
                                                 aria-label=move || tr("images.zoom")
+                                                title=move || tr("images.zoom")
                                                 aria-pressed=move || preview_zoom.get().to_string()
                                                 on:click=move |_| preview_zoom.update(|z| *z = !*z)
                                             >
@@ -586,6 +636,7 @@ pub fn ImagesPage() -> AnyView {
                                                 type="button"
                                                 class="btn btn-icon preview-expand-btn"
                                                 aria-label=move || tr("images.open_lightbox")
+                                                title=move || tr("images.open_lightbox")
                                                 on:click=move |_| lightbox_index.set(Some(idx))
                                             >
                                                 <Icon kind="maximize" />
@@ -598,7 +649,7 @@ pub fn ImagesPage() -> AnyView {
                                                 <Icon kind="image" />
                                             </span>
                                             <div>
-                                                <strong dir="auto">{name}</strong>
+                                                <strong dir="auto"><FileName name=name /></strong>
                                                 <span class="hint">{sub}</span>
                                             </div>
                                         </div>
@@ -608,6 +659,7 @@ pub fn ImagesPage() -> AnyView {
                                                 class="btn btn-icon"
                                                 class:fav-active=is_fav
                                                 aria-label=move || tr(if is_fav { "files.favorite_remove" } else { "files.favorite_add" })
+                                                title=move || tr(if is_fav { "files.favorite_remove" } else { "files.favorite_add" })
                                                 on:click=move |_| {
                                                     let id = fav_id.clone();
                                                     spawn_local(async move {

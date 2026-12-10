@@ -38,6 +38,13 @@ pub enum AppError {
     #[error("payload_too_large")]
     PayloadTooLarge,
 
+    /// An upload would take the effective owner past their storage
+    /// quota (FL-57: code `storage.quota_exceeded`, 413). Distinct
+    /// from [`Self::PayloadTooLarge`] so the UI can say "storage full"
+    /// instead of "file too large".
+    #[error("storage.quota_exceeded")]
+    QuotaExceeded,
+
     /// A tus chunk offset does not match the server's offset (409).
     #[error("offset_mismatch")]
     OffsetMismatch,
@@ -78,6 +85,7 @@ impl AppError {
             Self::Conflict => "conflict",
             Self::ValidationFailed { .. } => "validation_failed",
             Self::PayloadTooLarge => "payload_too_large",
+            Self::QuotaExceeded => "storage.quota_exceeded",
             Self::OffsetMismatch => "offset_mismatch",
             Self::RateLimited => "rate_limited",
             Self::CsrfFailed => "csrf_failed",
@@ -95,6 +103,7 @@ impl AppError {
             Self::Conflict => StatusCode::CONFLICT,
             Self::ValidationFailed { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::QuotaExceeded => StatusCode::PAYLOAD_TOO_LARGE,
             Self::OffsetMismatch => StatusCode::CONFLICT,
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::CsrfFailed => StatusCode::FORBIDDEN,
@@ -185,6 +194,11 @@ mod tests {
         assert_eq!(AppError::Conflict.status_code(), StatusCode::CONFLICT);
         assert_eq!(
             AppError::PayloadTooLarge.status_code(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(AppError::QuotaExceeded.code(), "storage.quota_exceeded");
+        assert_eq!(
+            AppError::QuotaExceeded.status_code(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
         assert_eq!(AppError::OffsetMismatch.status_code(), StatusCode::CONFLICT);
