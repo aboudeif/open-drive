@@ -7,6 +7,18 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Phase 2 Batch A (2026-12-10): media extraction core. Video
+  metadata (duration, dimensions, codec) from a hand-rolled pure-Rust
+  ISOBMFF + Matroska/WebM parser — no ffprobe, no new dependency
+  (decision D-07). Embedded audio cover art is served as thumbnails
+  through the existing thumbnail endpoint. EXIF orientation (1–8) and
+  camera (`Make Model`) are now persisted, GPS coordinates are stored
+  per FR-D6 (owner/admin DTOs only, never in share previews), and
+  audio tags/duration are re-extracted from the full file at finalize
+  so end-of-file tags (e.g. ID3v1) are no longer missed. New `FileDto`
+  fields: `orientation`, `camera`, `codec`, `has_artwork`,
+  `gps_latitude`, `gps_longitude`. No version bump (stays 0.2.0).
+
 - UI feedback round: grid files view with folder icons and thumbnails,
   hover-reveal file controls, floating collapsible uploads list with real
   progress, Videos view, search as a tool on every files page and home,

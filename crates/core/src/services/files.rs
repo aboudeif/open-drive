@@ -245,6 +245,27 @@ pub struct FileDto {
     pub track_no: Option<i64>,
     pub date_taken: Option<i64>,
     pub has_gps: bool,
+    /// GPS latitude in decimal degrees (owner/admin DTOs only — never
+    /// in share previews, decision D6).
+    #[serde(default)]
+    pub gps_latitude: Option<f64>,
+    /// GPS longitude in decimal degrees (owner/admin DTOs only — never
+    /// in share previews, decision D6).
+    #[serde(default)]
+    pub gps_longitude: Option<f64>,
+    /// EXIF orientation (1–8).
+    #[serde(default)]
+    pub orientation: Option<i64>,
+    /// EXIF camera (`Make Model`).
+    #[serde(default)]
+    pub camera: Option<String>,
+    /// Video codec fourcc (e.g. `avc1`).
+    #[serde(default)]
+    pub codec: Option<String>,
+    /// Whether embedded audio artwork was extracted (a thumbnail is
+    /// served for such audio files, item 2.4).
+    #[serde(default)]
+    pub has_artwork: bool,
     pub current_version_id: Option<String>,
     /// Current version number — the content version (FR-V1).
     pub current_version: Option<i64>,
@@ -373,6 +394,12 @@ pub(crate) struct FileRow {
     track_no: Option<i64>,
     date_taken: Option<i64>,
     has_gps: i64,
+    gps_latitude: Option<f64>,
+    gps_longitude: Option<f64>,
+    orientation: Option<i64>,
+    camera: Option<String>,
+    codec: Option<String>,
+    has_artwork: i64,
     current_version_id: Option<String>,
     current_version: Option<i64>,
     version: i64,
@@ -393,7 +420,11 @@ impl From<FileRow> for FileDto {
             .checksum
             .as_ref()
             .map(|_| CHECKSUM_ALGORITHM.to_string());
-        let thumbnail_url = if row.category == Category::Image.as_str() {
+        // A thumbnail exists for images, and for audio with embedded
+        // artwork (item 2.4); anything else serves no thumbnail.
+        let thumbnail_url = if row.category == Category::Image.as_str()
+            || (row.category == Category::Audio.as_str() && row.has_artwork != 0)
+        {
             Some(format!(
                 "files/{}/thumbnail?size={}",
                 row.id, THUMBNAIL_GRID_PX
@@ -421,6 +452,12 @@ impl From<FileRow> for FileDto {
             track_no: row.track_no,
             date_taken: row.date_taken,
             has_gps: row.has_gps != 0,
+            gps_latitude: row.gps_latitude,
+            gps_longitude: row.gps_longitude,
+            orientation: row.orientation,
+            camera: row.camera,
+            codec: row.codec,
+            has_artwork: row.has_artwork != 0,
             current_version_id: row.current_version_id,
             current_version: row.current_version,
             version: row.version,
@@ -479,7 +516,8 @@ impl From<FolderRow> for FolderDto {
 pub(crate) const FILE_COLUMNS: &str = "f.id, f.folder_id, f.owner_id, f.name, \
     f.detected_mime, f.extension_mime, f.category, f.mime_mismatch, \
     f.width, f.height, f.duration_secs, f.artist, f.album, f.title, \
-    f.track_no, f.date_taken, f.has_gps, f.current_version_id, \
+    f.track_no, f.date_taken, f.has_gps, f.gps_latitude, f.gps_longitude, \
+    f.orientation, f.camera, f.codec, f.has_artwork, f.current_version_id, \
     v.version AS current_version, f.metadata_version AS version, v.size_bytes AS size_bytes, \
     v.blob_hash AS checksum, \
     f.is_deleted, f.deleted_at, f.created_at, f.updated_at";
@@ -2478,6 +2516,18 @@ pub struct Classification {
     pub track_no: Option<i64>,
     pub date_taken: Option<i64>,
     pub has_gps: bool,
+    /// GPS latitude in decimal degrees (-90..=90), if EXIF carried one.
+    pub gps_latitude: Option<f64>,
+    /// GPS longitude in decimal degrees (-180..=180), if EXIF carried one.
+    pub gps_longitude: Option<f64>,
+    /// EXIF orientation (1–8), if EXIF carried a valid one.
+    pub orientation: Option<i64>,
+    /// EXIF camera (`Make Model`), if EXIF carried one.
+    pub camera: Option<String>,
+    /// Video codec fourcc (e.g. `avc1`), stored verbatim.
+    pub codec: Option<String>,
+    /// Whether embedded audio artwork was extracted (item 2.4).
+    pub has_artwork: bool,
 }
 
 /// Store Stream 4's classification for a file (cross-stream contract).
@@ -2491,7 +2541,9 @@ pub async fn apply_classification(
     let changed = sqlx::query(
         "UPDATE files SET detected_mime = ?, extension_mime = ?, category = ?, \
          mime_mismatch = ?, width = ?, height = ?, duration_secs = ?, artist = ?, \
-         album = ?, title = ?, track_no = ?, date_taken = ?, has_gps = ?, updated_at = ? \
+         album = ?, title = ?, track_no = ?, date_taken = ?, has_gps = ?, \
+         gps_latitude = ?, gps_longitude = ?, orientation = ?, camera = ?, \
+         codec = ?, has_artwork = ?, updated_at = ? \
          WHERE id = ? AND owner_id = ?",
     )
     .bind(&classification.detected_mime)
@@ -2507,6 +2559,12 @@ pub async fn apply_classification(
     .bind(classification.track_no)
     .bind(classification.date_taken)
     .bind(i64::from(classification.has_gps))
+    .bind(classification.gps_latitude)
+    .bind(classification.gps_longitude)
+    .bind(classification.orientation)
+    .bind(&classification.camera)
+    .bind(&classification.codec)
+    .bind(i64::from(classification.has_artwork))
     .bind(now_epoch_ms())
     .bind(file_id)
     .bind(&actor.user_id)
@@ -2844,7 +2902,19 @@ async fn classify_staged_file(
     };
     buffer.truncate(read);
     let detection = super::media::detect(&buffer, name);
-    let metadata = super::media::extract_metadata(&buffer, &detection);
+    let mut metadata = super::media::extract_metadata(&buffer, &detection);
+    if detection.category == super::media::FileCategory::Audio {
+        // Item 2.8: audio tags/duration can live at end-of-file
+        // (ID3v1, trailing tags), past this 8 KiB sniff — so lofty
+        // reads them as empty from the truncated buffer and the
+        // stale empties would persist (the compress job skips
+        // re-classification once a MIME is set). Re-extract from
+        // the full staging file on disk instead: lofty seeks, so
+        // this costs no whole-file read. A failed re-extraction
+        // keeps the sniff's values (see `merge_full_audio`).
+        let full = super::media::extract_audio_metadata_from_path(staging_path);
+        metadata.merge_full_audio(full);
+    }
     let classification = super::media::to_classification(&detection, &metadata);
     if let Err(err) = apply_classification(db, actor, file_id, &classification).await {
         tracing::warn!(error = %err, file_id = %file_id, "classification failed; background jobs re-classify");
@@ -3055,6 +3125,28 @@ mod tests {
         path
     }
 
+    /// MP3 fixture: silent MPEG-1 Layer III frames (128 kbps,
+    /// 44.1 kHz, 417 bytes each) + a 128-byte ID3v1 tag at
+    /// end-of-file. The file is longer than the 8 KiB sniff, so the
+    /// tag sits past the finalize sniff window (item 2.8).
+    fn mp3_with_id3v1_bytes() -> Vec<u8> {
+        /// MPEG-1 Layer III frame length at 128 kbps / 44.1 kHz.
+        const FRAME_LEN: usize = 417;
+        /// Frame count: 48 frames is ~1.25 s and past 8 KiB total.
+        const FRAME_COUNT: usize = 48;
+        let mut bytes = Vec::new();
+        for _ in 0..FRAME_COUNT {
+            bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            bytes.extend(std::iter::repeat_n(0u8, FRAME_LEN - 4));
+        }
+        let mut tag = vec![0u8; 128];
+        tag[0..3].copy_from_slice(b"TAG");
+        tag[3..3 + 9].copy_from_slice(b"Test Song");
+        tag[33..33 + 11].copy_from_slice(b"Test Artist");
+        bytes.extend_from_slice(&tag);
+        bytes
+    }
+
     #[test]
     fn name_validation_rejects_separators_empty_and_dot_names() {
         assert!(validate_name("report.pdf").is_ok());
@@ -3183,6 +3275,49 @@ mod tests {
             .await
             .expect("blob count");
         assert_eq!(blob_rows, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Item 2.8 regression: an MP3 whose ID3v1 tag lives at
+    /// end-of-file, past the 8 KiB finalize sniff, must still have
+    /// its title/artist stored after `finalize_upload` — the sniff
+    /// alone would store empty audio metadata and the compress job
+    /// would never repair it.
+    #[tokio::test]
+    async fn finalize_stores_audio_tags_from_end_of_file() {
+        let db = test_db().await;
+        seed_user(&db).await;
+        let dir = std::env::temp_dir().join(format!("od-files-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let blobs = crate::storage::LocalBlobStore::new(dir.join("blobs"));
+        let jobs = JobQueue::new(db.clone());
+        let data = mp3_with_id3v1_bytes();
+        assert!(data.len() > crate::config::MEDIA_SNIFF_BYTES);
+        let path = write_staging(&dir, &data).await;
+        let completed = finalize_upload(
+            &db,
+            &blobs,
+            &jobs,
+            &actor(),
+            &meta(),
+            None,
+            "song.mp3",
+            &path,
+            data.len() as u64,
+            None,
+        )
+        .await
+        .expect("upload");
+        let row: (Option<String>, Option<String>, String, Option<f64>) =
+            sqlx::query_as("SELECT title, artist, category, duration_secs FROM files WHERE id = ?")
+                .bind(&completed.file_id)
+                .fetch_one(db.pool())
+                .await
+                .expect("file row");
+        assert_eq!(row.0.as_deref(), Some("Test Song"));
+        assert_eq!(row.1.as_deref(), Some("Test Artist"));
+        assert_eq!(row.2, "audio");
+        assert!(row.3.is_some(), "duration must be stored");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

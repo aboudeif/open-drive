@@ -8,11 +8,13 @@
 //! must never be served as an image (FR-F9, NFR-S4, AC9).
 //!
 //! Metadata: image dimensions from header bytes only (`imagesize`),
-//! EXIF date/camera/GPS-flag (`kamadak-exif` — the GPS *flag* is stored;
-//! coordinates are never stored in a listable form and are never exposed
-//! in shared-link views by default, decision D6), audio tags + duration
-//! (`lofty`, read-only). Extraction failures never fail the upload: they
-//! produce empty metadata and a log line.
+//! EXIF date/orientation/camera/GPS coordinates (`kamadak-exif` —
+//! coordinates are stored per FR-D6, decision D6, and are never
+//! exposed in shared-link views), audio tags + duration + embedded
+//! artwork (`lofty`, read-only), video duration/dimensions/codec
+//! (pure-Rust ISOBMFF/EBML parser in [`super::video`], decision
+//! D-07: no ffprobe, no external binary). Extraction failures never
+//! fail the upload: they produce empty metadata and a log line.
 //!
 //! Thumbnails (FR-D4): generated server-side at upload, 256 px grid +
 //! 1280 px lightbox, via the `image` crate. Full originals are never
@@ -30,9 +32,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::calendar::days_from_civil;
 use crate::config::{
-    IMAGE_BYTES_PER_PIXEL_RGBA, MAX_DECODED_BYTES, MAX_IMAGE_PIXELS, MEDIA_SNIFF_BYTES,
-    MILLIS_PER_SECOND, MIME_ALIASES, SECS_PER_DAY, SECS_PER_HOUR, SECS_PER_MINUTE,
-    THUMBNAIL_DIR_NAME, THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX,
+    AUDIO_ARTWORK_MAX_BYTES, IMAGE_BYTES_PER_PIXEL_RGBA, MAX_DECODED_BYTES, MAX_IMAGE_PIXELS,
+    MEDIA_SNIFF_BYTES, MILLIS_PER_SECOND, MIME_ALIASES, SECS_PER_DAY, SECS_PER_HOUR,
+    SECS_PER_MINUTE, THUMBNAIL_DIR_NAME, THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX,
 };
 use crate::error::{AppError, AppResult};
 
@@ -181,8 +183,9 @@ fn category_from_mime(mime: Option<&str>) -> FileCategory {
 // ---------------------------------------------------------------------------
 
 /// Metadata extracted once at upload and stored in the `files` table.
-/// GPS coordinates are deliberately absent: only `has_gps` is kept
-/// (decision D6 — hide GPS in shared-link views by default).
+/// GPS coordinates are stored (Phase 2 item 2.9, FR-D6, decision D6)
+/// but are never exposed in shared-link views: the share preview
+/// carries its own minimal shape (see `shares::PreviewItem`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FileMetadata {
     pub width: Option<u32>,
@@ -194,28 +197,93 @@ pub struct FileMetadata {
     pub track_no: Option<u32>,
     /// Capture date/time as UTC epoch milliseconds, if EXIF carried one.
     pub date_taken_ms: Option<i64>,
-    /// Whether EXIF GPS tags are present (flag only, never coordinates).
+    /// Whether a usable EXIF GPS coordinate pair is stored.
     pub has_gps: bool,
+    /// GPS latitude in decimal degrees (-90..=90), if EXIF carried one.
+    pub gps_latitude: Option<f64>,
+    /// GPS longitude in decimal degrees (-180..=180), if EXIF carried one.
+    pub gps_longitude: Option<f64>,
+    /// EXIF orientation (1–8), if EXIF carried a valid one.
+    pub orientation: Option<u8>,
     pub camera: Option<String>,
+    /// Video codec fourcc (e.g. `avc1`), stored verbatim.
+    pub codec: Option<String>,
+    /// Embedded audio cover art, in-memory only: never a DB column —
+    /// the bytes are decoded into thumbnails by the thumbnails job
+    /// and only `has_artwork` is persisted (item 2.4).
+    #[serde(skip)]
+    pub artwork: Option<Vec<u8>>,
 }
+
+impl FileMetadata {
+    /// Overwrite the audio fields with a full-file re-extraction's
+    /// values wherever the re-extraction found one (item 2.8): tags
+    /// at end-of-file are invisible to the 8 KiB sniff, but a failed
+    /// full-file read must not erase what the sniff did find.
+    pub fn merge_full_audio(&mut self, full: FileMetadata) {
+        if full.duration_secs.is_some() {
+            self.duration_secs = full.duration_secs;
+        }
+        if full.title.is_some() {
+            self.title = full.title;
+        }
+        if full.artist.is_some() {
+            self.artist = full.artist;
+        }
+        if full.album.is_some() {
+            self.album = full.album;
+        }
+        if full.track_no.is_some() {
+            self.track_no = full.track_no;
+        }
+        if full.artwork.is_some() {
+            self.artwork = full.artwork;
+        }
+    }
+}
+
+/// Smallest valid EXIF orientation value (1: no rotation).
+const EXIF_ORIENTATION_MIN: u8 = 1;
+/// Largest valid EXIF orientation value (8: rotate 90° CCW).
+const EXIF_ORIENTATION_MAX: u8 = 8;
+/// Largest valid GPS latitude in decimal degrees.
+const GPS_LATITUDE_MAX: f64 = 90.0;
+/// Largest valid GPS longitude in decimal degrees.
+const GPS_LONGITUDE_MAX: f64 = 180.0;
+/// Minutes in one degree (GPS DMS → decimal conversion).
+const GPS_MINUTES_PER_DEGREE: f64 = 60.0;
+/// Seconds in one degree (GPS DMS → decimal conversion).
+const GPS_SECONDS_PER_DEGREE: f64 = 3600.0;
 
 /// Extract metadata for one upload, dispatching on the stored category.
 /// Never fails the upload: unparseable inputs produce empty metadata.
 ///
-/// Video stores no duration/dimensions: no video-metadata crate is in
-/// the dependency tree, and no new dependency is justified for it — the
-/// frontend `<video>` element reads the duration itself at playback
-/// time, so `duration_secs`/`width`/`height` stay NULL for video.
+/// Video is parsed by the pure-Rust parser in [`super::video`]
+/// (decision D-07): duration, dimensions and codec come from the
+/// container itself. A truncated input — e.g. the 8 KiB finalize
+/// sniff, which usually cannot see `moov` at end-of-file — yields
+/// empty video metadata; the jobs' full-bytes classification is the
+/// real extraction path.
 pub fn extract_metadata(bytes: &[u8], detection: &Detection) -> FileMetadata {
     match detection.category {
         FileCategory::Image => extract_image_metadata(bytes),
         FileCategory::Audio => extract_audio_metadata(bytes),
-        FileCategory::Video => FileMetadata::default(),
+        FileCategory::Video => {
+            let video = super::video::extract_video_metadata(bytes);
+            FileMetadata {
+                width: video.width,
+                height: video.height,
+                duration_secs: video.duration_secs,
+                codec: video.codec,
+                ..FileMetadata::default()
+            }
+        }
         FileCategory::Other => FileMetadata::default(),
     }
 }
 
-/// Image dimensions (header bytes only) + EXIF date/camera/GPS-flag.
+/// Image dimensions (header bytes only) + EXIF date/orientation/
+/// camera/GPS coordinates.
 pub fn extract_image_metadata(bytes: &[u8]) -> FileMetadata {
     let mut metadata = FileMetadata::default();
     if let Ok(size) = imagesize::blob_size(bytes) {
@@ -226,17 +294,12 @@ pub fn extract_image_metadata(bytes: &[u8]) -> FileMetadata {
     match exif::Reader::new().read_from_container(&mut reader) {
         Ok(exif) => {
             metadata.date_taken_ms = exif_datetime_ms(&exif);
-            metadata.has_gps = exif
-                .get_field(exif::Tag::GPSLatitude, exif::In::PRIMARY)
-                .is_some()
-                || exif
-                    .get_field(exif::Tag::GPSLongitude, exif::In::PRIMARY)
-                    .is_some();
-            metadata.camera = exif
-                .get_field(exif::Tag::Model, exif::In::PRIMARY)
-                .map(|field| field.display_value().to_string())
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty());
+            let (latitude, longitude) = exif_gps_coords(&exif);
+            metadata.gps_latitude = latitude;
+            metadata.gps_longitude = longitude;
+            metadata.has_gps = latitude.is_some() && longitude.is_some();
+            metadata.camera = exif_camera(&exif);
+            metadata.orientation = exif_orientation(&exif);
         }
         Err(err) => {
             // No EXIF (or corrupt EXIF) is normal for most images.
@@ -246,14 +309,114 @@ pub fn extract_image_metadata(bytes: &[u8]) -> FileMetadata {
     metadata
 }
 
+/// EXIF orientation (1–8); any other value is not an orientation
+/// and is discarded rather than stored.
+fn exif_orientation(exif: &exif::Exif) -> Option<u8> {
+    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|field| field.value.get_uint(0))
+        .and_then(|value| u8::try_from(value).ok())
+        .filter(|value| *value >= EXIF_ORIENTATION_MIN && *value <= EXIF_ORIENTATION_MAX)
+}
+
+/// EXIF camera as one string: `Make Model`, collapsing the
+/// duplication when `Model` already starts with `Make` (e.g. Make
+/// `Canon`, Model `Canon EOS 5D` → `Canon EOS 5D`), and falling back
+/// to whichever of the two is present.
+fn exif_camera(exif: &exif::Exif) -> Option<String> {
+    let make = exif_text_field(exif, exif::Tag::Make);
+    let model = exif_text_field(exif, exif::Tag::Model);
+    match (make, model) {
+        (Some(make), Some(model)) => {
+            if model.starts_with(&make) {
+                Some(model)
+            } else {
+                Some(format!("{make} {model}"))
+            }
+        }
+        (Some(make), None) => Some(make),
+        (None, Some(model)) => Some(model),
+        (None, None) => None,
+    }
+}
+
+/// One EXIF text field, read raw — not `display_value`, which
+/// renders ASCII values quoted (`"Canon"`) and would store the
+/// quotes. The first ASCII string, lossy-decoded, NULs stripped,
+/// trimmed; empty strings read as absent.
+fn exif_text_field(exif: &exif::Exif, tag: exif::Tag) -> Option<String> {
+    let field = exif.get_field(tag, exif::In::PRIMARY)?;
+    let exif::Value::Ascii(parts) = &field.value else {
+        return None;
+    };
+    let text = String::from_utf8_lossy(parts.first()?);
+    let text = text.trim_matches('\0').trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+/// EXIF GPS coordinates as decimal degrees (latitude, longitude).
+/// Each coordinate is three rationals (degrees, minutes, seconds)
+/// with an N/S or E/W reference giving the sign; a coordinate whose
+/// components are missing, malformed (zero denominator), or out of
+/// range is discarded instead of stored.
+fn exif_gps_coords(exif: &exif::Exif) -> (Option<f64>, Option<f64>) {
+    (
+        exif_gps_decimal(
+            exif,
+            exif::Tag::GPSLatitude,
+            exif::Tag::GPSLatitudeRef,
+            GPS_LATITUDE_MAX,
+        ),
+        exif_gps_decimal(
+            exif,
+            exif::Tag::GPSLongitude,
+            exif::Tag::GPSLongitudeRef,
+            GPS_LONGITUDE_MAX,
+        ),
+    )
+}
+
+fn exif_gps_decimal(
+    exif: &exif::Exif,
+    value_tag: exif::Tag,
+    ref_tag: exif::Tag,
+    max: f64,
+) -> Option<f64> {
+    let field = exif.get_field(value_tag, exif::In::PRIMARY)?;
+    let exif::Value::Rational(components) = &field.value else {
+        return None;
+    };
+    if components.len() != 3 {
+        return None;
+    }
+    let to_f64 = |rational: &exif::Rational| -> Option<f64> {
+        if rational.denom == 0 {
+            None
+        } else {
+            Some(rational.num as f64 / rational.denom as f64)
+        }
+    };
+    let degrees = to_f64(&components[0])?;
+    let minutes = to_f64(&components[1])?;
+    let seconds = to_f64(&components[2])?;
+    let mut decimal = degrees + minutes / GPS_MINUTES_PER_DEGREE + seconds / GPS_SECONDS_PER_DEGREE;
+    if let Some(reference) = exif_text_field(exif, ref_tag)
+        && (reference == "S" || reference == "W")
+    {
+        decimal = -decimal;
+    }
+    if decimal.abs() > max {
+        return None;
+    }
+    Some(decimal)
+}
+
 /// Capture date from EXIF, preferring `DateTimeOriginal`.
 fn exif_datetime_ms(exif: &exif::Exif) -> Option<i64> {
     for tag in [exif::Tag::DateTimeOriginal, exif::Tag::DateTime] {
-        if let Some(field) = exif.get_field(tag, exif::In::PRIMARY) {
-            let text = field.display_value().to_string();
-            if let Some(ms) = parse_exif_datetime(text.trim()) {
-                return Some(ms);
-            }
+        if let Some(text) = exif_text_field(exif, tag)
+            && let Some(ms) = parse_exif_datetime(text.trim())
+        {
+            return Some(ms);
         }
     }
     None
@@ -302,13 +465,11 @@ const MAX_MINUTE: i64 = 59;
 /// Largest valid second (60: a leap second).
 const MAX_SECOND: i64 = 60;
 
-/// Audio tags + duration, read-only (`lofty`). Any parse failure yields
-/// empty metadata; a corrupt audio file must not fail its upload.
+/// Audio tags + duration + embedded cover art, read-only (`lofty`).
+/// Any parse failure yields empty metadata; a corrupt audio file
+/// must not fail its upload.
 pub fn extract_audio_metadata(bytes: &[u8]) -> FileMetadata {
-    use lofty::file::{AudioFile, TaggedFileExt};
     use lofty::probe::Probe;
-    use lofty::tag::Accessor;
-    let mut metadata = FileMetadata::default();
     let cursor = Cursor::new(bytes);
     // lofty 0.26 keeps `Probe` in `lofty::probe` (there is no
     // `lofty::Probe` at the crate root): `guess_file_type` identifies
@@ -319,22 +480,100 @@ pub fn extract_audio_metadata(bytes: &[u8]) -> FileMetadata {
             Ok(tagged) => tagged,
             Err(err) => {
                 tracing::debug!(error = %err, "no usable audio metadata");
-                return metadata;
+                return FileMetadata::default();
             }
         },
         Err(err) => {
             tracing::debug!(error = %err, "no usable audio metadata");
-            return metadata;
+            return FileMetadata::default();
         }
     };
-    metadata.duration_secs = Some(tagged.properties().duration().as_secs_f64());
-    if let Some(tag) = tagged.primary_tag() {
-        metadata.title = tag.title().map(|value| value.to_string());
-        metadata.artist = tag.artist().map(|value| value.to_string());
-        metadata.album = tag.album().map(|value| value.to_string());
-        metadata.track_no = tag.track();
+    audio_metadata_from_tagged(&tagged)
+}
+
+/// Same extraction from a file on disk (item 2.8): `Probe::open`
+/// seeks, so tags that live at end-of-file (ID3v1, trailing tags)
+/// are found without reading the whole file into memory. The
+/// finalize path uses this for audio after the 8 KiB sniff, which
+/// cannot see past its own window.
+pub fn extract_audio_metadata_from_path(path: &Path) -> FileMetadata {
+    use lofty::probe::Probe;
+    let tagged = match Probe::open(path) {
+        Ok(probe) => match probe.guess_file_type() {
+            Ok(probe) => match probe.read() {
+                Ok(tagged) => tagged,
+                Err(err) => {
+                    tracing::debug!(error = %err, "no usable audio metadata");
+                    return FileMetadata::default();
+                }
+            },
+            Err(err) => {
+                tracing::debug!(error = %err, "no usable audio metadata");
+                return FileMetadata::default();
+            }
+        },
+        Err(err) => {
+            tracing::debug!(error = %err, "no usable audio metadata");
+            return FileMetadata::default();
+        }
+    };
+    audio_metadata_from_tagged(&tagged)
+}
+
+/// Tags + duration + artwork from one parsed audio file. Shared by
+/// the in-memory path (sniff / job bytes) and the on-disk path
+/// (finalize re-extraction), so the two never drift apart.
+fn audio_metadata_from_tagged(tagged: &lofty::file::TaggedFile) -> FileMetadata {
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::tag::Accessor;
+    // `primary_tag` is the file type's primary tag type (ID3v2 for
+    // MP3): a file carrying *only* an ID3v1 tag — the common case
+    // for tags at end-of-file — has no primary tag, so fall back to
+    // the first tag present rather than reading no tags at all.
+    // When both exist the primary tag still wins.
+    let (title, artist, album, track_no, artwork) =
+        match tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            Some(tag) => (
+                tag.title().map(|value| value.to_string()),
+                tag.artist().map(|value| value.to_string()),
+                tag.album().map(|value| value.to_string()),
+                tag.track(),
+                pick_audio_artwork(tag),
+            ),
+            None => (None, None, None, None, None),
+        };
+    FileMetadata {
+        duration_secs: Some(tagged.properties().duration().as_secs_f64()),
+        title,
+        artist,
+        album,
+        track_no,
+        artwork,
+        ..FileMetadata::default()
     }
-    metadata
+}
+
+/// Embedded cover art, if any: the front cover is preferred, else
+/// the first picture with non-empty data. Artwork above
+/// [`AUDIO_ARTWORK_MAX_BYTES`] is skipped (logged, never fatal) —
+/// a huge embedded image must not fail the upload or exhaust the
+/// thumbnail decoder.
+fn pick_audio_artwork(tag: &lofty::tag::Tag) -> Option<Vec<u8>> {
+    use lofty::picture::PictureType;
+    let pictures = tag.pictures();
+    let picture = pictures
+        .iter()
+        .find(|picture| picture.pic_type() == PictureType::CoverFront)
+        .or_else(|| pictures.iter().find(|picture| !picture.data().is_empty()))
+        .filter(|picture| !picture.data().is_empty())?;
+    if picture.data().len() > AUDIO_ARTWORK_MAX_BYTES {
+        tracing::debug!(
+            bytes = picture.data().len(),
+            "audio artwork over cap, skipped"
+        );
+        return None;
+    }
+    Some(picture.data().to_vec())
 }
 
 /// Convert a detection + metadata pair into Stream 3's stored
@@ -365,6 +604,12 @@ pub fn to_classification(
         track_no: metadata.track_no.map(i64::from),
         date_taken: metadata.date_taken_ms,
         has_gps: metadata.has_gps,
+        gps_latitude: metadata.gps_latitude,
+        gps_longitude: metadata.gps_longitude,
+        orientation: metadata.orientation.map(i64::from),
+        camera: metadata.camera.clone(),
+        codec: metadata.codec.clone(),
+        has_artwork: metadata.artwork.is_some(),
     }
 }
 
@@ -590,15 +835,216 @@ mod tests {
         bytes
     }
 
-    /// A minimal MP4: a 24-byte `ftyp` box with major brand `isom`,
-    /// then padding. `infer` 0.16's `is_mp4` needs bytes 4..8 to be
-    /// `ftyp` and bytes 8..12 to be a known brand (`isom` is one).
+    /// A minimal valid MP4: `ftyp` + `moov` (`mvhd` v0, timescale
+    /// 1000, duration 5000 ticks = 5 s) + one `trak` (`tkhd` v0,
+    /// 640x360) + `mdia/minf/stbl/stsd` naming `avc1`. Built with the
+    /// same box layout as `video::tests` (duplicated: the two test
+    /// modules cannot share fixtures).
     fn test_mp4_bytes() -> Vec<u8> {
-        let mut bytes = vec![0u8; 64];
-        bytes[0..4].copy_from_slice(&24u32.to_be_bytes());
-        bytes[4..8].copy_from_slice(b"ftyp");
-        bytes[8..12].copy_from_slice(b"isom");
+        fn push_box(out: &mut Vec<u8>, fourcc: &[u8; 4], body: &[u8]) {
+            let size = u32::try_from(8 + body.len()).expect("fixture box fits in u32");
+            out.extend_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(body);
+        }
+        let mut mvhd = Vec::new();
+        mvhd.extend_from_slice(&[0, 0, 0, 0]);
+        mvhd.extend_from_slice(&0u32.to_be_bytes());
+        mvhd.extend_from_slice(&0u32.to_be_bytes());
+        mvhd.extend_from_slice(&1000u32.to_be_bytes());
+        mvhd.extend_from_slice(&5000u32.to_be_bytes());
+        mvhd.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        mvhd.extend_from_slice(&0x0100u16.to_be_bytes());
+        mvhd.extend_from_slice(&[0, 0]);
+        mvhd.extend_from_slice(&[0; 8]);
+        mvhd.extend_from_slice(&[0; 36]);
+        mvhd.extend_from_slice(&[0; 24]);
+        mvhd.extend_from_slice(&1u32.to_be_bytes());
+        let mut tkhd = Vec::new();
+        tkhd.extend_from_slice(&[0, 0, 0, 7]);
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+        tkhd.extend_from_slice(&1u32.to_be_bytes());
+        tkhd.extend_from_slice(&0u32.to_be_bytes());
+        tkhd.extend_from_slice(&5000u32.to_be_bytes());
+        tkhd.extend_from_slice(&[0; 8]);
+        tkhd.extend_from_slice(&0u16.to_be_bytes());
+        tkhd.extend_from_slice(&0u16.to_be_bytes());
+        tkhd.extend_from_slice(&0u16.to_be_bytes());
+        tkhd.extend_from_slice(&0u16.to_be_bytes());
+        tkhd.extend_from_slice(&[0; 36]);
+        tkhd.extend_from_slice(&(640u32 << 16).to_be_bytes());
+        tkhd.extend_from_slice(&(360u32 << 16).to_be_bytes());
+        let mut stsd_entry = Vec::new();
+        stsd_entry.extend_from_slice(&[0; 6]);
+        stsd_entry.extend_from_slice(&1u16.to_be_bytes());
+        stsd_entry.extend_from_slice(&[0; 78]);
+        let mut stsd_body = Vec::new();
+        stsd_body.extend_from_slice(&[0, 0, 0, 0]);
+        stsd_body.extend_from_slice(&1u32.to_be_bytes());
+        push_box(&mut stsd_body, b"avc1", &stsd_entry);
+        let mut stbl_body = Vec::new();
+        push_box(&mut stbl_body, b"stsd", &stsd_body);
+        let mut minf_body = Vec::new();
+        push_box(&mut minf_body, b"stbl", &stbl_body);
+        let mut mdia_body = Vec::new();
+        push_box(&mut mdia_body, b"minf", &minf_body);
+        let mut trak_body = Vec::new();
+        push_box(&mut trak_body, b"tkhd", &tkhd);
+        push_box(&mut trak_body, b"mdia", &mdia_body);
+        let mut moov_body = Vec::new();
+        push_box(&mut moov_body, b"mvhd", &mvhd);
+        push_box(&mut moov_body, b"trak", &trak_body);
+        let mut out = Vec::new();
+        let mut ftyp_body = Vec::new();
+        ftyp_body.extend_from_slice(b"isom");
+        ftyp_body.extend_from_slice(&0x200u32.to_be_bytes());
+        ftyp_body.extend_from_slice(b"isom");
+        ftyp_body.extend_from_slice(b"iso2");
+        push_box(&mut out, b"ftyp", &ftyp_body);
+        push_box(&mut out, b"moov", &moov_body);
+        out
+    }
+
+    /// MP3 fixture: silent MPEG-1 Layer III frames (128 kbps,
+    /// 44.1 kHz, 417 bytes each) + a 128-byte ID3v1 tag at
+    /// end-of-file. The file is longer than the 8 KiB sniff, so the
+    /// tag sits past the finalize sniff window (item 2.8).
+    fn test_mp3_with_id3v1_bytes() -> Vec<u8> {
+        /// MPEG-1 Layer III frame length at 128 kbps / 44.1 kHz.
+        const FRAME_LEN: usize = 417;
+        /// Frame count: 48 frames is ~1.25 s and past 8 KiB total.
+        const FRAME_COUNT: usize = 48;
+        let mut bytes = Vec::new();
+        for _ in 0..FRAME_COUNT {
+            bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            bytes.extend(std::iter::repeat_n(0u8, FRAME_LEN - 4));
+        }
+        let mut tag = vec![0u8; 128];
+        tag[0..3].copy_from_slice(b"TAG");
+        tag[3..3 + 9].copy_from_slice(b"Test Song");
+        tag[33..33 + 11].copy_from_slice(b"Test Artist");
+        bytes.extend_from_slice(&tag);
         bytes
+    }
+
+    /// MP3 fixture with an ID3v2.3 APIC front-cover frame carrying a
+    /// small PNG (item 2.4), followed by silent MPEG frames.
+    fn test_mp3_with_artwork_bytes() -> Vec<u8> {
+        let png = test_png_bytes();
+        let mut apic = Vec::new();
+        apic.push(0u8); // text encoding: ISO-8859-1
+        apic.extend_from_slice(b"image/png\0");
+        apic.push(0x03); // front cover
+        apic.push(0u8); // empty description
+        apic.extend_from_slice(&png);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"APIC");
+        frame.extend_from_slice(&(apic.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&apic);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"ID3");
+        bytes.extend_from_slice(&[3, 0, 0]);
+        let size = frame.len() as u32;
+        bytes.extend_from_slice(&[
+            ((size >> 21) & 0x7F) as u8,
+            ((size >> 14) & 0x7F) as u8,
+            ((size >> 7) & 0x7F) as u8,
+            (size & 0x7F) as u8,
+        ]);
+        bytes.extend_from_slice(&frame);
+        for _ in 0..8 {
+            bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            bytes.extend(std::iter::repeat_n(0u8, 417 - 4));
+        }
+        bytes
+    }
+
+    /// Splice a TIFF payload into a JPEG as an APP1 Exif segment
+    /// after SOI (decoders skip APP1, so the image stays decodable).
+    fn jpeg_with_exif(tiff: &[u8]) -> Vec<u8> {
+        let jpeg = test_jpeg_bytes();
+        debug_assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
+        let mut out = Vec::with_capacity(jpeg.len() + tiff.len() + 10);
+        out.extend_from_slice(&jpeg[0..2]);
+        let length = u16::try_from(2 + 6 + tiff.len()).expect("EXIF segment fits");
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&length.to_be_bytes());
+        out.extend_from_slice(b"Exif\0\0");
+        out.extend_from_slice(tiff);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    /// A minimal little-endian TIFF: IFD0 with Orientation 6, Make
+    /// `Canon`, Model `EOS 5D Mark IV`, DateTime `2026:01:02
+    /// 03:04:05`, and a GPSInfo pointer to a GPS IFD with
+    /// 37°46'30"N, 122°25'10"W.
+    fn test_exif_tiff() -> Vec<u8> {
+        fn push_u16(out: &mut Vec<u8>, value: u16) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        fn push_u32(out: &mut Vec<u8>, value: u32) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        fn entry(out: &mut Vec<u8>, tag: u16, typ: u16, count: u32, value: u32) {
+            push_u16(out, tag);
+            push_u16(out, typ);
+            push_u32(out, count);
+            push_u32(out, value);
+        }
+        /// TIFF type codes: ASCII = 2, SHORT = 3, LONG = 4, RATIONAL = 5.
+        const ASCII: u16 = 2;
+        const SHORT: u16 = 3;
+        const LONG: u16 = 4;
+        const RATIONAL: u16 = 5;
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II*\0");
+        push_u32(&mut tiff, 8); // IFD0 offset
+        // IFD0: 5 entries (66 bytes); data area starts at 8 + 66.
+        let data_start: u32 = 8 + 2 + 5 * 12 + 4;
+        let make_offset = data_start;
+        let model_offset = make_offset + 6; // "Canon\0"
+        let datetime_offset = model_offset + 15; // "EOS 5D Mark IV\0"
+        let gps_ifd_offset = datetime_offset + 20; // "2026:01:02 03:04:05\0"
+        push_u16(&mut tiff, 5);
+        entry(&mut tiff, 0x0112, SHORT, 1, 6); // Orientation, inline
+        entry(&mut tiff, 0x010F, ASCII, 6, make_offset);
+        entry(&mut tiff, 0x0110, ASCII, 15, model_offset);
+        entry(&mut tiff, 0x8825, LONG, 1, gps_ifd_offset); // GPSInfo
+        entry(&mut tiff, 0x0132, ASCII, 20, datetime_offset); // DateTime
+        push_u32(&mut tiff, 0); // next IFD: none
+        // Data area: Make, Model, DateTime, then the GPS IFD.
+        tiff.extend_from_slice(b"Canon\0");
+        tiff.extend_from_slice(b"EOS 5D Mark IV\0");
+        tiff.extend_from_slice(b"2026:01:02 03:04:05\0");
+        debug_assert_eq!(tiff.len() as u32, gps_ifd_offset);
+        let lat_offset = gps_ifd_offset + 2 + 4 * 12 + 4;
+        let lon_offset = lat_offset + 3 * 8;
+        push_u16(&mut tiff, 4);
+        entry(
+            &mut tiff,
+            0x0001,
+            ASCII,
+            2,
+            u32::from_le_bytes([b'N', 0, 0, 0]),
+        );
+        entry(&mut tiff, 0x0002, RATIONAL, 3, lat_offset);
+        entry(
+            &mut tiff,
+            0x0003,
+            ASCII,
+            2,
+            u32::from_le_bytes([b'W', 0, 0, 0]),
+        );
+        entry(&mut tiff, 0x0004, RATIONAL, 3, lon_offset);
+        push_u32(&mut tiff, 0); // next IFD: none
+        for rational in [37u32, 46, 30, 122, 25, 10] {
+            push_u32(&mut tiff, rational);
+            push_u32(&mut tiff, 1);
+        }
+        tiff
     }
 
     #[test]
@@ -655,13 +1101,116 @@ mod tests {
         assert_eq!(detection.category, FileCategory::Video);
         assert_eq!(detection.extension_mime.as_deref(), Some("video/mp4"));
 
-        // Video metadata stays empty: no video-metadata crate is in
-        // the tree, so duration/dimensions are NULL (see
-        // `extract_metadata`).
+        // Video metadata now parses from the container (Phase 2
+        // item 2.2): duration, dimensions and codec, not NULLs.
         let metadata = extract_metadata(&mp4, &detect(&mp4, "clip.mp4"));
-        assert_eq!(metadata.duration_secs, None);
-        assert_eq!(metadata.width, None);
-        assert_eq!(metadata.height, None);
+        assert_eq!(metadata.duration_secs, Some(5.0));
+        assert_eq!(metadata.width, Some(640));
+        assert_eq!(metadata.height, Some(360));
+        assert_eq!(metadata.codec.as_deref(), Some("avc1"));
+    }
+
+    #[test]
+    fn image_exif_orientation_camera_and_gps_parse() {
+        let jpeg = jpeg_with_exif(&test_exif_tiff());
+        let metadata = extract_image_metadata(&jpeg);
+        assert_eq!(metadata.width, Some(TEST_IMAGE_WIDTH));
+        assert_eq!(metadata.height, Some(TEST_IMAGE_HEIGHT));
+        assert_eq!(metadata.orientation, Some(6));
+        assert_eq!(metadata.camera.as_deref(), Some("Canon EOS 5D Mark IV"));
+        assert_eq!(
+            metadata.date_taken_ms,
+            parse_exif_datetime("2026:01:02 03:04:05")
+        );
+        assert!(metadata.has_gps);
+        let latitude = metadata.gps_latitude.expect("latitude must parse");
+        assert!(
+            (latitude - 37.775).abs() < 0.000_001,
+            "latitude {latitude} should be 37.775"
+        );
+        let longitude = metadata.gps_longitude.expect("longitude must parse");
+        assert!(
+            (longitude - -122.419_444).abs() < 0.000_001,
+            "longitude {longitude} should be -122.419444"
+        );
+    }
+
+    #[test]
+    fn image_exif_camera_collapses_duplicated_make() {
+        // Model already starting with Make stores the Model alone:
+        // a minimal TIFF with Make "Canon", Model "Canon EOS 5D".
+        let mut minimal = Vec::new();
+        minimal.extend_from_slice(b"II*\0");
+        minimal.extend_from_slice(&8u32.to_le_bytes());
+        minimal.extend_from_slice(&2u16.to_le_bytes()); // 2 entries
+        // Make "Canon" (offset 8+2+24+4 = 38), Model "Canon EOS 5D".
+        minimal.extend_from_slice(&0x010Fu16.to_le_bytes());
+        minimal.extend_from_slice(&2u16.to_le_bytes());
+        minimal.extend_from_slice(&6u32.to_le_bytes());
+        minimal.extend_from_slice(&38u32.to_le_bytes());
+        minimal.extend_from_slice(&0x0110u16.to_le_bytes());
+        minimal.extend_from_slice(&2u16.to_le_bytes());
+        minimal.extend_from_slice(&13u32.to_le_bytes());
+        minimal.extend_from_slice(&44u32.to_le_bytes());
+        minimal.extend_from_slice(&0u32.to_le_bytes());
+        minimal.extend_from_slice(b"Canon\0");
+        minimal.extend_from_slice(b"Canon EOS 5D\0");
+        let mut reader = Cursor::new(minimal);
+        let exif = exif::Reader::new()
+            .read_from_container(&mut reader)
+            .expect("minimal TIFF must parse");
+        assert_eq!(exif_camera(&exif).as_deref(), Some("Canon EOS 5D"));
+    }
+
+    #[test]
+    fn audio_tags_past_the_sniff_need_the_full_file() {
+        // Item 2.8 regression (mechanism): the ID3v1 tag lives at
+        // end-of-file, past the 8 KiB sniff — the truncated buffer
+        // sees no title/artist, the full file on disk does.
+        let mp3 = test_mp3_with_id3v1_bytes();
+        assert!(mp3.len() > MEDIA_SNIFF_BYTES);
+        let detection = detect(&mp3, "song.mp3");
+        assert_eq!(detection.category, FileCategory::Audio);
+        let sniffed = extract_metadata(&mp3[..MEDIA_SNIFF_BYTES], &detection);
+        assert_eq!(sniffed.title, None);
+        assert_eq!(sniffed.artist, None);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("od-media-test-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("song.mp3");
+        std::fs::write(&path, &mp3).expect("write fixture");
+        let full = extract_audio_metadata_from_path(&path);
+        assert_eq!(full.title.as_deref(), Some("Test Song"));
+        assert_eq!(full.artist.as_deref(), Some("Test Artist"));
+        assert!(full.duration_secs.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_artwork_extracts_front_cover() {
+        let mp3 = test_mp3_with_artwork_bytes();
+        let metadata = extract_audio_metadata(&mp3);
+        let artwork = metadata.artwork.expect("artwork must extract");
+        let decoded = image::load_from_memory(&artwork).expect("artwork decodes");
+        assert_eq!((decoded.width(), decoded.height()), (4, 3));
+    }
+
+    #[test]
+    fn audio_artwork_over_cap_is_skipped() {
+        use lofty::picture::{MimeType, Picture, PictureType};
+        use lofty::tag::{Tag, TagType};
+        let mut tag = Tag::new(TagType::Id3v2);
+        let oversized = vec![0u8; AUDIO_ARTWORK_MAX_BYTES + 1];
+        let picture = Picture::unchecked(oversized)
+            .pic_type(PictureType::CoverFront)
+            .mime_type(MimeType::Png)
+            .build();
+        tag.push_picture(picture);
+        assert_eq!(pick_audio_artwork(&tag), None);
     }
 
     #[test]

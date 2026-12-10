@@ -49,5 +49,6 @@ line) and the project is not "done" while any violation remains open.
   Unreleased` for user-visible changes.
 - Do not commit `target/`, `dist/`, `data/`, `.env`, or `*.sqlite*`
   (see `.gitignore`).
-- `Cargo.lock` is committed and pinned; the CI lockfile job generates it
-  on first push (this VM has no cargo — see `COMPLIANCE.md`).
+- `Cargo.lock` is committed and pinned; the CI lockfile job regenerates
+  it when absent or out of date (local Cargo exists — see
+  `COMPLIANCE.md` §2).

@@ -239,6 +239,13 @@ pub const GENERIC_COMPRESS_MIN_BYTES: u64 = 1024;
 /// extension fallback (`mime_guess`) — FR-D2.
 pub const MEDIA_SNIFF_BYTES: usize = 8192;
 
+/// Largest embedded audio artwork kept (Phase 2 item 2.4): artwork
+/// above this cap is skipped (logged, never fatal) instead of decoded
+/// and stored as thumbnails. 8 MiB is far above any sane cover image
+/// and far below the 256 MiB job input cap, so the cap can never make
+/// an upload fail for its artwork alone.
+pub const AUDIO_ARTWORK_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 /// MIME spellings that name the same format (FR-D2). Magic detection
 /// (`infer`) and extension lookup (`mime_guess`) disagree on the
 /// spelling for a few formats: `infer` reports the legacy `x-` form

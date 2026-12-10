@@ -170,13 +170,27 @@ pub struct FileClassificationRow {
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub duration_secs: Option<f64>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub title: Option<String>,
+    pub track_no: Option<i64>,
+    pub date_taken: Option<i64>,
+    pub has_gps: i64,
+    pub gps_latitude: Option<f64>,
+    pub gps_longitude: Option<f64>,
+    pub orientation: Option<i64>,
+    pub camera: Option<String>,
+    pub codec: Option<String>,
+    pub has_artwork: i64,
 }
 
 /// Read the stored classification + metadata for one file.
 pub async fn file_classification(app: &Stream4App, file_id: &str) -> FileClassificationRow {
     sqlx::query_as(
         "SELECT detected_mime, extension_mime, category, mime_mismatch, \
-         width, height, duration_secs FROM files WHERE id = ?",
+         width, height, duration_secs, artist, album, title, track_no, \
+         date_taken, has_gps, gps_latitude, gps_longitude, orientation, \
+         camera, codec, has_artwork FROM files WHERE id = ?",
     )
     .bind(file_id)
     .fetch_one(app.db.pool())
@@ -355,15 +369,212 @@ pub async fn thumbnail_via_api(
     common::call_raw(&app.app, axum::http::Method::GET, &uri, user, None, &[]).await
 }
 
-/// A minimal MP4: a 24-byte `ftyp` box with major brand `isom`,
-/// then padding. `infer` 0.16's `is_mp4` needs bytes 4..8 to be
-/// `ftyp` and bytes 8..12 to be a known brand (`isom` is one).
+/// A minimal valid MP4: `ftyp` + `moov` (`mvhd` v0, timescale 1000,
+/// duration 5000 ticks = 5 s) + one `trak` (`tkhd` v0, 640x360) +
+/// `mdia/minf/stbl/stsd` naming `avc1`. `infer` 0.16's `is_mp4`
+/// needs bytes 4..8 to be `ftyp` and bytes 8..12 to be a known brand
+/// (`isom` is one); the `moov` makes it a real file for the Phase 2
+/// video-metadata parser (not the old bare-`ftyp` stub).
 pub fn mp4_bytes() -> Vec<u8> {
-    let mut bytes = vec![0u8; 64];
-    bytes[0..4].copy_from_slice(&24u32.to_be_bytes());
-    bytes[4..8].copy_from_slice(b"ftyp");
-    bytes[8..12].copy_from_slice(b"isom");
+    fn push_box(out: &mut Vec<u8>, fourcc: &[u8; 4], body: &[u8]) {
+        let size = u32::try_from(8 + body.len()).expect("fixture box fits in u32");
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(body);
+    }
+    let mut mvhd = Vec::new();
+    mvhd.extend_from_slice(&[0, 0, 0, 0]);
+    mvhd.extend_from_slice(&0u32.to_be_bytes());
+    mvhd.extend_from_slice(&0u32.to_be_bytes());
+    mvhd.extend_from_slice(&1000u32.to_be_bytes());
+    mvhd.extend_from_slice(&5000u32.to_be_bytes());
+    mvhd.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd.extend_from_slice(&0x0100u16.to_be_bytes());
+    mvhd.extend_from_slice(&[0, 0]);
+    mvhd.extend_from_slice(&[0; 8]);
+    mvhd.extend_from_slice(&[0; 36]);
+    mvhd.extend_from_slice(&[0; 24]);
+    mvhd.extend_from_slice(&1u32.to_be_bytes());
+    let mut tkhd = Vec::new();
+    tkhd.extend_from_slice(&[0, 0, 0, 7]);
+    tkhd.extend_from_slice(&0u32.to_be_bytes());
+    tkhd.extend_from_slice(&0u32.to_be_bytes());
+    tkhd.extend_from_slice(&1u32.to_be_bytes());
+    tkhd.extend_from_slice(&0u32.to_be_bytes());
+    tkhd.extend_from_slice(&5000u32.to_be_bytes());
+    tkhd.extend_from_slice(&[0; 8]);
+    tkhd.extend_from_slice(&0u16.to_be_bytes());
+    tkhd.extend_from_slice(&0u16.to_be_bytes());
+    tkhd.extend_from_slice(&0u16.to_be_bytes());
+    tkhd.extend_from_slice(&0u16.to_be_bytes());
+    tkhd.extend_from_slice(&[0; 36]);
+    tkhd.extend_from_slice(&(640u32 << 16).to_be_bytes());
+    tkhd.extend_from_slice(&(360u32 << 16).to_be_bytes());
+    let mut stsd_entry = Vec::new();
+    stsd_entry.extend_from_slice(&[0; 6]);
+    stsd_entry.extend_from_slice(&1u16.to_be_bytes());
+    stsd_entry.extend_from_slice(&[0; 78]);
+    let mut stsd_body = Vec::new();
+    stsd_body.extend_from_slice(&[0, 0, 0, 0]);
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    push_box(&mut stsd_body, b"avc1", &stsd_entry);
+    let mut stbl_body = Vec::new();
+    push_box(&mut stbl_body, b"stsd", &stsd_body);
+    let mut minf_body = Vec::new();
+    push_box(&mut minf_body, b"stbl", &stbl_body);
+    let mut mdia_body = Vec::new();
+    push_box(&mut mdia_body, b"minf", &minf_body);
+    let mut trak_body = Vec::new();
+    push_box(&mut trak_body, b"tkhd", &tkhd);
+    push_box(&mut trak_body, b"mdia", &mdia_body);
+    let mut moov_body = Vec::new();
+    push_box(&mut moov_body, b"mvhd", &mvhd);
+    push_box(&mut moov_body, b"trak", &trak_body);
+    let mut out = Vec::new();
+    let mut ftyp_body = Vec::new();
+    ftyp_body.extend_from_slice(b"isom");
+    ftyp_body.extend_from_slice(&0x200u32.to_be_bytes());
+    ftyp_body.extend_from_slice(b"isom");
+    ftyp_body.extend_from_slice(b"iso2");
+    push_box(&mut out, b"ftyp", &ftyp_body);
+    push_box(&mut out, b"moov", &moov_body);
+    out
+}
+
+/// MP3 fixture: silent MPEG-1 Layer III frames (128 kbps, 44.1 kHz,
+/// 417 bytes each) + a 128-byte ID3v1 tag at end-of-file (title
+/// `Test Song`, artist `Test Artist`). Longer than the 8 KiB sniff,
+/// so the tag sits past the finalize sniff window (item 2.8).
+pub fn mp3_with_id3v1_bytes() -> Vec<u8> {
+    /// MPEG-1 Layer III frame length at 128 kbps / 44.1 kHz.
+    const FRAME_LEN: usize = 417;
+    /// Frame count: 48 frames is ~1.25 s and past 8 KiB total.
+    const FRAME_COUNT: usize = 48;
+    let mut bytes = Vec::new();
+    for _ in 0..FRAME_COUNT {
+        bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        bytes.extend(std::iter::repeat_n(0u8, FRAME_LEN - 4));
+    }
+    let mut tag = vec![0u8; 128];
+    tag[0..3].copy_from_slice(b"TAG");
+    tag[3..3 + 9].copy_from_slice(b"Test Song");
+    tag[33..33 + 11].copy_from_slice(b"Test Artist");
+    bytes.extend_from_slice(&tag);
     bytes
+}
+
+/// MP3 fixture with an ID3v2.3 APIC front-cover frame carrying a
+/// small PNG (item 2.4), followed by silent MPEG frames.
+pub fn mp3_with_artwork_bytes() -> Vec<u8> {
+    let png = solid_png(32, 24);
+    let mut apic = Vec::new();
+    apic.push(0u8); // text encoding: ISO-8859-1
+    apic.extend_from_slice(b"image/png\0");
+    apic.push(0x03); // front cover
+    apic.push(0u8); // empty description
+    apic.extend_from_slice(&png);
+    let mut frame = Vec::new();
+    frame.extend_from_slice(b"APIC");
+    frame.extend_from_slice(&(apic.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&apic);
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"ID3");
+    bytes.extend_from_slice(&[3, 0, 0]);
+    let size = frame.len() as u32;
+    bytes.extend_from_slice(&[
+        ((size >> 21) & 0x7F) as u8,
+        ((size >> 14) & 0x7F) as u8,
+        ((size >> 7) & 0x7F) as u8,
+        (size & 0x7F) as u8,
+    ]);
+    bytes.extend_from_slice(&frame);
+    for _ in 0..8 {
+        bytes.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        bytes.extend(std::iter::repeat_n(0u8, 417 - 4));
+    }
+    bytes
+}
+
+/// The fixture JPEG with a full APP1 Exif segment: Orientation 6,
+/// Make `Canon`, Model `EOS 5D Mark IV`, DateTime `2026:01:02
+/// 03:04:05`, and GPS 37°46'30"N, 122°25'10"W (Phase 2 items 2.5,
+/// 2.9). Same TIFF layout as the core unit-test builder.
+pub fn exif_jpeg_rich() -> Vec<u8> {
+    fn push_u16(out: &mut Vec<u8>, value: u16) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    fn push_u32(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    fn entry(out: &mut Vec<u8>, tag: u16, typ: u16, count: u32, value: u32) {
+        push_u16(out, tag);
+        push_u16(out, typ);
+        push_u32(out, count);
+        push_u32(out, value);
+    }
+    /// TIFF type codes: ASCII = 2, SHORT = 3, LONG = 4, RATIONAL = 5.
+    const ASCII: u16 = 2;
+    const SHORT: u16 = 3;
+    const LONG: u16 = 4;
+    const RATIONAL: u16 = 5;
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II*\0");
+    push_u32(&mut tiff, 8); // IFD0 offset
+    // IFD0: 5 entries (66 bytes); data area starts at 8 + 66.
+    let data_start: u32 = 8 + 2 + 5 * 12 + 4;
+    let make_offset = data_start;
+    let model_offset = make_offset + 6; // "Canon\0"
+    let datetime_offset = model_offset + 15; // "EOS 5D Mark IV\0"
+    let gps_ifd_offset = datetime_offset + 20; // "2026:01:02 03:04:05\0"
+    push_u16(&mut tiff, 5);
+    entry(&mut tiff, 0x0112, SHORT, 1, 6); // Orientation, inline
+    entry(&mut tiff, 0x010F, ASCII, 6, make_offset);
+    entry(&mut tiff, 0x0110, ASCII, 15, model_offset);
+    entry(&mut tiff, 0x8825, LONG, 1, gps_ifd_offset); // GPSInfo
+    entry(&mut tiff, 0x0132, ASCII, 20, datetime_offset); // DateTime
+    push_u32(&mut tiff, 0); // next IFD: none
+    tiff.extend_from_slice(b"Canon\0");
+    tiff.extend_from_slice(b"EOS 5D Mark IV\0");
+    tiff.extend_from_slice(b"2026:01:02 03:04:05\0");
+    debug_assert_eq!(tiff.len() as u32, gps_ifd_offset);
+    let lat_offset = gps_ifd_offset + 2 + 4 * 12 + 4;
+    let lon_offset = lat_offset + 3 * 8;
+    push_u16(&mut tiff, 4);
+    entry(
+        &mut tiff,
+        0x0001,
+        ASCII,
+        2,
+        u32::from_le_bytes([b'N', 0, 0, 0]),
+    );
+    entry(&mut tiff, 0x0002, RATIONAL, 3, lat_offset);
+    entry(
+        &mut tiff,
+        0x0003,
+        ASCII,
+        2,
+        u32::from_le_bytes([b'W', 0, 0, 0]),
+    );
+    entry(&mut tiff, 0x0004, RATIONAL, 3, lon_offset);
+    push_u32(&mut tiff, 0); // next IFD: none
+    for rational in [37u32, 46, 30, 122, 25, 10] {
+        push_u32(&mut tiff, rational);
+        push_u32(&mut tiff, 1);
+    }
+    let jpeg = gradient_jpeg(64, 48, 95);
+    debug_assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
+    let mut app1: Vec<u8> = Vec::with_capacity(10 + tiff.len());
+    app1.extend_from_slice(&[0xFF, 0xE1]);
+    let length = u16::try_from(2 + 6 + tiff.len()).expect("EXIF segment fits");
+    app1.extend_from_slice(&length.to_be_bytes());
+    app1.extend_from_slice(b"Exif\0\0");
+    app1.extend_from_slice(&tiff);
+    let mut out = Vec::with_capacity(jpeg.len() + app1.len());
+    out.extend_from_slice(&jpeg[0..2]);
+    out.extend_from_slice(&app1);
+    out.extend_from_slice(&jpeg[2..]);
+    out
 }
 
 /// Bytes `infer` recognises as a ZIP archive (used for the

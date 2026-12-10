@@ -1,7 +1,7 @@
 # Open Drive CI (Stream 1).
 #
-# Jobs: lockfile (generates Cargo.lock when absent — this VM has no cargo,
-# so the lockfile cannot be generated locally; see COMPLIANCE.md), fmt,
+# Jobs: lockfile (regenerates Cargo.lock when absent or out of date;
+# local Cargo exists — see COMPLIANCE.md §2), fmt,
 # clippy, test, build, audit (cargo-audit report-only + cargo-deny hard
 # gate), frontend (trunk build), e2e (Playwright smoke test against the
 # real server). No `continue-on-error` except the cargo-audit step.

@@ -194,7 +194,7 @@ async fn handle_compress(payload: Value, ctx: &JobCtx) -> AppResult<()> {
     let detected_mime = match file.detected_mime.clone() {
         Some(mime) => Some(mime),
         None => {
-            let detection = classify_and_store(ctx, &file, &bytes).await?;
+            let (detection, _metadata) = classify_and_store(ctx, &file, &bytes).await?;
             detection.detected_mime
         }
     };
@@ -344,52 +344,90 @@ async fn handle_thumbnails(payload: Value, ctx: &JobCtx) -> AppResult<()> {
     // Classification + metadata are stored once at upload (FR-D2,
     // FR-D6). If the upload path deferred them, this job backfills them
     // from the same bytes before generating thumbnails.
-    let detection = classify_and_store(ctx, &file, &bytes).await?;
+    let (detection, metadata) = classify_and_store(ctx, &file, &bytes).await?;
 
-    if detection.category != FileCategory::Image {
-        return Ok(());
-    }
-    let timeout = Duration::from_secs(JOB_TIMEOUT_SECS_DEFAULT);
-    // A generation failure here is permanent, not retryable: the bytes
-    // reached the decoder only when classification called them an
-    // image, so a decode failure (or a decompression-bomb rejection)
-    // means the file has no usable thumbnails — retrying three times
-    // cannot change that. Log it and succeed without thumbnails; only
-    // a timeout stays `Internal` (transient, worth retrying).
-    let thumbnails = match tokio::time::timeout(
-        timeout,
-        run_blocking(move || generate_thumbnails(&bytes)),
-    )
-    .await
-    {
-        Ok(Ok(thumbnails)) => thumbnails,
-        Ok(Err(err)) => {
-            tracing::warn!(file_id = %file.id, error = %err, "thumbnails job: image undecodable, skipping thumbnails");
-            return Ok(());
+    match detection.category {
+        FileCategory::Image => {
+            let timeout = Duration::from_secs(JOB_TIMEOUT_SECS_DEFAULT);
+            // A generation failure here is permanent, not retryable: the bytes
+            // reached the decoder only when classification called them an
+            // image, so a decode failure (or a decompression-bomb rejection)
+            // means the file has no usable thumbnails — retrying three times
+            // cannot change that. Log it and succeed without thumbnails; only
+            // a timeout stays `Internal` (transient, worth retrying).
+            let thumbnails = match tokio::time::timeout(
+                timeout,
+                run_blocking(move || generate_thumbnails(&bytes)),
+            )
+            .await
+            {
+                Ok(Ok(thumbnails)) => thumbnails,
+                Ok(Err(err)) => {
+                    tracing::warn!(file_id = %file.id, error = %err, "thumbnails job: image undecodable, skipping thumbnails");
+                    return Ok(());
+                }
+                Err(_) => {
+                    tracing::error!(file_id = %file.id, "thumbnails job timed out");
+                    return Err(AppError::Internal);
+                }
+            };
+            for (size_px, png_bytes) in thumbnails {
+                store.put(&file.id, size_px, &png_bytes).await?;
+            }
+            Ok(())
         }
-        Err(_) => {
-            tracing::error!(file_id = %file.id, "thumbnails job timed out");
-            return Err(AppError::Internal);
+        FileCategory::Audio => {
+            // Item 2.4: embedded cover art is served through the
+            // existing thumbnail path (no second mechanism) — decode
+            // it with the same decompression-bomb caps as image
+            // thumbnails and store both sizes. No artwork (or
+            // undecodable artwork) means no thumbnail, as before.
+            let Some(artwork) = metadata.artwork else {
+                return Ok(());
+            };
+            let timeout = Duration::from_secs(JOB_TIMEOUT_SECS_DEFAULT);
+            let thumbnails = match tokio::time::timeout(
+                timeout,
+                run_blocking(move || generate_thumbnails(&artwork)),
+            )
+            .await
+            {
+                Ok(Ok(thumbnails)) => thumbnails,
+                Ok(Err(err)) => {
+                    tracing::warn!(file_id = %file.id, error = %err, "thumbnails job: audio artwork undecodable, skipping thumbnails");
+                    return Ok(());
+                }
+                Err(_) => {
+                    tracing::error!(file_id = %file.id, "thumbnails job timed out");
+                    return Err(AppError::Internal);
+                }
+            };
+            for (size_px, png_bytes) in thumbnails {
+                store.put(&file.id, size_px, &png_bytes).await?;
+            }
+            Ok(())
         }
-    };
-    for (size_px, png_bytes) in thumbnails {
-        store.put(&file.id, size_px, &png_bytes).await?;
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// Detect + extract metadata for one file's bytes and store the result
 /// through Stream 3's `apply_classification` — the single writer of the
 /// `files` classification columns (cross-stream contract). Returns the
-/// detection so the caller can use the fresh MIME instead of the
-/// possibly-stale row value.
-async fn classify_and_store(ctx: &JobCtx, file: &FileRow, bytes: &[u8]) -> AppResult<Detection> {
+/// detection and the extracted metadata, so the caller can use the
+/// fresh MIME instead of the possibly-stale row value (and, for audio,
+/// the embedded artwork without re-reading the bytes).
+async fn classify_and_store(
+    ctx: &JobCtx,
+    file: &FileRow,
+    bytes: &[u8],
+) -> AppResult<(Detection, crate::services::media::FileMetadata)> {
     let detection = detect(bytes, &file.name);
     let metadata = extract_metadata(bytes, &detection);
     let classification = to_classification(&detection, &metadata);
     let actor = Actor::new(&file.owner_id, false);
     super::files::apply_classification(&ctx.db, &actor, &file.id, &classification).await?;
-    Ok(detection)
+    Ok((detection, metadata))
 }
 
 /// Read a blob's bytes into memory, refusing to exceed the configured

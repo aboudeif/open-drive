@@ -35,6 +35,7 @@ pub mod search;
 pub mod shares;
 pub mod tus;
 pub mod versions;
+pub mod video;
 
 use crate::config::FILE_PATH_MAX_DEPTH;
 use crate::db::Db;

@@ -1272,6 +1272,27 @@ pub async fn preview_content(
 mod tests {
     use super::*;
 
+    /// Item 2.9 guard (decision D6): the share-preview item shape
+    /// carries no GPS, capture-date or owner fields — if a field is
+    /// ever added to `PreviewItem`, this test fails and forces a
+    /// deliberate decision instead of a silent leak.
+    #[test]
+    fn preview_item_shape_carries_no_gps_or_owner_fields() {
+        let item = PreviewItem {
+            id: "file-1".to_string(),
+            name: "photo.jpg".to_string(),
+            detected_mime: Some("image/jpeg".to_string()),
+            category: "image".to_string(),
+            size_bytes: Some(10),
+        };
+        let value = serde_json::to_value(&item).expect("preview item serializes");
+        let object = value.as_object().expect("preview item is an object");
+        assert_eq!(object.len(), 5);
+        for key in ["id", "name", "detected_mime", "category", "size_bytes"] {
+            assert!(object.contains_key(key), "preview item must carry {key}");
+        }
+    }
+
     #[test]
     fn role_capability_matrix_matches_fr_s1() {
         assert!(ShareRole::Viewer.can_read());

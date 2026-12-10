@@ -37,17 +37,13 @@ changes are sqlx 0.9.0 → 0.9.1 and the new pins (Rust 1.100.1, Leptos
 0.8.23, trunk 0.22.2, tower-http 0.7.1), all verified on crates.io
 2026-12-08.
 
-## 2. Cargo.lock — CANNOT be generated locally (read this first)
+## 2. Cargo.lock — committed, generated locally
 
-This VM has **no cargo/rustc** and local builds are forbidden, so no
-`Cargo.lock` exists in staging. The CI `lockfile` job
-(`.github/workflows/ci.yml`) generates it on first push to `main` and
-commits it back with `GITHUB_TOKEN`; on pull requests it generates it
-and reports that it must be merged into the branch. Until that job has
-run once, `cargo fetch --locked` would fail — so every other CI job
-uses `--locked` only when `Cargo.lock` is present and plain `cargo fetch`
-otherwise. **Do not hand-write a lockfile.** For doc 07: record that the
-lockfile is CI-generated on first push, not committed by Stream 1.
+Local Cargo exists in this VM (`~/.cargo/bin/cargo`, Rust 1.100.1,
+verified 2026-12-10): `cargo check` / `cargo test` run locally as a
+pre-CI gate. `Cargo.lock` is committed and pinned; the CI `lockfile`
+job (`.github/workflows/ci.yml`) only regenerates it when it is
+absent or out of date. **Do not hand-write a lockfile.**
 
 ## 3. Implementation choices where docs 02/03 gave no number
 
@@ -72,6 +68,7 @@ from doc 02/03; "choice" means Stream 1 chose it and documented why.
 | `KEEP_ORIGINAL_DEFAULT` | true (ON) | Doc 02 D8 (approved) |
 | `STRIP_METADATA_DEFAULT` | true (ON) | Doc 02 FR-C11 |
 | `THUMBNAIL_GRID_PX` / `THUMBNAIL_LIGHTBOX_PX` | 256 / 1280 | Doc 02 FR-D4 |
+| `AUDIO_ARTWORK_MAX_BYTES` | 8 MiB | Choice (Phase 2 item 2.4): far above any sane cover image, far below the 256 MiB job input cap — artwork above it is skipped, never fatal |
 | `MAX_IMAGE_PIXELS` | 100,000,000 (100 MP) | Choice: above any camera in MVP use, below memory-exhaustion range |
 | `MAX_DECODED_BYTES` | 512 MiB | Choice: matches a 100 MP RGBA decode budget |
 | `TEXT_EXTRACT_INPUT_MAX_BYTES` | 10 MiB | Choice: larger files stay name-searchable only (FR-Q2) |
@@ -208,4 +205,71 @@ Notes:
 
 - `tree_magic` is explicitly NOT used (unmaintained + GPL magic database — licensing trap for Apache-2.0). Detection is `infer` + `mime_guess` only.
 - `mozjpeg-sys` (transitive) needs nasm + a C compiler in CI.
-- `Cargo.lock` is CI-generated on first push, never hand-written (Stream 1 rule).
+- `Cargo.lock` is committed and pinned; the CI lockfile job only
+  regenerates it when absent or out of date (see §2).
+
+## 8. Phase 2 Batch A — media extraction (items 2.2, 2.4, 2.5, 2.8, 2.9)
+
+No new crate: the video parser is hand-rolled pure Rust
+(`crates/core/src/services/video.rs`), so `deny.toml` needs no
+change and no new licence enters the tree.
+
+- **2.2 Video metadata (decision D-07: pure-Rust, no ffprobe).**
+  ISOBMFF: `moov/mvhd` (v0 u32 / v1 u64 timescale+duration),
+  `moov/trak/tkhd` (16.16 fixed-point dimensions; v0 offsets 76/80,
+  v1 offsets 88/92), `moov/trak/mdia/minf/stbl/stsd` first
+  sample-entry fourcc stored verbatim as `codec`. Matroska/WebM:
+  EBML `Segment/Info` (`TimestampScale`, default 1,000,000 ns, +
+  `Duration`) and `Segment/Tracks` first video `TrackEntry`
+  (`CodecID`, `PixelWidth`/`PixelHeight`). Both parsers are
+  bounds-checked over `&[u8]` and never panic: an over-declared box
+  size clamps to the bytes present, a truncated file yields empty
+  (or partial) metadata. `moov` normally sits at end-of-file, so the
+  8 KiB finalize sniff usually cannot see it — the jobs' full-bytes
+  classification is the real extraction path.
+- **2.4 Audio artwork.** `lofty` `tag.pictures()`, front cover
+  preferred, else first non-empty picture; above
+  `AUDIO_ARTWORK_MAX_BYTES` (8 MiB) it is skipped with a debug log,
+  never fatal. Artwork bytes are in-memory only (`FileMetadata`,
+  never a DB column); the thumbnails job decodes them with the same
+  decompression-bomb caps as image thumbnails and stores 256/1280
+  PNGs through the existing `ThumbnailStore` — no second mechanism.
+  Only `has_artwork` is persisted (migration 0024); `FileDto`
+  serves `thumbnail_url` for audio when it is set.
+- **2.5 Image orientation + camera.** EXIF Orientation 1–8 only
+  (`Value::Short`, `get_uint(0)`); camera is `Make Model` with the
+  duplication collapsed when Model already starts with Make.
+  EXIF text is read from the raw `Value::Ascii` bytes, not
+  `display_value()` — the latter renders ASCII quoted (`"Canon"`),
+  which would have stored the quotes (found while writing the
+  tests; the same fix now also serves the EXIF capture date).
+- **2.8 Audio metadata from the full file.** `classify_staged_file`
+  re-extracts audio metadata from the full staging file on disk
+  (`Probe::open`, which seeks — no whole-file read) and merges it
+  over the sniff's values. Two root causes were fixed together: the
+  8 KiB sniff cannot see end-of-file tags, and `primary_tag()` is
+  the file type's primary tag type (ID3v2 for MP3), so an
+  ID3v1-only file read *no* tags at all — the shared
+  `audio_metadata_from_tagged` helper now falls back to
+  `first_tag()`.
+- **2.9 GPS (FR-D6, decision D6).** Latitude/longitude stored as
+  decimal degrees (migration 0024, range CHECKs in SQL and in code);
+  DMS rationals convert as deg + min/60 + sec/3600 with N/S, E/W
+  sign from the reference tags. `has_gps` now means "a usable
+  coordinate pair is stored". Coordinates appear on owner/admin
+  file DTOs only: `shares::PreviewItem` carries exactly
+  id/name/detected_mime/category/size_bytes (pinned by a unit test
+  asserting the serialized shape), and both preview SQL queries
+  select only those columns. No backfill for existing files.
+- **Migration 0024** (`migrations/0024_media_metadata.sql`): one
+  migration for all five items — `orientation`, `camera`, `codec`,
+  `has_artwork`, `gps_latitude`, `gps_longitude`, all nullable or
+  defaulted, no rebuild, no `-- no-transaction` marker.
+- **§6 self-check (Batch A):** no new user-facing strings (no new
+  error keys, no UI copy); the only new literal-bearing code is the
+  parser, whose numbers are named constants (`BOX_*`, `EBML_ID_*`,
+  `EXIF_ORIENTATION_MIN/MAX`, `GPS_*`); no new environment values;
+  no new data files. One pre-existing latent bug fixed in passing:
+  EXIF camera/date read through `display_value()` stored quoted
+  ASCII (see 2.5 above) — the camera column never stored a value
+  before this batch, so no stored data is affected.
