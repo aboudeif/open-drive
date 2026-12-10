@@ -81,6 +81,7 @@ impl ApiError {
             "rate_limited" => "error.rate_limited".to_string(),
             "csrf_failed" => "error.csrf_failed".to_string(),
             "offset_mismatch" => "error.offset_mismatch".to_string(),
+            "tus.upload_expired" => "error.upload_expired".to_string(),
             "share_password_required" => "error.share_password_required".to_string(),
             "share_expired" => "error.share_expired".to_string(),
             "share_revoked" => "error.share_revoked".to_string(),

@@ -248,6 +248,9 @@ input[type="range"] { width: 100%; max-width: 28rem; }
 }
 .upload-row progress { flex: 1; min-width: 8rem; }
 .upload-name { font-weight: 600; }
+.upload-transferred, .upload-hint { color: var(--muted); font-size: var(--text-sm); }
+.upload-actions { display: flex; gap: var(--space-1); flex-wrap: wrap; align-items: center; }
+.upload-actions .btn { padding: 0.3rem 0.6rem; font-size: 0.9rem; }
 
 /* --- File list --- */
 .breadcrumbs { display: flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; margin: var(--space-3) 0; }

@@ -25,11 +25,25 @@ pub const SEARCH_DEBOUNCE_MS: u64 = 300;
 /// Minimum search-query length in characters before a request is sent.
 pub const SEARCH_MIN_CHARS: usize = 1;
 
+/// localStorage key for the persisted in-progress tus uploads
+/// (Phase 2, item 2.1): a JSON array of upload-manager records
+/// (upload id/URL, file identity, target folder, server offset).
+/// Ungated (unlike the locale/theme keys): the pure upload-manager
+/// module references the key name in its docs/tests on the host too,
+/// and a `&str` constant is harmless off wasm.
+pub const UPLOAD_SESSIONS_STORAGE_KEY: &str = "open-drive-uploads";
+
 /// Delay in milliseconds between polls that mirror live tus progress
 /// into an upload entry (doc 02 FR-F2: progress comes from the real
 /// tus `progress` signal in `tus.rs`, never simulated; the poll only
 /// copies that signal into the rendered entry).
 pub const UPLOAD_PROGRESS_POLL_INTERVAL_MS: u64 = 100;
+
+/// Delay in milliseconds between checks of the pause flag while a tus
+/// upload is paused (Phase 2, item 2.1). The paused driver sleeps in
+/// this loop instead of busy-waiting; the current chunk always
+/// finishes first, so a pause takes effect at the next chunk boundary.
+pub const TUS_PAUSE_POLL_INTERVAL_MS: u64 = 200;
 
 /// Maximum characters in a comment body (MIRROR of core
 /// `COMMENT_MAX_CHARS`, doc 02 D5 approved: 2000).

@@ -139,3 +139,157 @@ test('the same file uploaded twice creates a new version of one row (dedup is se
   await page.goto('/files');
   await expect(page.getByTestId('file-tile').filter({ hasText: 'twice.txt' })).toHaveCount(1);
 });
+
+/** Slow every tus PATCH down so the upload stays in flight long
+ * enough to pause/cancel it: without the delay a 105 MiB loopback
+ * upload finishes in seconds. Only PATCH is delayed; creation,
+ * HEAD and the status poll run at full speed. */
+async function delayPatchRequests(page: import('@playwright/test').Page, delayMs: number) {
+  await page.route('**/api/v1/uploads/*', async (route) => {
+    if (route.request().method() === 'PATCH') {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+    await route.continue();
+  });
+}
+
+async function writeBigFile(testInfo: import('@playwright/test').TestInfo, name: string) {
+  const big = Buffer.alloc(TUS_TEST_SIZE_BYTES, 0x61);
+  const bigPath = testInfo.outputPath(name);
+  await writeFile(bigPath, big);
+  return bigPath;
+}
+
+test('tus upload in the UI pauses and resumes from the same offset', async ({ page }, testInfo) => {
+  test.setTimeout(180_000);
+  await loginAsNewUser(page);
+  await page.goto('/files');
+  await delayPatchRequests(page, 600);
+
+  const bigPath = await writeBigFile(testInfo, 'big-pause.bin');
+  await page.getByTestId('file-input').setInputFiles(bigPath);
+  const row = page.getByTestId('upload-row').filter({ hasText: 'big-pause.bin' });
+  await expect(row).toBeVisible();
+  await expect(page.getByTestId('upload-pause')).toBeVisible();
+
+  await page.getByTestId('upload-pause').click();
+  await expect(row).toContainText('Paused');
+  // While paused no bytes move: the file must not appear, and the
+  // row must stay paused (the driver halts after the current chunk).
+  await page.waitForTimeout(2000);
+  await expect(row).toContainText('Paused');
+  await expect(page.getByTestId('file-tile').filter({ hasText: 'big-pause.bin' })).toHaveCount(0);
+
+  await page.getByTestId('upload-resume').click();
+  await expect(page.getByTestId('file-tile').filter({ hasText: 'big-pause.bin' })).toBeVisible({
+    timeout: 120_000,
+  });
+});
+
+test('tus upload in the UI cancels and the server session is gone', async ({ page }, testInfo) => {
+  test.setTimeout(180_000);
+  await loginAsNewUser(page);
+  await page.goto('/files');
+  await delayPatchRequests(page, 600);
+
+  const bigPath = await writeBigFile(testInfo, 'big-cancel.bin');
+  await page.getByTestId('file-input').setInputFiles(bigPath);
+  const row = page.getByTestId('upload-row').filter({ hasText: 'big-cancel.bin' });
+  await expect(row).toBeVisible();
+  await expect(page.getByTestId('upload-cancel')).toBeVisible();
+
+  // Read the persisted session before cancelling: the panel forgets
+  // the record on cancel, so the URL must be captured first. Poll
+  // until the mirror loop has written it (the row appears first).
+  await expect
+    .poll(async () => page.evaluate(() => localStorage.getItem('open-drive-uploads')), {
+      timeout: 10_000,
+    })
+    .toBeTruthy();
+  const persisted = await page.evaluate(() => localStorage.getItem('open-drive-uploads'));
+  expect(persisted, 'session must be persisted before cancel').toBeTruthy();
+  const uploadUrl = (JSON.parse(persisted!) as Array<{ upload_url: string }>)[0].upload_url;
+  expect(uploadUrl, 'persisted record carries the upload URL').toBeTruthy();
+
+  await page.getByTestId('upload-cancel').click();
+  await expect(row).toContainText('Canceled');
+  await page.waitForTimeout(2000);
+  await expect(page.getByTestId('file-tile').filter({ hasText: 'big-cancel.bin' })).toHaveCount(0);
+
+  // The server session is terminated: its staging file and row are
+  // gone, so the status read is a 404 — no orphaned staged upload.
+  const status = await page.request.get(uploadUrl);
+  expect(status.status(), 'cancelled session must be gone server-side').toBe(404);
+});
+
+test('tus upload interrupted by a refresh resumes from the server offset', async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(240_000);
+  await loginAsNewUser(page);
+  await page.goto('/files');
+
+  // Record every PATCH offset, so the test can prove the post-refresh
+  // resume starts at the server's offset instead of byte zero.
+  const patchOffsets: number[] = [];
+  await page.route('**/api/v1/uploads/*', async (route) => {
+    const request = route.request();
+    if (request.method() === 'PATCH') {
+      patchOffsets.push(Number(request.headers()['upload-offset']));
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    }
+    await route.continue();
+  });
+
+  const bigPath = await writeBigFile(testInfo, 'big-refresh.bin');
+  await page.getByTestId('file-input').setInputFiles(bigPath);
+  const row = page.getByTestId('upload-row').filter({ hasText: 'big-refresh.bin' });
+  await expect(row).toBeVisible();
+
+  // Wait until at least one chunk is on the server and persisted,
+  // then pause: while paused no more chunks land, so the persisted
+  // offset below is exactly the offset the resume must start from.
+  await expect
+    .poll(async () => {
+      const raw = await page.evaluate(() => localStorage.getItem('open-drive-uploads'));
+      if (!raw) return 0;
+      const records = JSON.parse(raw) as Array<{ uploaded_bytes: number }>;
+      return records[0]?.uploaded_bytes ?? 0;
+    }, { timeout: 30_000 })
+    .toBeGreaterThan(0);
+  await page.getByTestId('upload-pause').click();
+  await expect(row).toContainText('Paused');
+  const persistedOffset = await page.evaluate(() => {
+    const raw = localStorage.getItem('open-drive-uploads');
+    if (!raw) return 0;
+    return (JSON.parse(raw) as Array<{ uploaded_bytes: number }>)[0]?.uploaded_bytes ?? 0;
+  });
+  expect(persistedOffset, 'a chunk must be persisted before the refresh').toBeGreaterThan(0);
+
+  // The refresh kills the page mid-upload; the route stays registered
+  // across the reload, so the resumed upload is slowed the same way.
+  const offsetsBeforeReload = patchOffsets.length;
+  await page.reload();
+  await expect(page.getByTestId('file-browser')).toBeVisible();
+  const recovered = page.getByTestId('upload-row').filter({ hasText: 'big-refresh.bin' });
+  await expect(recovered).toBeVisible();
+  await expect(recovered).toContainText('Interrupted');
+  await expect(page.getByTestId('upload-resume')).toBeVisible();
+
+  // Resume re-selects the same file (browsers cannot restore a file
+  // handle across a reload); the button opens the picker.
+  const chooserPromise = page.waitForEvent('filechooser');
+  await page.getByTestId('upload-resume').click();
+  await (await chooserPromise).setFiles(bigPath);
+
+  await expect(page.getByTestId('file-tile').filter({ hasText: 'big-refresh.bin' })).toBeVisible({
+    timeout: 120_000,
+  });
+  // The first PATCH after the reload must carry the persisted offset
+  // — the upload resumed, it did not restart from zero.
+  const postReloadOffsets = patchOffsets.slice(offsetsBeforeReload);
+  expect(postReloadOffsets.length, 'resume must send at least one chunk').toBeGreaterThan(0);
+  expect(postReloadOffsets[0], 'first resumed chunk starts at the server offset').toBe(
+    persistedOffset,
+  );
+});

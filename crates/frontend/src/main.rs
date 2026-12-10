@@ -17,6 +17,7 @@ mod i18n;
 mod pages;
 mod theme;
 mod tus;
+mod upload_manager;
 
 use leptos::prelude::*;
 use leptos_router::components::{Outlet, ParentRoute, Route, Router, Routes};

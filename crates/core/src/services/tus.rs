@@ -590,8 +590,23 @@ async fn truncate_staging(path: &Path, len: u64) -> AppResult<()> {
 
 /// Terminate an upload (tus termination extension): delete the staging
 /// file and the session row. `NotFound` when the upload does not exist.
+///
+/// Termination is idempotent over the session's end states: an expired
+/// or failed session is already unusable, so terminating it still
+/// removes its staging file and row and answers success instead of
+/// surfacing the expiry as an error (Phase 2, item 2.1: cancelling an
+/// upload whose session already expired must clean up, not fail). The
+/// promoted file record of a completed session is untouched — only
+/// the session row (and its staging file, already removed by
+/// finalization) goes away.
 pub async fn terminate_upload(db: &Db, actor: &Actor, upload_id: &str) -> AppResult<()> {
-    let session = get_upload(db, actor, upload_id).await?;
+    let session: Option<UploadSession> =
+        sqlx::query_as("SELECT * FROM uploads WHERE id = ? AND owner_id = ?")
+            .bind(upload_id)
+            .bind(&actor.user_id)
+            .fetch_optional(db.pool())
+            .await?;
+    let session = session.ok_or(AppError::NotFound)?;
     let _ = tokio::fs::remove_file(&session.staging_path).await;
     sqlx::query("DELETE FROM uploads WHERE id = ?")
         .bind(upload_id)
@@ -915,6 +930,54 @@ mod tests {
             .await
             .expect("promoted file must exist");
         assert_eq!(file.name, "hello.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn terminate_expired_upload_cleans_up_instead_of_failing() {
+        // Phase 2, item 2.1: cancelling an upload whose session already
+        // expired must remove the staging file and row (204), not
+        // surface the expiry as an error; a second terminate is
+        // NotFound (the session is gone).
+        let db = test_db().await;
+        seed_user(&db).await;
+        let dir = std::env::temp_dir().join(format!("od-tus-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = test_config(&dir);
+        let (session, _) = create_upload(
+            &db,
+            &config,
+            &actor(),
+            None,
+            4,
+            filename_metadata("gone.txt"),
+            None,
+        )
+        .await
+        .expect("create");
+        let staging = PathBuf::from(&session.staging_path);
+        assert!(staging.exists());
+        sqlx::query("UPDATE uploads SET expires_at = 0 WHERE id = ?")
+            .bind(&session.id)
+            .execute(db.pool())
+            .await
+            .expect("expire");
+        // The session reads as expired…
+        let expired = get_upload(&db, &actor(), &session.id).await;
+        assert!(matches!(expired, Err(AppError::ValidationFailed { .. })));
+        // …but terminating it succeeds and cleans up.
+        terminate_upload(&db, &actor(), &session.id)
+            .await
+            .expect("terminate expired");
+        assert!(!staging.exists());
+        let row: Option<UploadSession> = sqlx::query_as("SELECT * FROM uploads WHERE id = ?")
+            .bind(&session.id)
+            .fetch_optional(db.pool())
+            .await
+            .expect("row lookup");
+        assert!(row.is_none());
+        let again = terminate_upload(&db, &actor(), &session.id).await;
+        assert!(matches!(again, Err(AppError::NotFound)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -8,6 +8,16 @@
 //! with `HEAD` and retries with backoff, so a killed connection resumes
 //! instead of restarting (AC3 at UI scale).
 //!
+//! Phase 2, item 2.1 (Upload Manager): the driver is controllable —
+//! [`TusControl`] carries pause/cancel flags the uploads panel flips,
+//! and [`TusDriver`] exposes the live session (id/URL), offset and
+//! status as signals the store mirrors into its entries and persists
+//! for refresh recovery. [`tus_resume_upload`] resumes an existing
+//! session from the server's offset after reconciling it first; it
+//! never restarts from byte zero while a valid session exists. A
+//! cancelled upload terminates the server session (DELETE), so no
+//! orphaned staged upload is left behind.
+//!
 //! Checksum extension: NOT sent by this client. The browser has no
 //! streaming hash available without extra work, and the server verifies
 //! integrity end-to-end after promotion (doc 02 NFR-R3). If Stream 3
@@ -20,12 +30,13 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::api::{
-    ApiError, FileItem, fetch_response, get_file, list_files, response_header, response_text,
-    sleep_ms,
+    ApiError, FileItem, fetch_json, fetch_response, get_file, list_files, response_header,
+    response_text, sleep_ms,
 };
 use crate::constants::{
     API_BASE, TUS_CHUNK_BYTES, TUS_COMPLETION_POLL_ATTEMPTS, TUS_COMPLETION_POLL_INTERVAL_MS,
-    TUS_MAX_ATTEMPTS, TUS_RETRY_BASE_DELAY_MS, TUS_RETRY_MAX_DELAY_MS, TUS_RETRY_MAX_EXPONENT,
+    TUS_MAX_ATTEMPTS, TUS_PAUSE_POLL_INTERVAL_MS, TUS_RETRY_BASE_DELAY_MS, TUS_RETRY_MAX_DELAY_MS,
+    TUS_RETRY_MAX_EXPONENT,
 };
 
 /// tus protocol version header value.
@@ -33,6 +44,16 @@ const TUS_RESUMABLE: &str = "1.0.0";
 
 /// `Content-Type` for tus chunk requests.
 const TUS_CONTENT_TYPE: &str = "application/offset+octet-stream";
+
+/// Error code for an upload the user cancelled ([`TusControl::cancelled`]).
+/// Not a server code: the driver reports it when it aborts on purpose,
+/// so the panel can show `Canceled` instead of `Failed`.
+pub const TUS_CANCELLED_CODE: &str = "cancelled";
+
+/// Error code the server reports for an expired upload session
+/// (HTTP 410, `tus.upload_expired`). Carried through [`ApiError::code`]
+/// so the panel can show the expired-session state.
+pub const TUS_EXPIRED_CODE: &str = "tus.upload_expired";
 
 /// Upload progress state, rendered by [`crate::components::upload_zone`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,12 +64,85 @@ pub enum TusStatus {
     Uploading,
     /// A chunk failed; re-reading the offset before retrying.
     Resuming,
+    /// Halted by the user; the server session and offset are kept.
+    Paused,
     /// Waiting for the server to promote the upload to a file.
     Processing,
     /// Done; the file exists.
     Done,
     /// Failed (the error code is on the upload entry, not here).
     Failed,
+    /// Aborted by the user; the server session was terminated.
+    Cancelled,
+}
+
+/// Pause/cancel flags for one tus upload, flipped by the uploads panel
+/// and read by the driver between chunks. Signals (not atomics) so the
+/// panel and the driver share them without extra plumbing; created by
+/// the caller inside a reactive owner (the upload zone).
+#[derive(Debug, Clone, Copy)]
+pub struct TusControl {
+    /// When set, the driver stops sending chunks after the current one
+    /// finishes and waits until the flag clears.
+    pub paused: RwSignal<bool>,
+    /// When set, the driver aborts after the current chunk, terminates
+    /// the server session, and reports [`TUS_CANCELLED_CODE`].
+    pub cancelled: RwSignal<bool>,
+}
+
+impl TusControl {
+    /// Fresh control, neither paused nor cancelled.
+    pub fn new() -> Self {
+        Self {
+            paused: RwSignal::new(false),
+            cancelled: RwSignal::new(false),
+        }
+    }
+}
+
+impl Default for TusControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Live signals for one tus upload, written by the driver and mirrored
+/// by the upload store into its entry (and, for the session/offset,
+/// persisted for refresh recovery).
+#[derive(Debug, Clone, Copy)]
+pub struct TusDriver {
+    /// 0.0–1.0 from real chunk offsets.
+    pub progress: RwSignal<f64>,
+    /// Transport status.
+    pub status: RwSignal<TusStatus>,
+    /// The tus upload id, once the session exists.
+    pub upload_id: RwSignal<Option<String>>,
+    /// The tus upload URL, once the session exists.
+    pub upload_url: RwSignal<Option<String>>,
+    /// Bytes the server confirmed, updated after every chunk.
+    pub offset: RwSignal<u64>,
+    /// Pause/cancel flags.
+    pub control: TusControl,
+}
+
+impl TusDriver {
+    /// Fresh driver with zeroed signals and a fresh [`TusControl`].
+    pub fn new() -> Self {
+        Self {
+            progress: RwSignal::new(0.0),
+            status: RwSignal::new(TusStatus::Creating),
+            upload_id: RwSignal::new(None),
+            upload_url: RwSignal::new(None),
+            offset: RwSignal::new(0),
+            control: TusControl::new(),
+        }
+    }
+}
+
+impl Default for TusDriver {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// tus `Upload-Metadata` values are base64-encoded.
@@ -104,6 +198,20 @@ fn error_from_body(body: &str) -> (String, Option<String>) {
     (code, request_id)
 }
 
+/// Whether this error means the server session is expired (410
+/// `tus.upload_expired`). The panel maps it to the expired-session
+/// state instead of a generic failure.
+pub fn is_session_expired(err: &ApiError) -> bool {
+    err.code == TUS_EXPIRED_CODE || err.status == 410
+}
+
+/// Whether this error means the server session no longer exists at
+/// all (404, or expired): there is nothing to resume, and the panel
+/// must say so rather than silently restarting from zero.
+pub fn is_session_gone(err: &ApiError) -> bool {
+    is_session_expired(err) || err.status == 404 || err.code == "not_found"
+}
+
 /// Read the `Upload-Offset` header as a byte offset.
 fn upload_offset(response: &web_sys::Response) -> Result<u64, ApiError> {
     response_header(response, "Upload-Offset")
@@ -127,9 +235,7 @@ async fn wait_for_file(
     for _ in 0..TUS_COMPLETION_POLL_ATTEMPTS {
         // Primary: the upload session reports its file id.
         let session_url = format!("{API_BASE}/uploads/{}", crate::api::url_encode(upload_id));
-        if let Ok(session) =
-            crate::api::fetch_json::<UploadSession>("GET", &session_url, None).await
-        {
+        if let Ok(session) = fetch_json::<TusSessionInfo>("GET", &session_url, None).await {
             if session.status == "completed"
                 && let Some(file_id) = session.file_id
             {
@@ -161,32 +267,84 @@ async fn wait_for_file(
     })
 }
 
-/// Minimal upload-session shape for the completion poll (ASSUMED).
+/// Upload-session shape from `GET /api/v1/uploads/{id}` (enveloped).
 #[derive(Debug, Clone, serde::Deserialize, Default)]
 #[serde(default)]
-struct UploadSession {
-    id: String,
-    status: String,
-    file_id: Option<String>,
+pub struct TusSessionInfo {
+    /// The tus upload id.
+    pub id: String,
+    /// Session status (`created`/`uploading`/`processing`/`completed`/
+    /// `failed`/`expired`).
+    pub status: String,
+    /// The promoted file's id, once the upload completes.
+    pub file_id: Option<String>,
+    /// Declared total size in bytes.
+    pub upload_length: u64,
+    /// Bytes the server holds.
+    pub upload_offset: u64,
 }
 
-/// Upload `file` with tus, reporting progress (0.0–1.0) and status on the
-/// given signals. Returns the promoted [`FileItem`].
+/// Reconcile one upload session with the server (`GET` status).
+/// Returns the session as the server sees it; a 404/410 surfaces as
+/// `not_found` / `tus.upload_expired` (see [`is_session_gone`]).
+pub async fn fetch_upload_session(upload_url: &str) -> Result<TusSessionInfo, ApiError> {
+    fetch_json::<TusSessionInfo>("GET", upload_url, None).await
+}
+
+/// Terminate a tus upload session (`DELETE`, tus termination
+/// extension): the server deletes the staging file and the session
+/// row. A 404/410 means the session is already gone, which is the
+/// outcome cancel wanted anyway, so it counts as success.
+pub async fn terminate_upload_session(upload_url: &str) -> Result<(), ApiError> {
+    let response = fetch_response(
+        "DELETE",
+        upload_url,
+        &[("Tus-Resumable", TUS_RESUMABLE)],
+        None,
+    )
+    .await?;
+    if (200..300).contains(&response.status())
+        || response.status() == 404
+        || response.status() == 410
+    {
+        return Ok(());
+    }
+    let body = response_text(&response).await;
+    let (code, request_id) = error_from_body(&body);
+    Err(ApiError {
+        status: response.status(),
+        code,
+        request_id,
+    })
+}
+
+/// Upload `file` with tus, reporting progress (0.0–1.0) and status on
+/// the driver's signals. Returns the promoted [`FileItem`].
 ///
 /// Falls back to nothing: if tus itself is unavailable the caller
 /// (upload zone) reports the failure and offers the small-file path for
 /// files under the multipart cap. A tus failure is never silently
 /// downgraded to a non-resumable upload for a large file (doc 02 FR-F2:
 /// a single-request upload MUST NOT be the only path for large files).
+///
+/// Pause: the driver stops after the current chunk and waits while
+/// [`TusControl::paused`] is set; resume continues from the same
+/// server offset (re-read with `HEAD` on the first chunk after
+/// resume). Cancel: the driver aborts, terminates the server session,
+/// and reports [`TUS_CANCELLED_CODE`].
+///
+/// A terminal chunk failure does NOT delete the server session any
+/// more: the session stays resumable, so a failed upload can resume
+/// from its offset instead of restarting from zero (Phase 2, item
+/// 2.1). Cancelling is what terminates a session.
 pub async fn tus_upload(
     file: &web_sys::File,
     parent_id: Option<&str>,
-    progress: RwSignal<f64>,
-    status: RwSignal<TusStatus>,
+    driver: &TusDriver,
 ) -> Result<FileItem, ApiError> {
     let size = file.size() as u64;
     let name = file.name();
-    status.set(TusStatus::Creating);
+    driver.status.set(TusStatus::Creating);
 
     // Creation. Metadata carries the file name and destination folder.
     // Owned header values are bound first so the header list borrows
@@ -235,47 +393,141 @@ pub async fn tus_upload(
     } else {
         format!("{API_BASE}/uploads/{upload_id}")
     };
+    driver.upload_id.set(Some(upload_id.clone()));
+    driver.upload_url.set(Some(upload_url.clone()));
 
-    // Offset loop: HEAD to learn the server offset, PATCH one chunk,
-    // repeat. A failed PATCH re-HEADs and retries from the true offset.
-    let mut offset = head_offset(&upload_url).await?;
+    upload_from_offset(file, parent_id, &upload_id, &upload_url, driver).await
+}
+
+/// Resume an existing tus session with `file` (the same file, matched
+/// by the caller against the persisted record). Reconciles with the
+/// server FIRST: `HEAD` reads the true offset, and a gone session
+/// (404/410) is reported as-is — never restarted from zero silently.
+/// When the server already holds every byte, finalization is awaited
+/// instead of re-sending anything.
+pub async fn tus_resume_upload(
+    file: &web_sys::File,
+    upload_id: &str,
+    upload_url: &str,
+    parent_id: Option<&str>,
+    driver: &TusDriver,
+) -> Result<FileItem, ApiError> {
+    let size = file.size() as u64;
+    let name = file.name();
+    driver.status.set(TusStatus::Resuming);
+    driver.upload_id.set(Some(upload_id.to_string()));
+    driver.upload_url.set(Some(upload_url.to_string()));
+    // Reconcile before sending anything.
+    let offset = head_offset(upload_url).await?;
+    if offset >= size {
+        // Every byte is already on the server (e.g. the final PATCH
+        // landed and the page died before the client saw it): wait
+        // for promotion instead of sending a duplicate chunk.
+        driver.progress.set(1.0);
+        driver.offset.set(size);
+        driver.status.set(TusStatus::Processing);
+        let file = wait_for_file(upload_id, parent_id, &name, size).await?;
+        driver.status.set(TusStatus::Done);
+        return Ok(file);
+    }
+    driver.offset.set(offset);
+    driver.progress.set(offset as f64 / size as f64);
+    upload_from_offset(file, parent_id, upload_id, upload_url, driver).await
+}
+
+/// Chunk loop shared by [`tus_upload`] (fresh session, offset 0) and
+/// [`tus_resume_upload`] (reconciled offset): `HEAD` to learn the
+/// server offset, `PATCH` one chunk, repeat. A failed `PATCH` re-HEADs
+/// and retries from the true offset. Pause halts the loop between
+/// chunks; cancel terminates the session and reports
+/// [`TUS_CANCELLED_CODE`].
+async fn upload_from_offset(
+    file: &web_sys::File,
+    parent_id: Option<&str>,
+    upload_id: &str,
+    upload_url: &str,
+    driver: &TusDriver,
+) -> Result<FileItem, ApiError> {
+    let size = file.size() as u64;
+    let name = file.name();
+    let mut offset = head_offset(upload_url).await?;
+    driver.offset.set(offset);
+    if size > 0 {
+        driver.progress.set(offset as f64 / size as f64);
+    }
     let mut attempts = 0u32;
-    status.set(TusStatus::Uploading);
+    driver.status.set(TusStatus::Uploading);
     while offset < size {
+        // Pause: wait here (the current chunk, if any, already
+        // finished) until the user resumes or cancels.
+        while driver.control.paused.get_untracked() {
+            if driver.control.cancelled.get_untracked() {
+                return cancel_upload(upload_url, driver).await;
+            }
+            driver.status.set(TusStatus::Paused);
+            sleep_ms(TUS_PAUSE_POLL_INTERVAL_MS).await;
+        }
+        if driver.control.cancelled.get_untracked() {
+            return cancel_upload(upload_url, driver).await;
+        }
+        driver.status.set(TusStatus::Uploading);
         let end = offset.saturating_add(TUS_CHUNK_BYTES as u64).min(size);
-        let chunk_result = patch_chunk(file, &upload_url, offset, end).await;
+        let chunk_result = patch_chunk(file, upload_url, offset, end).await;
         match chunk_result {
             Ok(new_offset) => {
                 offset = new_offset;
                 attempts = 0;
-                progress.set(offset as f64 / size as f64);
+                driver.offset.set(offset);
+                driver.progress.set(offset as f64 / size as f64);
             }
             Err(err) => {
+                // A cancel that landed mid-chunk surfaces as a failed
+                // PATCH; treat the flag as authoritative.
+                if driver.control.cancelled.get_untracked() {
+                    return cancel_upload(upload_url, driver).await;
+                }
                 attempts += 1;
                 if attempts >= TUS_MAX_ATTEMPTS {
-                    status.set(TusStatus::Failed);
-                    let _ = fetch_response("DELETE", &upload_url, &[], None).await;
+                    driver.status.set(TusStatus::Failed);
                     return Err(err);
                 }
-                status.set(TusStatus::Resuming);
+                driver.status.set(TusStatus::Resuming);
                 let delay = TUS_RETRY_BASE_DELAY_MS
                     .saturating_mul(1 << attempts.min(TUS_RETRY_MAX_EXPONENT))
                     .min(TUS_RETRY_MAX_DELAY_MS);
                 sleep_ms(delay).await;
-                offset = head_offset(&upload_url).await?;
-                status.set(TusStatus::Uploading);
+                offset = head_offset(upload_url).await?;
+                driver.offset.set(offset);
+                driver.status.set(TusStatus::Uploading);
             }
         }
     }
 
-    progress.set(1.0);
-    status.set(TusStatus::Processing);
-    let file = wait_for_file(&upload_id, parent_id, &name, size).await?;
-    status.set(TusStatus::Done);
+    driver.progress.set(1.0);
+    driver.offset.set(size);
+    driver.status.set(TusStatus::Processing);
+    let file = wait_for_file(upload_id, parent_id, &name, size).await?;
+    driver.status.set(TusStatus::Done);
     Ok(file)
 }
 
-/// `HEAD` the upload URL and return the server-side offset.
+/// Cancel the in-flight upload: terminate the server session (best
+/// effort — a session the server already dropped is gone either way)
+/// and report the cancel code.
+async fn cancel_upload(upload_url: &str, driver: &TusDriver) -> Result<FileItem, ApiError> {
+    driver.status.set(TusStatus::Cancelled);
+    let _ = terminate_upload_session(upload_url).await;
+    Err(ApiError {
+        status: 0,
+        code: TUS_CANCELLED_CODE.to_string(),
+        request_id: None,
+    })
+}
+
+/// `HEAD` the upload URL and return the server-side offset. A 410
+/// reports `tus.upload_expired` and a 404 reports `not_found` (the
+/// response body is empty on `HEAD`, so the code comes from the
+/// status, not the body).
 async fn head_offset(upload_url: &str) -> Result<u64, ApiError> {
     let response = fetch_response(
         "HEAD",
@@ -285,9 +537,14 @@ async fn head_offset(upload_url: &str) -> Result<u64, ApiError> {
     )
     .await?;
     if !(200..300).contains(&response.status()) {
+        let code = match response.status() {
+            410 => TUS_EXPIRED_CODE.to_string(),
+            404 => "not_found".to_string(),
+            _ => error_from_body(&response_text(&response).await).0,
+        };
         return Err(ApiError {
             status: response.status(),
-            code: "generic".to_string(),
+            code,
             request_id: None,
         });
     }
@@ -352,5 +609,32 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"hello.txt"), "aGVsbG8udHh0");
+    }
+
+    #[test]
+    fn session_gone_covers_expired_and_missing_but_not_other_errors() {
+        let expired = ApiError {
+            status: 410,
+            code: TUS_EXPIRED_CODE.to_string(),
+            request_id: None,
+        };
+        assert!(is_session_expired(&expired));
+        assert!(is_session_gone(&expired));
+        let missing = ApiError {
+            status: 404,
+            code: "not_found".to_string(),
+            request_id: None,
+        };
+        assert!(!is_session_expired(&missing));
+        assert!(is_session_gone(&missing));
+        let network = ApiError::network();
+        assert!(!is_session_expired(&network));
+        assert!(!is_session_gone(&network));
+        let generic = ApiError {
+            status: 500,
+            code: "generic".to_string(),
+            request_id: None,
+        };
+        assert!(!is_session_gone(&generic));
     }
 }

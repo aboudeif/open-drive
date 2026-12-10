@@ -9,16 +9,30 @@
 //! Upload state lives in a context-provided [`UploadStore`] (one per
 //! app), so the drop zone on the Files page and the floating
 //! [`UploadsPanel`] (rendered in the app shell, visible on every page)
-//! share it. Progress comes from the real tus `progress` signal in
-//! `tus.rs` — a poll loop copies that signal into the entry; nothing
-//! is simulated or faked. Multipart uploads have no progress events,
-//! so they render an indeterminate bar until they finish.
+//! share it. Progress comes from the real tus signals in `tus.rs` — a
+//! poll loop copies those signals into the entry; nothing is simulated
+//! or faked. Multipart uploads have no progress events, so they render
+//! an indeterminate bar until they finish.
+//!
+//! Phase 2, item 2.1 (Upload Manager, doc 09 §12): tus uploads can be
+//! paused, resumed and cancelled from the panel. Pause halts the chunk
+//! loop (the server session and offset are kept); resume continues
+//! from the same offset; cancel terminates the server session (DELETE)
+//! so no orphaned staged upload remains. In-progress tus sessions are
+//! persisted to localStorage ([`crate::upload_manager`]) and, after a
+//! page refresh, the panel lists the interrupted uploads: resuming
+//! asks the user to re-select the same file (browsers cannot restore
+//! a file handle across a reload), reconciles with the server FIRST,
+//! and only then sends bytes from the server's offset. A session the
+//! server no longer has is shown as expired — never silently restarted
+//! from zero.
 //!
 //! Every entry reports progress and a locale-mapped error; nothing is
 //! logged to the console and no file content ever leaves the upload
-//! requests. Failed rows retain their browser file handle and destination
-//! for a user-initiated retry during the current app session; finished rows
-//! can be dismissed.
+//! requests. Failed rows retain their browser file handle and
+//! destination for a user-initiated retry during the current app
+//! session; finished rows can be dismissed (dismissing never deletes
+//! the uploaded file).
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -26,8 +40,16 @@ use web_sys::HtmlInputElement;
 
 use crate::api::{ApiError, sleep_ms, upload_small};
 use crate::constants::{PERCENT_SCALE, SMALL_UPLOAD_MAX_BYTES, UPLOAD_PROGRESS_POLL_INTERVAL_MS};
+use crate::format::format_size;
 use crate::i18n::{tr, tr_params};
-use crate::tus::{TusStatus, tus_upload};
+use crate::tus::{
+    TUS_CANCELLED_CODE, TusDriver, TusStatus, fetch_upload_session, is_session_gone,
+    terminate_upload_session, tus_resume_upload, tus_upload,
+};
+use crate::upload_manager::{
+    PersistedUpload, ReconcileOutcome, UploadState, decide_reconcile, file_matches_record,
+    parse_records, serialize_records,
+};
 
 /// One in-flight or finished upload, rendered as a progress row.
 #[derive(Clone)]
@@ -37,26 +59,44 @@ pub struct UploadEntry {
     pub id: u64,
     /// File name (data from the user's own file picker, not UI copy).
     pub name: String,
+    /// Declared total size in bytes.
+    pub size_bytes: u64,
+    /// Bytes the server confirmed (real tus offsets; 0 for multipart
+    /// until it finishes).
+    pub uploaded_bytes: u64,
     /// 0.0–1.0 while a tus upload reports real progress; `None` while
     /// a multipart upload is in flight (no progress events exist for
     /// it — the bar renders indeterminate, never faked).
     pub progress: Option<f64>,
-    /// Locale key of the status line, or `None` while uploading.
-    pub status_key: Option<String>,
+    /// Display state (doc 09 §12.1); the status line is the state's
+    /// locale key, so the row can never show a state it has no copy for.
+    pub state: UploadState,
     /// Rendered failure message, when failed (already localized;
     /// the server request id is appended when present).
     pub error_message: Option<String>,
-    /// Whether the upload finished successfully.
-    pub done: bool,
     /// The browser-owned file handle is retained for a user-initiated retry
     /// during this app session. It is deliberately never persisted: browsers
-    /// cannot safely restore a file handle after a full reload.
-    pub file: web_sys::File,
+    /// cannot safely restore a file handle after a full reload, so a
+    /// recovered entry carries `None` until the user re-selects the file.
+    pub file: Option<web_sys::File>,
     /// Destination captured when the upload was started, so retry does not
     /// accidentally send a file to whichever folder is currently open.
     pub parent_id: Option<String>,
     /// Refreshes the originating listing after a successful retry.
     pub on_uploaded: Callback<()>,
+    /// The tus upload id, once the session exists (persisted for
+    /// refresh recovery).
+    pub upload_id: Option<String>,
+    /// The tus upload URL, once the session exists (persisted for
+    /// refresh recovery).
+    pub upload_url: Option<String>,
+    /// Live tus driver for pause/cancel/resume while the transport
+    /// runs; `None` for multipart uploads (single request — nothing
+    /// to pause) and for recovered entries (no transport yet).
+    pub driver: Option<TusDriver>,
+    /// `File.last_modified` at enqueue time, for the re-select
+    /// identity check (persisted with the record).
+    pub last_modified_ms: Option<i64>,
 }
 
 /// Shared upload state, provided once at the app root.
@@ -68,6 +108,9 @@ pub struct UploadStore {
     pub next_id: RwSignal<u64>,
     /// Whether the floating panel is collapsed to its header.
     pub collapsed: RwSignal<bool>,
+    /// Entry id awaiting a re-selected file (the panel's resume file
+    /// input serves exactly one entry at a time).
+    pub resume_target: RwSignal<Option<u64>>,
 }
 
 /// Provide the upload store in context. Called once at the app root.
@@ -76,14 +119,199 @@ pub fn provide_uploads() -> UploadStore {
         entries: RwSignal::new(Vec::new()),
         next_id: RwSignal::new(0),
         collapsed: RwSignal::new(false),
+        resume_target: RwSignal::new(None),
     };
     provide_context(store);
+    recover_persisted_uploads(store);
     store
 }
 
 /// Read the upload store from context.
 pub fn use_uploads() -> UploadStore {
     expect_context::<UploadStore>()
+}
+
+/// Read the persisted tus sessions from localStorage. A missing or
+/// corrupt store yields no records (the panel starts empty) rather
+/// than failing the page load.
+fn read_persisted() -> Vec<PersistedUpload> {
+    let Some(storage) = web_sys::window().and_then(|window| window.local_storage().ok().flatten())
+    else {
+        return Vec::new();
+    };
+    let raw = storage
+        .get_item(crate::constants::UPLOAD_SESSIONS_STORAGE_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    parse_records(&raw)
+}
+
+/// Write the persisted tus sessions to localStorage (best effort: a
+/// storage failure must never fail an upload).
+fn write_persisted(records: &[PersistedUpload]) {
+    if let Some(storage) =
+        web_sys::window().and_then(|window| window.local_storage().ok().flatten())
+    {
+        let _ = storage.set_item(
+            crate::constants::UPLOAD_SESSIONS_STORAGE_KEY,
+            &serialize_records(records),
+        );
+    }
+}
+
+/// Persist one entry's session (insert or replace by upload id), when
+/// it has a live tus session. Entries without a session (multipart,
+/// or not started yet) leave the store untouched.
+fn persist_entry(entry: &UploadEntry) {
+    let Some(upload_id) = entry.upload_id.clone() else {
+        return;
+    };
+    let Some(upload_url) = entry.upload_url.clone() else {
+        return;
+    };
+    let record = PersistedUpload {
+        version: crate::upload_manager::PERSISTED_UPLOAD_VERSION,
+        upload_id,
+        upload_url,
+        name: entry.name.clone(),
+        size_bytes: entry.size_bytes,
+        uploaded_bytes: entry.uploaded_bytes,
+        parent_id: entry.parent_id.clone(),
+        last_modified_ms: entry.last_modified_ms,
+        updated_at_ms: js_sys::Date::now() as i64,
+    };
+    let mut records = read_persisted();
+    if let Some(existing) = records
+        .iter_mut()
+        .find(|existing| existing.upload_id == record.upload_id)
+    {
+        *existing = record;
+    } else {
+        records.push(record);
+    }
+    write_persisted(&records);
+}
+
+/// Drop one upload id from the persisted store (completed, cancelled,
+/// or dismissed — nothing left to recover).
+fn forget_persisted(upload_id: &str) {
+    let mut records = read_persisted();
+    let before = records.len();
+    records.retain(|record| record.upload_id != upload_id);
+    if records.len() != before {
+        write_persisted(&records);
+    }
+}
+
+/// Restore interrupted uploads after a refresh (doc 09 §12.3): every
+/// persisted record becomes an `Interrupted` entry, then each is
+/// reconciled with the server before any byte is sent. A live session
+/// stays resumable at the server's offset; an already-completed one
+/// becomes `Completed` (its record is dropped — the file is in the
+/// listing); a gone one becomes `Expired` (its record is kept, so the
+/// row survives until dismissed); an unreachable server leaves the
+/// entry `Interrupted` and the resume attempt reconciles again.
+fn recover_persisted_uploads(store: UploadStore) {
+    let records = read_persisted();
+    if records.is_empty() {
+        return;
+    }
+    for record in records {
+        let id = store.next_id.get_untracked();
+        store.next_id.set(id + 1);
+        let progress = if record.size_bytes > 0 {
+            Some(record.uploaded_bytes as f64 / record.size_bytes as f64)
+        } else {
+            None
+        };
+        store.entries.update(|list| {
+            list.push(UploadEntry {
+                id,
+                name: record.name.clone(),
+                size_bytes: record.size_bytes,
+                uploaded_bytes: record.uploaded_bytes,
+                progress,
+                state: UploadState::Interrupted,
+                error_message: None,
+                file: None,
+                parent_id: record.parent_id.clone(),
+                on_uploaded: Callback::new(|_| {}),
+                upload_id: Some(record.upload_id.clone()),
+                upload_url: Some(record.upload_url.clone()),
+                driver: None,
+                last_modified_ms: record.last_modified_ms,
+            });
+        });
+        let entries = store.entries;
+        let upload_url = record.upload_url.clone();
+        let upload_id = record.upload_id.clone();
+        spawn_local(async move {
+            let outcome = match fetch_upload_session(&upload_url).await {
+                Ok(session) => {
+                    decide_reconcile(Ok((session.status, session.upload_offset, session.file_id)))
+                }
+                Err(err) => decide_reconcile(Err(err.code)),
+            };
+            match outcome {
+                ReconcileOutcome::Resumable { server_offset } => {
+                    entries.update(|list| {
+                        if let Some(entry) = list
+                            .iter_mut()
+                            .find(|entry| entry.upload_id.as_deref() == Some(upload_id.as_str()))
+                        {
+                            entry.uploaded_bytes = server_offset;
+                            if entry.size_bytes > 0 {
+                                entry.progress =
+                                    Some(server_offset as f64 / entry.size_bytes as f64);
+                            }
+                        }
+                    });
+                }
+                ReconcileOutcome::AlreadyCompleted { .. } => {
+                    entries.update(|list| {
+                        if let Some(entry) = list
+                            .iter_mut()
+                            .find(|entry| entry.upload_id.as_deref() == Some(upload_id.as_str()))
+                        {
+                            entry.state = UploadState::Completed;
+                            entry.progress = Some(1.0);
+                            entry.uploaded_bytes = entry.size_bytes;
+                        }
+                    });
+                    forget_persisted(&upload_id);
+                }
+                ReconcileOutcome::Expired => {
+                    entries.update(|list| {
+                        if let Some(entry) = list
+                            .iter_mut()
+                            .find(|entry| entry.upload_id.as_deref() == Some(upload_id.as_str()))
+                        {
+                            entry.state = UploadState::Expired;
+                        }
+                    });
+                }
+                ReconcileOutcome::Unknown => {
+                    // Leave the entry Interrupted; the resume attempt
+                    // reconciles again.
+                }
+            }
+        });
+    }
+}
+
+/// Map a live tus status onto the panel state. `Resuming` (a chunk
+/// retry) still shows as uploading: bytes are expected to move.
+fn state_for_tus_status(status: TusStatus) -> UploadState {
+    match status {
+        TusStatus::Creating => UploadState::Preparing,
+        TusStatus::Uploading | TusStatus::Resuming => UploadState::Uploading,
+        TusStatus::Paused => UploadState::Paused,
+        TusStatus::Processing => UploadState::Finalizing,
+        TusStatus::Done => UploadState::Completed,
+        TusStatus::Failed => UploadState::Failed,
+        TusStatus::Cancelled => UploadState::Canceled,
+    }
 }
 
 /// Start one upload and add its durable-in-session queue entry. Keeping this
@@ -97,6 +325,7 @@ fn enqueue_upload(
 ) {
     let name = file.name();
     let size = file.size() as u64;
+    let last_modified_ms = Some(file.last_modified() as i64);
     let entries = store.entries;
     let id = store.next_id.get_untracked();
     store.next_id.set(id + 1);
@@ -104,34 +333,134 @@ fn enqueue_upload(
         list.push(UploadEntry {
             id,
             name: name.clone(),
+            size_bytes: size,
+            uploaded_bytes: 0,
             progress: None,
-            status_key: Some("upload.uploading".to_string()),
+            state: UploadState::Queued,
             error_message: None,
-            done: false,
-            file: file.clone(),
+            file: Some(file.clone()),
             parent_id: parent_id.clone(),
             on_uploaded,
+            upload_id: None,
+            upload_url: None,
+            driver: None,
+            last_modified_ms,
         });
     });
+    start_transport(store, id, file, parent_id, None, false);
+}
 
-    // The tus progress/status signals are mirrored from real transport
-    // events; multipart remains indeterminate until it has a result.
-    let progress: RwSignal<f64> = RwSignal::new(0.0);
-    let status: RwSignal<TusStatus> = RwSignal::new(TusStatus::Creating);
+/// Run (or re-run) the transport for entry `id` with `file`:
+/// a fresh tus session, or a resume of `resume`'s existing session
+/// (reconciled first — see [`tus_resume_upload`]). Creates a fresh
+/// driver, spawns the mirror loop that copies its live signals into
+/// the entry (and persists the session), and spawns the upload task.
+/// Multipart (small) files bypass tus and the driver entirely, unless
+/// `force_tus` is set (the 413 fallback: the server already refused
+/// the multipart path once, so retrying it would loop forever).
+fn start_transport(
+    store: UploadStore,
+    id: u64,
+    file: web_sys::File,
+    parent_id: Option<String>,
+    resume: Option<(String, String)>,
+    force_tus: bool,
+) {
+    let size = file.size() as u64;
+    let entries = store.entries;
+    // A tus upload gets a live driver; a multipart upload does not.
+    let driver = if size > SMALL_UPLOAD_MAX_BYTES || resume.is_some() || force_tus {
+        Some(TusDriver::new())
+    } else {
+        None
+    };
+    entries.update(|list| {
+        if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+            entry.driver = driver;
+            entry.state = UploadState::Preparing;
+            entry.error_message = None;
+            entry.file = Some(file.clone());
+            if let Some((upload_id, upload_url)) = &resume {
+                entry.upload_id = Some(upload_id.clone());
+                entry.upload_url = Some(upload_url.clone());
+            }
+        }
+    });
+    let Some(driver) = driver else {
+        // Multipart path: one request, indeterminate progress.
+        let entries_for_upload = entries;
+        entries_for_upload.update(|list| {
+            if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                entry.state = UploadState::Uploading;
+            }
+        });
+        spawn_local(async move {
+            let result = upload_small(parent_id.as_deref(), &file).await;
+            match result {
+                Ok(_) => {
+                    entries_for_upload.update(|list| {
+                        if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                            entry.progress = Some(1.0);
+                            entry.uploaded_bytes = entry.size_bytes;
+                            entry.state = UploadState::Completed;
+                            entry.error_message = None;
+                        }
+                    });
+                    if let Some(entry) = entries_for_upload
+                        .get_untracked()
+                        .into_iter()
+                        .find(|entry| entry.id == id)
+                    {
+                        entry.on_uploaded.run(());
+                    }
+                }
+                Err(err) if err.code == "payload_too_large" => {
+                    // The server disagrees about the cap: fall back
+                    // to tus with a driver (same entry, same id).
+                    // `force_tus` stops this from looping back here.
+                    start_transport(store, id, file, parent_id, None, true);
+                }
+                Err(err) => {
+                    entries_for_upload.update(|list| {
+                        if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                            entry.progress = None;
+                            entry.state = UploadState::Failed;
+                            entry.error_message = Some(err.message());
+                        }
+                    });
+                }
+            }
+        });
+        return;
+    };
+
+    // The tus progress/status/offset signals are mirrored from real
+    // transport events; the session is persisted as soon as it exists
+    // and after every chunk, so a refresh can recover the upload.
+    // Writes are throttled to actual changes (a new session id, or a
+    // moved offset) instead of every 100 ms poll.
     let finished: RwSignal<bool> = RwSignal::new(false);
     let entries_for_mirror = entries;
     spawn_local(async move {
+        let mut last_persisted_offset: Option<u64> = None;
         loop {
             sleep_ms(UPLOAD_PROGRESS_POLL_INTERVAL_MS).await;
             if finished.get_untracked() {
                 break;
             }
-            let value = progress.get_untracked();
+            let value = driver.progress.get_untracked();
+            let offset = driver.offset.get_untracked();
+            let status = driver.status.get_untracked();
             entries_for_mirror.update(|list| {
                 if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
                     entry.progress = Some(value);
-                    if status.get_untracked() == TusStatus::Failed {
-                        entry.status_key = Some("upload.failed".to_string());
+                    entry.uploaded_bytes = offset;
+                    entry.state = state_for_tus_status(status);
+                    entry.upload_id = driver.upload_id.get_untracked();
+                    entry.upload_url = driver.upload_url.get_untracked();
+                    if entry.upload_id.is_some() && last_persisted_offset != Some(offset) {
+                        last_persisted_offset = Some(offset);
+                        persist_entry(entry);
                     }
                 }
             });
@@ -139,32 +468,183 @@ fn enqueue_upload(
     });
     let entries_for_upload = entries;
     spawn_local(async move {
-        let result = upload_one(&file, size, parent_id.as_deref(), progress, status).await;
+        let result = upload_with_tus(&file, parent_id.as_deref(), resume.as_ref(), &driver).await;
         finished.set(true);
         match result {
             Ok(_) => {
+                let mut completed_id: Option<String> = None;
                 entries_for_upload.update(|list| {
                     if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
                         entry.progress = Some(1.0);
-                        entry.status_key = Some("upload.complete".to_string());
+                        entry.uploaded_bytes = entry.size_bytes;
+                        entry.state = UploadState::Completed;
                         entry.error_message = None;
-                        entry.done = true;
+                        completed_id = entry.upload_id.clone();
                     }
                 });
-                on_uploaded.run(());
+                if let Some(upload_id) = completed_id {
+                    forget_persisted(&upload_id);
+                }
+                if let Some(entry) = entries_for_upload
+                    .get_untracked()
+                    .into_iter()
+                    .find(|entry| entry.id == id)
+                {
+                    entry.on_uploaded.run(());
+                }
             }
             Err(err) => {
+                // A cancel is not a failure: the session was
+                // terminated on purpose and the record is dropped.
+                if err.code == TUS_CANCELLED_CODE {
+                    let mut cancelled_id: Option<String> = None;
+                    entries_for_upload.update(|list| {
+                        if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                            entry.state = UploadState::Canceled;
+                            entry.error_message = None;
+                            cancelled_id = entry.upload_id.clone();
+                        }
+                    });
+                    if let Some(upload_id) = cancelled_id {
+                        forget_persisted(&upload_id);
+                    }
+                    return;
+                }
+                // An expired session is its own state: the user is
+                // told to restart, not shown a generic failure.
+                if is_session_gone(&err) {
+                    entries_for_upload.update(|list| {
+                        if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                            entry.state = UploadState::Expired;
+                            entry.error_message = Some(err.message());
+                        }
+                    });
+                    return;
+                }
                 entries_for_upload.update(|list| {
                     if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
                         entry.progress = None;
-                        entry.status_key = Some("upload.failed".to_string());
+                        entry.state = UploadState::Failed;
                         entry.error_message = Some(err.message());
-                        entry.done = false;
                     }
                 });
             }
         }
     });
+}
+
+/// Dispatch one file to tus: a fresh upload, or a resume of an
+/// existing session. A resume whose session is gone falls back to a
+/// fresh upload — the session is gone, so there is nothing to resume
+/// from, and retry means "try again" (the entry only becomes
+/// `Expired` when a live attempt itself finds no session, which
+/// cannot happen for a session just created).
+async fn upload_with_tus(
+    file: &web_sys::File,
+    parent_id: Option<&str>,
+    resume: Option<&(String, String)>,
+    driver: &TusDriver,
+) -> Result<crate::api::FileItem, ApiError> {
+    if let Some((upload_id, upload_url)) = resume {
+        match tus_resume_upload(file, upload_id, upload_url, parent_id, driver).await {
+            Ok(item) => Ok(item),
+            Err(err) if is_session_gone(&err) => {
+                // The old session is gone: start a fresh one rather
+                // than failing a retry the user asked for.
+                tus_upload(file, parent_id, driver).await
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        tus_upload(file, parent_id, driver).await
+    }
+}
+
+/// Resume entry `id` after a refresh: the panel's hidden file input
+/// serves the re-selected file here. The file must match the
+/// persisted record (name + size + last-modified); a mismatch is
+/// reported on the entry and nothing is sent. A matching file resumes
+/// the stored session — or, for an expired entry, starts a fresh
+/// upload from zero (the user was already told the session expired).
+fn resume_with_file(store: UploadStore, id: u64, file: web_sys::File) {
+    let Some(entry) = store
+        .entries
+        .get_untracked()
+        .into_iter()
+        .find(|entry| entry.id == id)
+    else {
+        return;
+    };
+    let record = PersistedUpload {
+        version: crate::upload_manager::PERSISTED_UPLOAD_VERSION,
+        upload_id: entry.upload_id.clone().unwrap_or_default(),
+        upload_url: entry.upload_url.clone().unwrap_or_default(),
+        name: entry.name.clone(),
+        size_bytes: entry.size_bytes,
+        uploaded_bytes: entry.uploaded_bytes,
+        parent_id: entry.parent_id.clone(),
+        last_modified_ms: entry.last_modified_ms,
+        updated_at_ms: js_sys::Date::now() as i64,
+    };
+    if !file_matches_record(
+        &file.name(),
+        file.size() as u64,
+        Some(file.last_modified() as i64),
+        &record,
+    ) {
+        store.entries.update(|list| {
+            if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+                entry.error_message = Some(tr("upload.file_mismatch"));
+            }
+        });
+        return;
+    }
+    let parent_id = entry.parent_id.clone();
+    if entry.state == UploadState::Expired {
+        start_transport(store, id, file, parent_id, None, false);
+    } else if let (Some(upload_id), Some(upload_url)) = (entry.upload_id, entry.upload_url) {
+        start_transport(
+            store,
+            id,
+            file,
+            parent_id,
+            Some((upload_id, upload_url)),
+            false,
+        );
+    } else {
+        start_transport(store, id, file, parent_id, None, false);
+    }
+}
+
+/// Cancel entry `id` when no transport is running (interrupted or
+/// failed with no live driver): terminate the server session directly
+/// and mark the row cancelled. A session the server already dropped
+/// counts as terminated (see [`terminate_upload_session`]).
+fn cancel_idle_entry(store: UploadStore, id: u64) {
+    let Some(entry) = store
+        .entries
+        .get_untracked()
+        .into_iter()
+        .find(|entry| entry.id == id)
+    else {
+        return;
+    };
+    let upload_url = entry.upload_url.clone();
+    let upload_id = entry.upload_id.clone();
+    store.entries.update(|list| {
+        if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+            entry.state = UploadState::Canceled;
+            entry.error_message = None;
+        }
+    });
+    if let Some(upload_id) = upload_id {
+        forget_persisted(&upload_id);
+    }
+    if let Some(upload_url) = upload_url {
+        spawn_local(async move {
+            let _ = terminate_upload_session(&upload_url).await;
+        });
+    }
 }
 
 /// Props: destination folder signal (`None` = root; read at upload
@@ -270,33 +750,140 @@ pub fn UploadZone(
 /// app shell). Hidden while no upload has ever started; the header
 /// shows the overall state (uploading vs finished) and a
 /// collapse/expand toggle, and each row shows one upload's real
-/// progress. Finished rows can be dismissed.
+/// progress. Finished rows can be dismissed (dismissing never deletes
+/// the uploaded file).
 #[component]
 pub fn UploadsPanel() -> impl IntoView {
     let store = use_uploads();
+    // The resume file input: one hidden input serves every row's
+    // resume-after-refresh. Defined before the callbacks so the
+    // Resume handler can click it (opening the picker is part of the
+    // user gesture). Playwright drives it directly with
+    // `setInputFiles` / the file-chooser event.
+    let resume_input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
     // `Callback` (Copy): the `For` children closure must stay `Fn`,
-    // so the dismiss handler is a `Copy` handle, not a plain closure.
+    // so the handlers below are `Copy` handles, not plain closures.
     let dismiss: Callback<u64> = Callback::new(move |id: u64| {
+        if let Some(entry) = store
+            .entries
+            .get_untracked()
+            .into_iter()
+            .find(|entry| entry.id == id)
+            && let Some(upload_id) = entry.upload_id
+        {
+            forget_persisted(&upload_id);
+        }
         store
             .entries
             .update(|list| list.retain(|entry| entry.id != id));
     });
-    let retry: Callback<u64> = Callback::new(move |id: u64| {
-        let failed = store
+    // Pause a live tus upload (the driver halts after the current
+    // chunk; the session and offset are kept for resume).
+    let pause: Callback<u64> = Callback::new(move |id: u64| {
+        if let Some(entry) = store
             .entries
             .get_untracked()
             .into_iter()
-            .find(|entry| entry.id == id && entry.error_message.is_some());
-        if let Some(entry) = failed {
-            // Replace the failed row with a fresh transport attempt. The file
-            // handle, original folder and refresh callback remain unchanged.
-            store
-                .entries
-                .update(|list| list.retain(|candidate| candidate.id != id));
-            enqueue_upload(store, entry.file, entry.parent_id, entry.on_uploaded);
+            .find(|entry| entry.id == id)
+            && let Some(driver) = entry.driver
+        {
+            driver.control.paused.set(true);
         }
     });
+    // Resume a paused upload (clears the flag; the waiting driver
+    // continues from the same server offset) or an interrupted/failed
+    // one (re-select the file first when this session holds no file
+    // handle, e.g. after a refresh).
+    let resume: Callback<u64> = Callback::new(move |id: u64| {
+        let Some(entry) = store
+            .entries
+            .get_untracked()
+            .into_iter()
+            .find(|entry| entry.id == id)
+        else {
+            return;
+        };
+        if entry.state == UploadState::Paused
+            && let Some(driver) = entry.driver
+        {
+            driver.control.paused.set(false);
+            return;
+        }
+        if let Some(file) = entry.file.clone() {
+            let parent_id = entry.parent_id.clone();
+            if entry.state == UploadState::Expired {
+                start_transport(store, id, file, parent_id, None, false);
+            } else if let (Some(upload_id), Some(upload_url)) = (entry.upload_id, entry.upload_url)
+            {
+                start_transport(
+                    store,
+                    id,
+                    file,
+                    parent_id,
+                    Some((upload_id, upload_url)),
+                    false,
+                );
+            } else {
+                start_transport(store, id, file, parent_id, None, false);
+            }
+            return;
+        }
+        // No file handle (recovered after a refresh): ask the user to
+        // re-select the same file; the hidden input serves it to
+        // `resume_with_file`. Clicking the input opens the picker as
+        // part of this gesture.
+        store.resume_target.set(Some(id));
+        if let Some(input) = resume_input_ref.get() {
+            input.click();
+        }
+    });
+    // Cancel a live tus upload (the driver terminates the server
+    // session) or an idle one (terminate the session directly).
+    // Terminal rows offer no cancel button; guard anyway so a stale
+    // event can never cancel a finished upload.
+    let cancel: Callback<u64> = Callback::new(move |id: u64| {
+        let Some(entry) = store
+            .entries
+            .get_untracked()
+            .into_iter()
+            .find(|entry| entry.id == id)
+        else {
+            return;
+        };
+        if !entry.state.can_cancel() {
+            return;
+        }
+        if let Some(driver) = entry.driver
+            && (entry.state == UploadState::Uploading
+                || entry.state == UploadState::Preparing
+                || entry.state == UploadState::Paused
+                || entry.state == UploadState::Finalizing
+                || entry.state == UploadState::Queued)
+        {
+            driver.control.cancelled.set(true);
+            // A paused driver is parked in its poll loop, which
+            // checks the flag; an uploading driver checks it after
+            // the current chunk. Either way the task reports the
+            // cancel and drops the persisted record.
+            return;
+        }
+        cancel_idle_entry(store, id);
+    });
     let toggle = move |_| store.collapsed.update(|collapsed| *collapsed = !*collapsed);
+
+    // The resume file input's change handler (the input itself is
+    // rendered below, next to the list).
+    let on_resume_pick = move |ev: leptos::ev::Event| {
+        let input = leptos::prelude::event_target::<HtmlInputElement>(&ev);
+        let target = store.resume_target.get_untracked();
+        store.resume_target.set(None);
+        if let (Some(id), Some(list)) = (target, input.files())
+            && let Some(file) = list.get(0)
+        {
+            resume_with_file(store, id, file);
+        }
+        input.set_value("");
+    };
 
     view! {
         <Show when=move || !store.entries.get().is_empty() fallback=|| view! { <></> }>
@@ -310,12 +897,16 @@ pub fn UploadsPanel() -> impl IntoView {
                                 .entries
                                 .get()
                                 .iter()
-                                .any(|entry| !entry.done && entry.error_message.is_none());
+                                .any(|entry| entry.state.is_active());
                             let has_failure = store
                                 .entries
                                 .get()
                                 .iter()
-                                .any(|entry| entry.error_message.is_some());
+                                .any(|entry| {
+                                    entry.error_message.is_some()
+                                        || entry.state == UploadState::Failed
+                                        || entry.state == UploadState::Expired
+                                });
                             if any_active {
                                 tr("upload.uploading")
                             } else if has_failure {
@@ -355,9 +946,23 @@ pub fn UploadsPanel() -> impl IntoView {
                             key=|entry| entry.id
                             let:entry
                         >
-                            <UploadRow entry=entry on_dismiss=dismiss on_retry=retry />
+                            <UploadRow
+                                entry=entry
+                                on_dismiss=dismiss
+                                on_pause=pause
+                                on_resume=resume
+                                on_cancel=cancel
+                            />
                         </For>
                     </ul>
+                    <input
+                        node_ref=resume_input_ref
+                        type="file"
+                        class="visually-hidden"
+                        data-testid="resume-file-input"
+                        aria-label=move || tr("upload.resume")
+                        on:change=on_resume_pick
+                    />
                 </Show>
             </aside>
         </Show>
@@ -369,7 +974,9 @@ pub fn UploadsPanel() -> impl IntoView {
 fn UploadRow(
     entry: UploadEntry,
     #[prop(into)] on_dismiss: Callback<u64>,
-    #[prop(into)] on_retry: Callback<u64>,
+    #[prop(into)] on_pause: Callback<u64>,
+    #[prop(into)] on_resume: Callback<u64>,
+    #[prop(into)] on_cancel: Callback<u64>,
 ) -> impl IntoView {
     let percent = entry
         .progress
@@ -378,21 +985,50 @@ fn UploadRow(
     // A separate clone for the aria-label closure, so the closure's
     // `move` does not take the name the row itself renders.
     let aria_name = entry.name.clone();
-    let status_text = entry
-        .status_key
-        .clone()
-        .map(|key| tr(&key))
-        .unwrap_or_default();
+    let state = entry.state;
+    let status_key = state.locale_key();
+    let status_text = tr(status_key);
+    let transferred = if entry.size_bytes > 0 {
+        tr_params(
+            "upload.transferred",
+            &[
+                ("transferred", &format_size(entry.uploaded_bytes)),
+                ("total", &format_size(entry.size_bytes)),
+            ],
+        )
+    } else {
+        String::new()
+    };
+    let has_transferred = !transferred.is_empty();
     let error_text = entry.error_message.clone();
     let has_error = error_text.is_some();
     let error_text = error_text.unwrap_or_default();
-    let is_finished = entry.done || has_error;
+    let is_tus = entry.driver.is_some();
+    let can_pause = is_tus && state.can_pause();
+    let can_resume = state.can_resume();
+    let can_cancel = state.can_cancel();
+    let can_dismiss = state.can_dismiss();
+    let show_hint = state == UploadState::Interrupted;
+    // Failed rows retry (from the server offset when the session is
+    // still alive); expired rows restart from zero; anything else
+    // resumes.
+    let resume_label = if state == UploadState::Expired {
+        "upload.restart"
+    } else if state == UploadState::Failed {
+        "upload.retry"
+    } else {
+        "upload.resume"
+    };
     let dismiss_id = entry.id;
     let dismiss = move |_| on_dismiss.run(dismiss_id);
-    let retry_id = entry.id;
-    let retry = move |_| on_retry.run(retry_id);
+    let pause_id = entry.id;
+    let pause = move |_| on_pause.run(pause_id);
+    let resume_id = entry.id;
+    let resume = move |_| on_resume.run(resume_id);
+    let cancel_id = entry.id;
+    let cancel = move |_| on_cancel.run(cancel_id);
     view! {
-        <li class="upload-row" data-testid="upload-row">
+        <li class="upload-row" data-testid="upload-row" data-state=format!("{state:?}")>
             <span class="upload-name">{name}</span>
             <progress
                 value=move || percent.map(|value| value.to_string())
@@ -406,57 +1042,43 @@ fn UploadRow(
             <span class="upload-status">
                 {status_text} " " {move || percent.map(|value| format!("{value}%")).unwrap_or_default()}
             </span>
+            <Show when=move || has_transferred fallback=|| view! { <></> }>
+                <span class="upload-transferred">{transferred.clone()}</span>
+            </Show>
+            <Show when=move || show_hint fallback=|| view! { <></> }>
+                <span class="upload-hint">{move || tr("upload.resume_hint")}</span>
+            </Show>
             <Show when=move || has_error fallback=|| view! { <></> }>
                 <span class="error" role="alert">{error_text.clone()}</span>
-                <button type="button" class="btn" on:click=retry>
-                    {move || tr("upload.retry")}
-                </button>
             </Show>
-            <Show when=move || is_finished fallback=|| view! { <></> }>
-                <button
-                    type="button"
-                    class="btn btn-icon"
-                    aria-label=move || tr("common.close")
-                    on:click=dismiss
-                >
-                    <crate::components::icons::Icon kind="close" />
-                </button>
-            </Show>
+            <span class="upload-actions">
+                <Show when=move || can_pause fallback=|| view! { <></> }>
+                    <button type="button" class="btn" data-testid="upload-pause" on:click=pause>
+                        {move || tr("upload.pause")}
+                    </button>
+                </Show>
+                <Show when=move || can_resume fallback=|| view! { <></> }>
+                    <button type="button" class="btn" data-testid="upload-resume" on:click=resume>
+                        {move || tr(resume_label)}
+                    </button>
+                </Show>
+                <Show when=move || can_cancel fallback=|| view! { <></> }>
+                    <button type="button" class="btn" data-testid="upload-cancel" on:click=cancel>
+                        {move || tr("upload.cancel")}
+                    </button>
+                </Show>
+                <Show when=move || can_dismiss fallback=|| view! { <></> }>
+                    <button
+                        type="button"
+                        class="btn btn-icon"
+                        data-testid="upload-dismiss"
+                        aria-label=move || tr("common.close")
+                        on:click=dismiss
+                    >
+                        <crate::components::icons::Icon kind="close" />
+                    </button>
+                </Show>
+            </span>
         </li>
     }
-}
-
-/// Dispatch one file: multipart under the cap, tus above it, tus retry
-/// on a 413 from multipart. The tus progress/status signals are the
-/// real tus events from [`tus_upload`]; multipart uploads never touch
-/// them (their bar stays indeterminate).
-async fn upload_one(
-    file: &web_sys::File,
-    size: u64,
-    parent_id: Option<&str>,
-    progress: RwSignal<f64>,
-    status: RwSignal<TusStatus>,
-) -> Result<crate::api::FileItem, ApiError> {
-    if size <= SMALL_UPLOAD_MAX_BYTES {
-        match upload_small(parent_id, file).await {
-            Ok(item) => Ok(item),
-            Err(err) if err.code == "payload_too_large" => {
-                upload_with_tus(file, parent_id, progress, status).await
-            }
-            Err(err) => Err(err),
-        }
-    } else {
-        upload_with_tus(file, parent_id, progress, status).await
-    }
-}
-
-/// Run a tus upload with the given progress/status signals (reported
-/// by [`tus_upload`] from real chunk offsets).
-async fn upload_with_tus(
-    file: &web_sys::File,
-    parent_id: Option<&str>,
-    progress: RwSignal<f64>,
-    status: RwSignal<TusStatus>,
-) -> Result<crate::api::FileItem, ApiError> {
-    tus_upload(file, parent_id, progress, status).await
 }
