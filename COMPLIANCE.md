@@ -273,3 +273,62 @@ change and no new licence enters the tree.
   EXIF camera/date read through `display_value()` stored quoted
   ASCII (see 2.5 above) — the camera column never stored a value
   before this batch, so no stored data is affected.
+
+## 9. Phase 2 Batch B — video posters + thumbnail lifecycle (items 2.3, 2.6)
+
+No new crate and no new migration: cover art is in-memory only
+(`FileMetadata.video_cover_art`, like audio `artwork`), `has_artwork`
+already exists (migration 0024), and thumbnails stay filesystem-keyed
+with no table of their own.
+
+- **2.3 Video posters (decision D-07: pure-Rust, no ffprobe).**
+  `video::extract_video_cover_art`: ISOBMFF `moov/udta/meta/ilst/covr/data`
+  (with a `moov/meta` fallback; the `data` type indicator is not
+  trusted — the payload's magic decides) and Matroska
+  `Segment/Attachments` (`AttachedFile`/`FileData`, an `image/*`
+  MIME wins, magic decides otherwise). Payloads are capped at the
+  shared embedded-artwork cap (`AUDIO_ARTWORK_MAX_BYTES`, 8 MiB —
+  its doc now covers video cover art too) and magic-checked
+  (`infer`, `image/*` only). The thumbnails job decodes the cover
+  with the same decompression-bomb caps as image thumbnails and
+  stores 256/1280 PNGs through the existing `ThumbnailStore` — no
+  second mechanism. `FileDto.thumbnail_url` is now also served for
+  video with `has_artwork` (audio precedent, item 2.4).
+- **2.3 limitation — no frame decoding.** Extracting a poster from
+  an actual video frame means locating a keyframe sample and
+  decoding H.264/VP9/AV1/HEVC bitstream data into pixels: a codec,
+  not a container walk. No pure-Rust decoder for those codecs is in
+  the dependency tree, and adding a native decoder (or an ffprobe
+  sidecar) would break D-07. Videos without embedded cover art
+  therefore get no poster (the endpoint 404s, as for any file with
+  no thumbnail); no frame is ever fabricated. A future approach
+  needs a decoder crate or a revisited D-07 — a new decision, not a
+  gap in this item.
+- **2.6 Thumbnail staleness.** `handle_thumbnails` is authoritative
+  for its own version only: a job whose `version_id` is not the
+  file's `current_version_id` is a no-op (a retried v1 job can no
+  longer overwrite v2's poster), and the job deletes the file's
+  existing thumbnails before regenerating — a new version never
+  keeps serving the old poster's bytes, and a poster-less new
+  version (or a category change) drops thumbnails that no longer
+  apply. The job is enqueued by `finalize_upload`, so the
+  invalidate/regenerate runs on every new version.
+- **2.6 Orphans on permanent delete.** `permanently_delete_file` /
+  `permanently_delete_folder` now take the `ThumbnailStore` and
+  remove the file's thumbnails after the row commit (both route
+  entry points pass the app's store); a failed cleanup is logged,
+  never fatal, and the sweep covers it. New job kind
+  `prune_thumbnails` (hourly, via the maintenance loop) removes
+  thumbnail directories whose id has no `files` row — bounded to
+  `THUMBNAIL_PRUNE_MAX_ENTRIES_PER_RUN` (10,000) directories per
+  run, idempotent.
+- **§6 self-check (Batch B):** no new user-facing strings (no new
+  error keys, no UI copy — the only new literals are log lines and
+  the parser's named constants `BOX_UDTA/META/ILST/COVR/DATA`,
+  `EBML_ID_ATTACHMENTS/ATTACHED_FILE/FILE_MIME_TYPE/FILE_DATA`,
+  `META_HEADER_LEN`, `DATA_PAYLOAD_OFFSET`,
+  `THUMBNAIL_PRUNE_MAX_ENTRIES_PER_RUN`); no new environment
+  values; no new data files; no new dependencies (`Cargo.lock`
+  untouched). One pre-existing behavior fixed in passing: the
+  thumbnails job used to return early when both sizes existed,
+  which was the staleness bug itself (see 2.6 above).

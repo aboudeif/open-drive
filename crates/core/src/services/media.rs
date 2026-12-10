@@ -11,10 +11,11 @@
 //! EXIF date/orientation/camera/GPS coordinates (`kamadak-exif` —
 //! coordinates are stored per FR-D6, decision D6, and are never
 //! exposed in shared-link views), audio tags + duration + embedded
-//! artwork (`lofty`, read-only), video duration/dimensions/codec
-//! (pure-Rust ISOBMFF/EBML parser in [`super::video`], decision
-//! D-07: no ffprobe, no external binary). Extraction failures never
-//! fail the upload: they produce empty metadata and a log line.
+//! artwork (`lofty`, read-only), video duration/dimensions/codec +
+//! embedded cover art (pure-Rust ISOBMFF/EBML parser in
+//! [`super::video`], decision D-07: no ffprobe, no external binary).
+//! Extraction failures never fail the upload: they produce empty
+//! metadata and a log line.
 //!
 //! Thumbnails (FR-D4): generated server-side at upload, 256 px grid +
 //! 1280 px lightbox, via the `image` crate. Full originals are never
@@ -213,6 +214,13 @@ pub struct FileMetadata {
     /// and only `has_artwork` is persisted (item 2.4).
     #[serde(skip)]
     pub artwork: Option<Vec<u8>>,
+    /// Embedded video cover art (MP4 `covr` / Matroska attached
+    /// picture, item 2.3), in-memory only like `artwork`: the
+    /// thumbnails job decodes it into the video's poster and only
+    /// `has_artwork` is persisted. A video without embedded cover
+    /// art has no poster — no frame is ever fabricated.
+    #[serde(skip)]
+    pub video_cover_art: Option<Vec<u8>>,
 }
 
 impl FileMetadata {
@@ -275,6 +283,11 @@ pub fn extract_metadata(bytes: &[u8], detection: &Detection) -> FileMetadata {
                 height: video.height,
                 duration_secs: video.duration_secs,
                 codec: video.codec,
+                // Cover art comes from the same container walk
+                // (item 2.3): a video with no embedded still image
+                // has no poster, and the thumbnails job stores
+                // nothing for it.
+                video_cover_art: super::video::extract_video_cover_art(bytes),
                 ..FileMetadata::default()
             }
         }
@@ -609,7 +622,11 @@ pub fn to_classification(
         orientation: metadata.orientation.map(i64::from),
         camera: metadata.camera.clone(),
         codec: metadata.codec.clone(),
-        has_artwork: metadata.artwork.is_some(),
+        // Embedded artwork of either kind (audio cover, item 2.4;
+        // video cover art, item 2.3) marks the file as having a
+        // poster source: the thumbnails job decodes it, and the file
+        // DTO serves `thumbnail_url` for it.
+        has_artwork: metadata.artwork.is_some() || metadata.video_cover_art.is_some(),
     }
 }
 
@@ -695,6 +712,32 @@ impl ThumbnailStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// File ids with a thumbnail directory on disk (Phase 2 item
+    /// 2.6: the orphan sweep's input). Only directory entries are
+    /// returned; a missing thumbnail root reads as empty, and a
+    /// stray non-directory entry is skipped, never deleted — only a
+    /// directory whose id has no `files` row is an orphan.
+    pub async fn list_file_ids(&self) -> AppResult<Vec<String>> {
+        let mut entries = match tokio::fs::read_dir(&self.root).await {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
+        let mut ids = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            let Ok(file_type) = entry.file_type().await else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                ids.push(name.to_string());
+            }
+        }
+        Ok(ids)
     }
 }
 

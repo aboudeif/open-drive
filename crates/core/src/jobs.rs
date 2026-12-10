@@ -9,9 +9,10 @@
 //! second worker could never take the same job twice.
 //!
 //! Job kinds (doc 03 §4.1): `compress`, `extract_text`, `thumbnails`,
-//! `prune_versions`, `gc_blobs`, `archive_log`. The *handlers* for each
-//! kind are Stream 6's services; this module only owns the queue mechanics
-//! and the [`JobHandler`] trait they implement.
+//! `prune_versions`, `gc_blobs`, `archive_log`, `prune_thumbnails`
+//! (Phase 2 item 2.6: the hourly orphan-thumbnail sweep). The
+//! *handlers* for each kind are Stream 6's services; this module only
+//! owns the queue mechanics and the [`JobHandler`] trait they implement.
 
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ pub enum JobKind {
     PruneVersions,
     GcBlobs,
     ArchiveLog,
+    PruneThumbnails,
 }
 
 impl JobKind {
@@ -46,6 +48,7 @@ impl JobKind {
             Self::PruneVersions => "prune_versions",
             Self::GcBlobs => "gc_blobs",
             Self::ArchiveLog => "archive_log",
+            Self::PruneThumbnails => "prune_thumbnails",
         }
     }
 
@@ -58,12 +61,13 @@ impl JobKind {
             "prune_versions" => Ok(Self::PruneVersions),
             "gc_blobs" => Ok(Self::GcBlobs),
             "archive_log" => Ok(Self::ArchiveLog),
+            "prune_thumbnails" => Ok(Self::PruneThumbnails),
             _ => Err(AppError::validation_failed("job.unknown_kind")),
         }
     }
 
     /// All kinds, for tests and admin tooling.
-    pub fn all() -> [JobKind; 6] {
+    pub fn all() -> [JobKind; 7] {
         [
             Self::Compress,
             Self::ExtractText,
@@ -71,6 +75,7 @@ impl JobKind {
             Self::PruneVersions,
             Self::GcBlobs,
             Self::ArchiveLog,
+            Self::PruneThumbnails,
         ]
     }
 }

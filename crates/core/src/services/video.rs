@@ -17,6 +17,18 @@
 //! the 8 KiB finalize sniff usually cannot see it — the jobs' full-
 //! bytes `classify_and_store` is the real extraction path, and this
 //! parser failing gracefully on truncated input is expected there.
+//!
+//! Cover art (Phase 2 item 2.3) is the embedded still image, when the
+//! container carries one — ISOBMFF `moov/udta/meta/ilst/covr/data`
+//! (with a `moov/meta` fallback) and Matroska `Segment/Attachments`
+//! (`AttachedFile`/`FileData`). What this module deliberately does
+//! NOT do is decode a video frame: turning an H.264/VP9/AV1 keyframe
+//! into pixels needs a native codec library, which the pure-Rust
+//! constraint (D-07) forbids — see [`extract_video_cover_art`].
+//! A video without embedded cover art therefore gets no poster;
+//! no frame is ever fabricated.
+
+use crate::config::AUDIO_ARTWORK_MAX_BYTES;
 
 /// Video metadata: duration + dimensions + codec, each optional —
 /// a file that parses halfway still contributes what was found.
@@ -36,6 +48,171 @@ pub fn extract_video_metadata(bytes: &[u8]) -> VideoMetadata {
         return parsed;
     }
     parse_matroska(bytes)
+}
+
+/// Extract embedded cover art from whole-file bytes (Phase 2 item
+/// 2.3): the container's still image, when one is embedded — MP4
+/// `covr` or a Matroska attached picture. Returns the raw image
+/// bytes (JPEG/PNG/…, magic-checked), or `None` when the container
+/// carries no usable cover art. Never panics; a truncated file
+/// yields `None`.
+///
+/// What this is NOT: frame decoding. Extracting a poster from an
+/// actual video frame means locating a keyframe sample (`stbl`
+/// sample tables + `mdat` offsets for MP4, `Cluster`/`BlockGroup`
+/// for Matroska), then decoding H.264/VP9/AV1/HEVC bitstream data
+/// into pixels — a codec, not a container walk. No pure-Rust
+/// decoder for those codecs is in the dependency tree, and adding a
+/// native decoder (or an ffprobe sidecar) would break decision D-07
+/// (pure-Rust, no external binary dependency). So videos without
+/// embedded cover art get no poster: the endpoint 404s, exactly as
+/// it does for any file with no thumbnail, and no synthetic frame
+/// is ever invented. A future approach would need a decoder crate
+/// (e.g. a pure-Rust H.264 decoder, if one matures enough to
+/// depend on) or a revisited D-07 allowing a sidecar — either way
+/// it is a new decision, not a gap in this item.
+pub fn extract_video_cover_art(bytes: &[u8]) -> Option<Vec<u8>> {
+    extract_isobmff_cover_art(bytes).or_else(|| extract_matroska_cover_art(bytes))
+}
+
+/// Accept one embedded-art payload as cover art: under the shared
+/// embedded-artwork cap and recognisably an image (magic-first — a
+/// `covr`/`FileData` payload whose bytes are not an image is never
+/// stored as a poster). The caller decodes it again with the
+/// thumbnail decompression-bomb caps before storing, so this is a
+/// cheap shape check, not the decode itself.
+fn check_cover_art(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.is_empty() || payload.len() > AUDIO_ARTWORK_MAX_BYTES {
+        return None;
+    }
+    let is_image = infer::get(payload)
+        .map(|kind| kind.mime_type().starts_with("image/"))
+        .unwrap_or(false);
+    if is_image {
+        Some(payload.to_vec())
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISOBMFF cover art (`covr`)
+// ---------------------------------------------------------------------------
+
+/// ISOBMFF box fourccs for the cover-art path
+/// (`moov/udta/meta/ilst/covr/data`).
+const BOX_UDTA: &[u8; 4] = b"udta";
+const BOX_META: &[u8; 4] = b"meta";
+const BOX_ILST: &[u8; 4] = b"ilst";
+const BOX_COVR: &[u8; 4] = b"covr";
+const BOX_DATA: &[u8; 4] = b"data";
+/// `meta` box version/flags prefix before its child boxes.
+const META_HEADER_LEN: usize = 4;
+/// `data` box payload offset: version/flags (4) + type (4) + locale (4).
+const DATA_PAYLOAD_OFFSET: usize = 12;
+
+/// ISOBMFF cover art: `moov/udta/meta/ilst/covr/data`, with a
+/// `moov/meta` fallback for files that put `meta` directly under
+/// `moov`. The `data` type indicator (13 = JPEG, 14 = PNG, …) is
+/// not trusted — the payload's magic decides (see
+/// [`check_cover_art`]).
+fn extract_isobmff_cover_art(bytes: &[u8]) -> Option<Vec<u8>> {
+    let moov = find_child(bytes, BOX_MOOV)?;
+    let meta = find_child(moov, BOX_UDTA)
+        .and_then(|udta| find_child(udta, BOX_META))
+        .or_else(|| find_child(moov, BOX_META))?;
+    let meta_children = meta.get(META_HEADER_LEN..)?;
+    let ilst = find_child(meta_children, BOX_ILST)?;
+    let covr = find_child(ilst, BOX_COVR)?;
+    let data = find_child(covr, BOX_DATA)?;
+    let payload = data.get(DATA_PAYLOAD_OFFSET..)?;
+    check_cover_art(payload)
+}
+
+// ---------------------------------------------------------------------------
+// Matroska / WebM cover art (attached pictures)
+// ---------------------------------------------------------------------------
+
+/// EBML element IDs for `Attachments` (Matroska attached pictures).
+const EBML_ID_ATTACHMENTS: u64 = 0x1941_A469;
+const EBML_ID_ATTACHED_FILE: u64 = 0x61A7;
+const EBML_ID_FILE_MIME_TYPE: u64 = 0x4660;
+const EBML_ID_FILE_DATA: u64 = 0x465C;
+
+/// Matroska cover art: the first attached file whose bytes are an
+/// image. A file declaring an `image/*` MIME wins; an unlabelled
+/// file still counts when its magic is an image, and a mislabelled
+/// first file never hides a good second one.
+fn extract_matroska_cover_art(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut rest = bytes;
+    let mut segment: Option<&[u8]> = None;
+    while let Some((id, payload, next)) = read_element(rest) {
+        if id == EBML_ID_SEGMENT {
+            segment = Some(payload);
+            break;
+        }
+        rest = next;
+    }
+    let segment = segment?;
+    let mut rest = segment;
+    while let Some((id, payload, next)) = read_element(rest) {
+        if id == EBML_ID_ATTACHMENTS {
+            return parse_attachments(payload);
+        }
+        rest = next;
+    }
+    None
+}
+
+/// Attached pictures inside one `Attachments` element.
+fn parse_attachments(data: &[u8]) -> Option<Vec<u8>> {
+    let mut fallback: Option<Vec<u8>> = None;
+    let mut rest = data;
+    while let Some((id, payload, next)) = read_element(rest) {
+        if id == EBML_ID_ATTACHED_FILE {
+            let (mime, file_data) = parse_attached_file(payload);
+            if let Some(file_data) = file_data
+                && let Some(art) = check_cover_art(file_data)
+            {
+                if mime
+                    .as_deref()
+                    .is_some_and(|mime| mime.starts_with("image/"))
+                {
+                    return Some(art);
+                }
+                if fallback.is_none() {
+                    fallback = Some(art);
+                }
+            }
+        }
+        rest = next;
+    }
+    fallback
+}
+
+/// One `AttachedFile`: its declared MIME type (if any) and its
+/// `FileData` payload (if any). Other children are ignored.
+fn parse_attached_file(data: &[u8]) -> (Option<String>, Option<&[u8]>) {
+    let mut mime: Option<String> = None;
+    let mut file_data: Option<&[u8]> = None;
+    let mut rest = data;
+    while let Some((id, payload, next)) = read_element(rest) {
+        match id {
+            EBML_ID_FILE_MIME_TYPE => {
+                mime = std::str::from_utf8(payload)
+                    .ok()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string);
+            }
+            EBML_ID_FILE_DATA => {
+                file_data = Some(payload);
+            }
+            _ => {}
+        }
+        rest = next;
+    }
+    (mime, file_data)
 }
 
 // ---------------------------------------------------------------------------
@@ -451,6 +628,13 @@ mod tests {
     /// A minimal valid MP4: `ftyp` + `moov` (`mvhd` v0 + one `trak`
     /// with `tkhd` v0 + `mdia/minf/stbl/stsd` naming `avc1`).
     fn test_mp4_bytes() -> Vec<u8> {
+        test_mp4_bytes_with_udta(None)
+    }
+
+    /// A minimal valid MP4, as [`test_mp4_bytes`], plus an optional
+    /// `udta` child box inside `moov` (cover-art tests pass a
+    /// `meta/ilst/covr` tree here).
+    fn test_mp4_bytes_with_udta(udta: Option<&[u8]>) -> Vec<u8> {
         let mut mvhd = Vec::new();
         mvhd.extend_from_slice(&[0, 0, 0, 0]); // version/flags (v0)
         mvhd.extend_from_slice(&0u32.to_be_bytes()); // creation
@@ -502,6 +686,9 @@ mod tests {
         let mut moov_body = Vec::new();
         push_box(&mut moov_body, BOX_MVHD, &mvhd);
         push_box(&mut moov_body, BOX_TRAK, &trak_body);
+        if let Some(udta) = udta {
+            push_box(&mut moov_body, b"udta", udta);
+        }
 
         let mut out = Vec::new();
         let mut ftyp_body = Vec::new();
@@ -633,6 +820,13 @@ mod tests {
     /// A minimal WebM: Segment(Info(TimestampScale, Duration),
     /// Tracks(TrackEntry(video, CodecID, Video 640x360))).
     fn test_webm_bytes() -> Vec<u8> {
+        test_webm_bytes_with_attachments(None)
+    }
+
+    /// A minimal WebM, as [`test_webm_bytes`], plus an optional
+    /// `Attachments` element inside `Segment` (cover-art tests pass
+    /// an `AttachedFile` tree here).
+    fn test_webm_bytes_with_attachments(attachments: Option<&[u8]>) -> Vec<u8> {
         let mut info = Vec::new();
         info.extend(ebml_element(&[0x2A, 0xD7, 0xB1], &ebml_uint(1_000_000)));
         info.extend(ebml_element(&[0x44, 0x89], &5000.0f64.to_be_bytes()));
@@ -648,6 +842,9 @@ mod tests {
         let mut segment = Vec::new();
         segment.extend(ebml_element(&[0x15, 0x49, 0xA9, 0x66], &info));
         segment.extend(ebml_element(&[0x16, 0x54, 0xAE, 0x6B], &tracks));
+        if let Some(attachments) = attachments {
+            segment.extend(ebml_element(&[0x19, 0x41, 0xA4, 0x69], attachments));
+        }
         let mut out = Vec::new();
         out.extend(ebml_element(&[0x1A, 0x45, 0xDF, 0xA3], &[])); // EBML header
         out.extend(ebml_element(&[0x18, 0x53, 0x80, 0x67], &segment));
@@ -686,5 +883,141 @@ mod tests {
         let metadata = extract_video_metadata(cut);
         // No panic; whatever parsed before the cut is what we get.
         assert!(metadata.duration_secs.is_none() || metadata.duration_secs == Some(5.0));
+    }
+
+    // --- Cover-art fixtures + tests (Phase 2 item 2.3) ---
+
+    /// A small PNG fixture (4x3), encoded with the `image` crate.
+    fn test_png_bytes() -> Vec<u8> {
+        /// Fixture PNG width in pixels.
+        const PNG_WIDTH: u32 = 4;
+        /// Fixture PNG height in pixels.
+        const PNG_HEIGHT: u32 = 3;
+        let mut pixels = Vec::new();
+        for y in 0..PNG_HEIGHT {
+            for x in 0..PNG_WIDTH {
+                pixels.push((x * 64) as u8);
+                pixels.push((y * 64) as u8);
+                pixels.push(128u8);
+            }
+        }
+        let image = image::RgbImage::from_raw(PNG_WIDTH, PNG_HEIGHT, pixels)
+            .expect("fixture pixels must form an image");
+        let dynamic = image::DynamicImage::ImageRgb8(image);
+        let mut buf = std::io::Cursor::new(Vec::new());
+        dynamic
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .expect("fixture PNG must encode");
+        buf.into_inner()
+    }
+
+    /// A `udta` body carrying `meta/ilst/covr/data` with `cover` as
+    /// the payload and `data_type` as the `data` type indicator
+    /// (13 = JPEG, 14 = PNG — the extractor trusts the magic, not
+    /// the indicator, so tests pass both).
+    fn covr_udta(cover: &[u8], data_type: u32) -> Vec<u8> {
+        let mut data_body = Vec::new();
+        data_body.extend_from_slice(&[0, 0, 0, 0]); // version/flags
+        data_body.extend_from_slice(&data_type.to_be_bytes());
+        data_body.extend_from_slice(&[0, 0, 0, 0]); // locale
+        data_body.extend_from_slice(cover);
+        let mut covr_body = Vec::new();
+        push_box(&mut covr_body, b"data", &data_body);
+        let mut ilst_body = Vec::new();
+        push_box(&mut ilst_body, b"covr", &covr_body);
+        let mut meta_body = Vec::new();
+        meta_body.extend_from_slice(&[0, 0, 0, 0]); // version/flags
+        push_box(&mut meta_body, b"ilst", &ilst_body);
+        let mut udta_body = Vec::new();
+        push_box(&mut udta_body, b"meta", &meta_body);
+        udta_body
+    }
+
+    /// An `Attachments` body with one `AttachedFile` carrying
+    /// `payload` as `FileData` and `mime` as `FileMimeType`
+    /// (`None` omits the MIME element: magic alone must decide).
+    fn attached_file(mime: Option<&str>, payload: &[u8]) -> Vec<u8> {
+        let mut file = Vec::new();
+        if let Some(mime) = mime {
+            file.extend(ebml_element(&[0x46, 0x60], mime.as_bytes()));
+        }
+        file.extend(ebml_element(&[0x46, 0x5C], payload));
+        let mut attachments = Vec::new();
+        attachments.extend(ebml_element(&[0x61, 0xA7], &file));
+        attachments
+    }
+
+    #[test]
+    fn mp4_cover_art_extracts_png_from_covr() {
+        let png = test_png_bytes();
+        let mp4 = test_mp4_bytes_with_udta(Some(&covr_udta(&png, 14)));
+        assert_eq!(
+            extract_video_cover_art(&mp4).as_deref(),
+            Some(png.as_slice())
+        );
+    }
+
+    #[test]
+    fn mp4_without_cover_art_returns_none() {
+        assert_eq!(extract_video_cover_art(&test_mp4_bytes()), None);
+    }
+
+    #[test]
+    fn mp4_cover_art_rejects_non_image_payload() {
+        // `data` type 13 claims JPEG, but the bytes are plain text:
+        // magic wins over the indicator, so this is not cover art.
+        let mp4 = test_mp4_bytes_with_udta(Some(&covr_udta(b"not an image at all, just text", 13)));
+        assert_eq!(extract_video_cover_art(&mp4), None);
+    }
+
+    #[test]
+    fn mp4_cover_art_rejects_oversized_payload() {
+        let huge = vec![0u8; AUDIO_ARTWORK_MAX_BYTES + 1];
+        let mp4 = test_mp4_bytes_with_udta(Some(&covr_udta(&huge, 14)));
+        assert_eq!(extract_video_cover_art(&mp4), None);
+    }
+
+    #[test]
+    fn matroska_cover_art_extracts_attached_picture() {
+        let png = test_png_bytes();
+        let webm = test_webm_bytes_with_attachments(Some(&attached_file(Some("image/png"), &png)));
+        assert_eq!(
+            extract_video_cover_art(&webm).as_deref(),
+            Some(png.as_slice())
+        );
+    }
+
+    #[test]
+    fn matroska_attachment_without_mime_uses_magic() {
+        let png = test_png_bytes();
+        let webm = test_webm_bytes_with_attachments(Some(&attached_file(None, &png)));
+        assert_eq!(
+            extract_video_cover_art(&webm).as_deref(),
+            Some(png.as_slice())
+        );
+    }
+
+    #[test]
+    fn matroska_non_image_attachment_returns_none() {
+        let webm = test_webm_bytes_with_attachments(Some(&attached_file(
+            Some("text/plain"),
+            b"just some lyrics",
+        )));
+        assert_eq!(extract_video_cover_art(&webm), None);
+    }
+
+    #[test]
+    fn cover_art_truncation_fails_gracefully() {
+        // MP4 cut so the `data` box body is shorter than its
+        // 12-byte header: no payload, no panic.
+        let png = test_png_bytes();
+        let mp4 = test_mp4_bytes_with_udta(Some(&covr_udta(&png, 14)));
+        let cut = &mp4[..mp4.len() - png.len() - 4];
+        assert_eq!(extract_video_cover_art(cut), None);
+        // WebM cut in half: the Segment itself is truncated.
+        let webm = test_webm_bytes_with_attachments(Some(&attached_file(Some("image/png"), &png)));
+        let cut = &webm[..webm.len() / 2];
+        assert_eq!(extract_video_cover_art(cut), None);
+        assert_eq!(extract_video_cover_art(&[]), None);
     }
 }

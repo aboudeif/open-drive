@@ -239,9 +239,10 @@ pub const GENERIC_COMPRESS_MIN_BYTES: u64 = 1024;
 /// extension fallback (`mime_guess`) — FR-D2.
 pub const MEDIA_SNIFF_BYTES: usize = 8192;
 
-/// Largest embedded audio artwork kept (Phase 2 item 2.4): artwork
-/// above this cap is skipped (logged, never fatal) instead of decoded
-/// and stored as thumbnails. 8 MiB is far above any sane cover image
+/// Largest embedded artwork kept (Phase 2 items 2.4, 2.3): audio
+/// cover art and video cover art share this cap — artwork above it
+/// is skipped (logged, never fatal) instead of decoded and stored
+/// as thumbnails. 8 MiB is far above any sane cover image
 /// and far below the 256 MiB job input cap, so the cap can never make
 /// an upload fail for its artwork alone.
 pub const AUDIO_ARTWORK_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -309,6 +310,12 @@ pub const THUMBNAIL_GRID_PX: u32 = 256;
 
 /// Thumbnail width/height in pixels for the lightbox view.
 pub const THUMBNAIL_LIGHTBOX_PX: u32 = 1280;
+
+/// Most thumbnail directories one `prune_thumbnails` sweep examines
+/// (Phase 2 item 2.6): the sweep is bounded per run — a deployment
+/// with more thumbnail directories than this is swept over several
+/// hourly runs instead of one unbounded scan.
+pub const THUMBNAIL_PRUNE_MAX_ENTRIES_PER_RUN: usize = 10_000;
 
 // ---------------------------------------------------------------------------
 // Decompression-bomb limits (FR-C12)

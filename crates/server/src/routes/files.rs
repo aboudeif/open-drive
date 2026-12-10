@@ -59,6 +59,7 @@ use open_drive_core::services::files::{
     rename_or_move_file, rename_or_move_folder, restore_file, restore_folder, trash_file,
     trash_folder, write_folder_zip,
 };
+use open_drive_core::services::media::ThumbnailStore;
 use open_drive_core::services::versions::{list_versions, restore_version};
 use open_drive_core::types::{Id, PageParams, SortOrder, SortedCursor};
 
@@ -891,12 +892,15 @@ pub(crate) async fn delete_handler(
     let meta = request_meta(&headers);
     let actor = user.as_actor();
     let permanent = query.permanent.unwrap_or(false);
+    // Derived thumbnails live beside the blob tree; the permanent
+    // delete path removes them after the row commit (item 2.6).
+    let thumbnail_store = ThumbnailStore::from_blob_root(state.blobs.root());
     if let Ok(file) = get_file_including_deleted(&state.db, &actor, &id).await {
         if file.is_deleted && !permanent {
             return Err(AppError::Conflict);
         }
         if permanent {
-            permanently_delete_file(&state.db, &actor, &meta, &id).await?;
+            permanently_delete_file(&state.db, &actor, &meta, &id, &thumbnail_store).await?;
         } else {
             trash_file(&state.db, &actor, &meta, &id).await?;
         }
@@ -907,7 +911,7 @@ pub(crate) async fn delete_handler(
         return Err(AppError::Conflict);
     }
     if permanent {
-        permanently_delete_folder(&state.db, &actor, &meta, &id).await?;
+        permanently_delete_folder(&state.db, &actor, &meta, &id, &thumbnail_store).await?;
     } else {
         trash_folder(&state.db, &actor, &meta, &id).await?;
     }
@@ -930,14 +934,15 @@ pub(crate) async fn permanent_delete_handler(
 ) -> AppResult<StatusCode> {
     let meta = request_meta(&headers);
     let actor = user.as_actor();
+    let thumbnail_store = ThumbnailStore::from_blob_root(state.blobs.root());
     if get_file_including_deleted(&state.db, &actor, &id)
         .await
         .is_ok()
     {
-        permanently_delete_file(&state.db, &actor, &meta, &id).await?;
+        permanently_delete_file(&state.db, &actor, &meta, &id, &thumbnail_store).await?;
         return Ok(StatusCode::NO_CONTENT);
     }
-    permanently_delete_folder(&state.db, &actor, &meta, &id).await?;
+    permanently_delete_folder(&state.db, &actor, &meta, &id, &thumbnail_store).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -223,10 +223,16 @@ pub fn gradient_jpeg(width: u32, height: u32, quality: u8) -> Vec<u8> {
 
 /// A solid-colour PNG (optimises losslessly via oxipng).
 pub fn solid_png(width: u32, height: u32) -> Vec<u8> {
+    solid_png_rgb(width, height, [200, 30, 90])
+}
+
+/// A solid-colour PNG with an explicit colour: distinct contents
+/// for the thumbnail-staleness test (v1 red, v2 green).
+pub fn solid_png_rgb(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     use image::{ImageFormat, Rgb, RgbImage};
     let mut img = RgbImage::new(width, height);
     for pixel in img.pixels_mut() {
-        *pixel = Rgb([200, 30, 90]);
+        *pixel = Rgb(rgb);
     }
     let mut buf = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(img)
@@ -376,6 +382,13 @@ pub async fn thumbnail_via_api(
 /// (`isom` is one); the `moov` makes it a real file for the Phase 2
 /// video-metadata parser (not the old bare-`ftyp` stub).
 pub fn mp4_bytes() -> Vec<u8> {
+    mp4_bytes_with_udta(None)
+}
+
+/// A minimal valid MP4, as [`mp4_bytes`], plus an optional `udta`
+/// child box inside `moov` (cover-art tests pass a
+/// `meta/ilst/covr` tree here).
+fn mp4_bytes_with_udta(udta: Option<&[u8]>) -> Vec<u8> {
     fn push_box(out: &mut Vec<u8>, fourcc: &[u8; 4], body: &[u8]) {
         let size = u32::try_from(8 + body.len()).expect("fixture box fits in u32");
         out.extend_from_slice(&size.to_be_bytes());
@@ -430,6 +443,9 @@ pub fn mp4_bytes() -> Vec<u8> {
     let mut moov_body = Vec::new();
     push_box(&mut moov_body, b"mvhd", &mvhd);
     push_box(&mut moov_body, b"trak", &trak_body);
+    if let Some(udta) = udta {
+        push_box(&mut moov_body, b"udta", udta);
+    }
     let mut out = Vec::new();
     let mut ftyp_body = Vec::new();
     ftyp_body.extend_from_slice(b"isom");
@@ -438,6 +454,113 @@ pub fn mp4_bytes() -> Vec<u8> {
     ftyp_body.extend_from_slice(b"iso2");
     push_box(&mut out, b"ftyp", &ftyp_body);
     push_box(&mut out, b"moov", &moov_body);
+    out
+}
+
+/// A `udta` body carrying `meta/ilst/covr/data` with `cover` as the
+/// payload (the `data` type indicator is 14 = PNG; the extractor
+/// trusts the magic, not the indicator).
+fn covr_udta(cover: &[u8]) -> Vec<u8> {
+    fn push_box(out: &mut Vec<u8>, fourcc: &[u8; 4], body: &[u8]) {
+        let size = u32::try_from(8 + body.len()).expect("fixture box fits in u32");
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(body);
+    }
+    let mut data_body = Vec::new();
+    data_body.extend_from_slice(&[0, 0, 0, 0]); // version/flags
+    data_body.extend_from_slice(&14u32.to_be_bytes()); // type: PNG
+    data_body.extend_from_slice(&[0, 0, 0, 0]); // locale
+    data_body.extend_from_slice(cover);
+    let mut covr_body = Vec::new();
+    push_box(&mut covr_body, b"data", &data_body);
+    let mut ilst_body = Vec::new();
+    push_box(&mut ilst_body, b"covr", &covr_body);
+    let mut meta_body = Vec::new();
+    meta_body.extend_from_slice(&[0, 0, 0, 0]); // version/flags
+    push_box(&mut meta_body, b"ilst", &ilst_body);
+    let mut udta_body = Vec::new();
+    push_box(&mut udta_body, b"meta", &meta_body);
+    udta_body
+}
+
+/// A minimal valid MP4 with an embedded `covr` cover image (Phase 2
+/// item 2.3): the same `moov` as [`mp4_bytes`] plus
+/// `udta/meta/ilst/covr/data` carrying a 32x24 solid PNG.
+pub fn mp4_with_cover_bytes() -> Vec<u8> {
+    let cover = solid_png(32, 24);
+    mp4_bytes_with_udta(Some(&covr_udta(&cover)))
+}
+
+/// A minimal WebM with an embedded attached picture (Phase 2 item
+/// 2.3): EBML header with DocType `webm` (so magic detection
+/// classifies it as video) + Segment(Info(TimestampScale, Duration),
+/// Tracks(video 640x360), Attachments(AttachedFile(image/png,
+/// 32x24 solid PNG))). EBML helpers are duplicated from the core
+/// unit-test builders (same pattern as the MP4 builder above).
+pub fn webm_with_cover_bytes() -> Vec<u8> {
+    fn ebml_vint(value: u64) -> Vec<u8> {
+        let mut width = 1;
+        while width < 8 && value >= (1u64 << (7 * width)) {
+            width += 1;
+        }
+        let mut out = vec![0u8; width];
+        let mut remaining = value;
+        for byte in out.iter_mut().rev() {
+            *byte = (remaining & 0xFF) as u8;
+            remaining >>= 8;
+        }
+        out[0] |= 1u8 << (8 - width);
+        out
+    }
+    fn ebml_element(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id);
+        out.extend_from_slice(&ebml_vint(payload.len() as u64));
+        out.extend_from_slice(payload);
+        out
+    }
+    fn ebml_uint(mut value: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        loop {
+            bytes.push((value & 0xFF) as u8);
+            value >>= 8;
+            if value == 0 {
+                break;
+            }
+        }
+        bytes.reverse();
+        bytes
+    }
+    let mut header = Vec::new();
+    header.extend(ebml_element(&[0x42, 0x82], b"webm")); // DocType
+    header.extend(ebml_element(&[0x42, 0x87], &ebml_uint(1))); // DocTypeVersion
+    header.extend(ebml_element(&[0x42, 0x85], &ebml_uint(1))); // DocTypeReadVersion
+    let mut info = Vec::new();
+    info.extend(ebml_element(&[0x2A, 0xD7, 0xB1], &ebml_uint(1_000_000)));
+    info.extend(ebml_element(&[0x44, 0x89], &5000.0f64.to_be_bytes()));
+    let mut video = Vec::new();
+    video.extend(ebml_element(&[0xB0], &ebml_uint(640)));
+    video.extend(ebml_element(&[0xBA], &ebml_uint(360)));
+    let mut entry = Vec::new();
+    entry.extend(ebml_element(&[0x83], &ebml_uint(1))); // video
+    entry.extend(ebml_element(&[0x86], b"V_VP9"));
+    entry.extend(ebml_element(&[0xE0], &video));
+    let mut tracks = Vec::new();
+    tracks.extend(ebml_element(&[0xAE], &entry));
+    let cover = solid_png(32, 24);
+    let mut file = Vec::new();
+    file.extend(ebml_element(&[0x46, 0x60], b"image/png")); // FileMimeType
+    file.extend(ebml_element(&[0x46, 0x5C], &cover)); // FileData
+    let mut attachments = Vec::new();
+    attachments.extend(ebml_element(&[0x61, 0xA7], &file)); // AttachedFile
+    let mut segment = Vec::new();
+    segment.extend(ebml_element(&[0x15, 0x49, 0xA9, 0x66], &info));
+    segment.extend(ebml_element(&[0x16, 0x54, 0xAE, 0x6B], &tracks));
+    segment.extend(ebml_element(&[0x19, 0x41, 0xA4, 0x69], &attachments));
+    let mut out = Vec::new();
+    out.extend(ebml_element(&[0x1A, 0x45, 0xDF, 0xA3], &header)); // EBML
+    out.extend(ebml_element(&[0x18, 0x53, 0x80, 0x67], &segment));
     out
 }
 

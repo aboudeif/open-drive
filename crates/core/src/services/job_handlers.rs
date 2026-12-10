@@ -8,9 +8,10 @@
 //!   string and a JSON payload. Kind `extract_text` is Stream 6's job:
 //!   it is dispatched here to [`handle_extract_text`] (Stream 6), so a
 //!   text job runs the real extraction instead of failing closed.
-//! - [`CompressionJobHandler`] / [`ThumbnailJobHandler`] — the
-//!   [`JobHandler`] trait adapters the worker loop registers (see the
-//!   wiring snippet `snippets/compression-jobs-patch.md`).
+//! - [`CompressionJobHandler`] / [`ThumbnailJobHandler`] /
+//!   [`PruneThumbnailsHandler`] — the [`JobHandler`] trait adapters
+//!   the worker loop registers (see the wiring snippet
+//!   `snippets/compression-jobs-patch.md`).
 //!
 //! Both jobs run after upload completes, never on the request path
 //! (FR-C8, NFR-P3). CPU-heavy encodes run inside
@@ -34,7 +35,10 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::audit::{ActivityEvent, ActorKind};
-use crate::config::{COMPRESSION_MAX_INPUT_BYTES, Config, JOB_TIMEOUT_SECS_DEFAULT};
+use crate::config::{
+    COMPRESSION_MAX_INPUT_BYTES, Config, JOB_TIMEOUT_SECS_DEFAULT,
+    THUMBNAIL_PRUNE_MAX_ENTRIES_PER_RUN,
+};
 use crate::db::{Db, now_epoch_ms};
 use crate::error::{AppError, AppResult};
 use crate::hash::hash_bytes;
@@ -108,6 +112,7 @@ struct FileRow {
     owner_id: String,
     name: String,
     detected_mime: Option<String>,
+    current_version_id: Option<String>,
 }
 
 /// One user row, as the compress job needs it (preset + settings JSON).
@@ -309,6 +314,15 @@ async fn handle_compress(payload: Value, ctx: &JobCtx) -> AppResult<()> {
 
 /// The `thumbnails` job (FR-D4): generate the 256 px + 1280 px
 /// thumbnails for one version and store them as derived files.
+///
+/// Staleness (Phase 2 item 2.6): thumbnails are keyed by file id,
+/// so this job is authoritative for its own version only —
+/// a superseded job (a retried v1 job running after v2's job
+/// already ran) is a no-op, and the job deletes the file's existing
+/// thumbnails before regenerating, so a new version never keeps
+/// serving the old version's poster and a version with no poster
+/// source (or a category change, image → text) drops thumbnails
+/// that no longer apply.
 async fn handle_thumbnails(payload: Value, ctx: &JobCtx) -> AppResult<()> {
     let payload: FileJobPayload = serde_json::from_value(payload)?;
     let Some(version) = fetch_version(ctx, &payload.version_id).await? else {
@@ -322,21 +336,26 @@ async fn handle_thumbnails(payload: Value, ctx: &JobCtx) -> AppResult<()> {
         tracing::warn!(file_id = %payload.file_id, "thumbnails job: file gone, skipping");
         return Ok(());
     };
+    // Only the current version's job may write the file's
+    // thumbnails: a superseded job must not touch them at all.
+    if let Some(current_version_id) = file.current_version_id.as_deref()
+        && current_version_id != payload.version_id
+    {
+        tracing::debug!(
+            file_id = %file.id,
+            version_id = %payload.version_id,
+            "thumbnails job: superseded version, skipping"
+        );
+        return Ok(());
+    }
+    let store = ctx.thumbnail_store();
+    // Invalidate first: deleting before regenerating means a failed
+    // or poster-less new version never keeps serving the old
+    // version's poster.
+    store.delete_all(&file.id).await?;
     let original_size = u64::try_from(version.size_bytes).unwrap_or(0);
     if original_size > COMPRESSION_MAX_INPUT_BYTES {
         tracing::warn!(file_id = %file.id, "thumbnails job: input too large, skipping");
-        return Ok(());
-    }
-    // Already have both sizes? Regenerating is harmless but wasteful;
-    // the upload path enqueues this job once per version.
-    let store = ctx.thumbnail_store();
-    let grid_exists = store
-        .exists(&file.id, crate::config::THUMBNAIL_GRID_PX)
-        .await?;
-    let lightbox_exists = store
-        .exists(&file.id, crate::config::THUMBNAIL_LIGHTBOX_PX)
-        .await?;
-    if grid_exists && lightbox_exists {
         return Ok(());
     }
     let bytes = read_blob_bytes(ctx, &payload.blob_hash, original_size).await?;
@@ -346,69 +365,103 @@ async fn handle_thumbnails(payload: Value, ctx: &JobCtx) -> AppResult<()> {
     // from the same bytes before generating thumbnails.
     let (detection, metadata) = classify_and_store(ctx, &file, &bytes).await?;
 
-    match detection.category {
-        FileCategory::Image => {
-            let timeout = Duration::from_secs(JOB_TIMEOUT_SECS_DEFAULT);
-            // A generation failure here is permanent, not retryable: the bytes
-            // reached the decoder only when classification called them an
-            // image, so a decode failure (or a decompression-bomb rejection)
-            // means the file has no usable thumbnails — retrying three times
-            // cannot change that. Log it and succeed without thumbnails; only
-            // a timeout stays `Internal` (transient, worth retrying).
-            let thumbnails = match tokio::time::timeout(
-                timeout,
-                run_blocking(move || generate_thumbnails(&bytes)),
-            )
-            .await
-            {
-                Ok(Ok(thumbnails)) => thumbnails,
-                Ok(Err(err)) => {
-                    tracing::warn!(file_id = %file.id, error = %err, "thumbnails job: image undecodable, skipping thumbnails");
-                    return Ok(());
-                }
-                Err(_) => {
-                    tracing::error!(file_id = %file.id, "thumbnails job timed out");
-                    return Err(AppError::Internal);
-                }
-            };
-            for (size_px, png_bytes) in thumbnails {
-                store.put(&file.id, size_px, &png_bytes).await?;
-            }
-            Ok(())
+    // Thumbnail source by category: the image itself, audio cover
+    // art (item 2.4), video cover art (item 2.3). Anything else has
+    // no poster — the deletion above already removed any stale one.
+    let source: Option<Vec<u8>> = match detection.category {
+        FileCategory::Image => Some(bytes),
+        FileCategory::Audio => metadata.artwork,
+        FileCategory::Video => metadata.video_cover_art,
+        FileCategory::Other => None,
+    };
+    let Some(source) = source else {
+        return Ok(());
+    };
+    store_generated_thumbnails(&store, &file.id, source).await
+}
+
+/// Generate both thumbnail sizes from already-extracted source
+/// bytes and store them. A generation failure here is permanent,
+/// not retryable: the bytes reached the decoder only when
+/// classification called them an image (or artwork), so a decode
+/// failure (or a decompression-bomb rejection) means the file has
+/// no usable thumbnails — retrying three times cannot change that.
+/// Log it and succeed without thumbnails; only a timeout stays
+/// `Internal` (transient, worth retrying).
+async fn store_generated_thumbnails(
+    store: &ThumbnailStore,
+    file_id: &str,
+    source: Vec<u8>,
+) -> AppResult<()> {
+    let timeout = Duration::from_secs(JOB_TIMEOUT_SECS_DEFAULT);
+    let thumbnails = match tokio::time::timeout(
+        timeout,
+        run_blocking(move || generate_thumbnails(&source)),
+    )
+    .await
+    {
+        Ok(Ok(thumbnails)) => thumbnails,
+        Ok(Err(err)) => {
+            tracing::warn!(file_id = %file_id, error = %err, "thumbnails job: source undecodable, skipping thumbnails");
+            return Ok(());
         }
-        FileCategory::Audio => {
-            // Item 2.4: embedded cover art is served through the
-            // existing thumbnail path (no second mechanism) — decode
-            // it with the same decompression-bomb caps as image
-            // thumbnails and store both sizes. No artwork (or
-            // undecodable artwork) means no thumbnail, as before.
-            let Some(artwork) = metadata.artwork else {
-                return Ok(());
-            };
-            let timeout = Duration::from_secs(JOB_TIMEOUT_SECS_DEFAULT);
-            let thumbnails = match tokio::time::timeout(
-                timeout,
-                run_blocking(move || generate_thumbnails(&artwork)),
-            )
-            .await
-            {
-                Ok(Ok(thumbnails)) => thumbnails,
-                Ok(Err(err)) => {
-                    tracing::warn!(file_id = %file.id, error = %err, "thumbnails job: audio artwork undecodable, skipping thumbnails");
-                    return Ok(());
-                }
-                Err(_) => {
-                    tracing::error!(file_id = %file.id, "thumbnails job timed out");
-                    return Err(AppError::Internal);
-                }
-            };
-            for (size_px, png_bytes) in thumbnails {
-                store.put(&file.id, size_px, &png_bytes).await?;
-            }
-            Ok(())
+        Err(_) => {
+            tracing::error!(file_id = %file_id, "thumbnails job timed out");
+            return Err(AppError::Internal);
         }
-        _ => Ok(()),
+    };
+    for (size_px, png_bytes) in thumbnails {
+        store.put(file_id, size_px, &png_bytes).await?;
     }
+    Ok(())
+}
+
+/// Outcome of one `prune_thumbnails` sweep (item 2.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PruneThumbnailsStats {
+    /// Thumbnail directories examined this run (capped).
+    pub dirs_scanned: usize,
+    /// Orphan directories removed.
+    pub orphans_removed: usize,
+}
+
+/// Remove orphaned thumbnail directories (Phase 2 item 2.6): every
+/// `<file_id>` directory under the thumbnail root whose id has no
+/// `files` row — left behind by permanent deletes that predated
+/// the delete-time cleanup, or by a cleanup that failed after the
+/// row was gone. Bounded: at most
+/// [`THUMBNAIL_PRUNE_MAX_ENTRIES_PER_RUN`] directories are examined
+/// per run, so a huge backlog is swept over several hourly runs
+/// instead of one unbounded scan. Idempotent: re-running a clean
+/// store removes nothing. A directory whose removal fails is logged
+/// and left for the next run, never fatal to the sweep.
+pub async fn prune_orphan_thumbnails(
+    db: &Db,
+    store: &ThumbnailStore,
+) -> AppResult<PruneThumbnailsStats> {
+    let mut ids = store.list_file_ids().await?;
+    ids.truncate(THUMBNAIL_PRUNE_MAX_ENTRIES_PER_RUN);
+    let mut stats = PruneThumbnailsStats {
+        dirs_scanned: 0,
+        orphans_removed: 0,
+    };
+    for file_id in ids {
+        stats.dirs_scanned += 1;
+        let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM files WHERE id = ? LIMIT 1")
+            .bind(&file_id)
+            .fetch_optional(db.pool())
+            .await?;
+        if exists.is_some() {
+            continue;
+        }
+        match store.delete_all(&file_id).await {
+            Ok(()) => stats.orphans_removed += 1,
+            Err(err) => {
+                tracing::warn!(file_id = %file_id, error = %err, "prune_thumbnails: failed to remove orphan directory");
+            }
+        }
+    }
+    Ok(stats)
 }
 
 /// Detect + extract metadata for one file's bytes and store the result
@@ -460,12 +513,12 @@ async fn fetch_version(ctx: &JobCtx, version_id: &str) -> AppResult<Option<Versi
 }
 
 async fn fetch_file(ctx: &JobCtx, file_id: &str) -> AppResult<Option<FileRow>> {
-    Ok(
-        sqlx::query_as("SELECT id, owner_id, name, detected_mime FROM files WHERE id = ?")
-            .bind(file_id)
-            .fetch_optional(ctx.db.pool())
-            .await?,
+    Ok(sqlx::query_as(
+        "SELECT id, owner_id, name, detected_mime, current_version_id FROM files WHERE id = ?",
     )
+    .bind(file_id)
+    .fetch_optional(ctx.db.pool())
+    .await?)
 }
 
 async fn fetch_user(ctx: &JobCtx, user_id: &str) -> AppResult<UserRow> {
@@ -519,6 +572,36 @@ impl JobHandler for ThumbnailJobHandler {
 
     async fn handle(&self, job: &Job) -> AppResult<()> {
         dispatch(job.kind.as_str(), job.payload.clone(), &self.ctx).await
+    }
+}
+
+/// [`JobHandler`] adapter for kind `prune_thumbnails` (item 2.6):
+/// the hourly orphan sweep over the thumbnail store.
+pub struct PruneThumbnailsHandler {
+    ctx: JobCtx,
+}
+
+impl PruneThumbnailsHandler {
+    /// Build a handler sharing the given context.
+    pub fn new(ctx: JobCtx) -> Self {
+        Self { ctx }
+    }
+}
+
+#[async_trait]
+impl JobHandler for PruneThumbnailsHandler {
+    fn kind(&self) -> JobKind {
+        JobKind::PruneThumbnails
+    }
+
+    async fn handle(&self, _job: &Job) -> AppResult<()> {
+        let stats = prune_orphan_thumbnails(&self.ctx.db, &self.ctx.thumbnail_store()).await?;
+        tracing::info!(
+            dirs_scanned = stats.dirs_scanned,
+            orphans_removed = stats.orphans_removed,
+            "prune_thumbnails job finished"
+        );
+        Ok(())
     }
 }
 
@@ -588,6 +671,13 @@ mod tests {
             CompressionJobHandler::new(ctx.clone()).kind(),
             JobKind::Compress
         );
-        assert_eq!(ThumbnailJobHandler::new(ctx).kind(), JobKind::Thumbnails);
+        assert_eq!(
+            ThumbnailJobHandler::new(ctx.clone()).kind(),
+            JobKind::Thumbnails
+        );
+        assert_eq!(
+            PruneThumbnailsHandler::new(ctx).kind(),
+            JobKind::PruneThumbnails
+        );
     }
 }

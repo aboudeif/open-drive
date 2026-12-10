@@ -48,6 +48,7 @@ use crate::storage::{BlobStore, LocalBlobStore};
 use crate::types::{Id, Page, SortOrder, SortedCursor};
 
 use super::compression::find_report_for_version;
+use super::media::ThumbnailStore;
 use super::versions::current_usage_bytes;
 use super::{Actor, RequestMeta, file_snapshot, folder_snapshot};
 
@@ -420,10 +421,13 @@ impl From<FileRow> for FileDto {
             .checksum
             .as_ref()
             .map(|_| CHECKSUM_ALGORITHM.to_string());
-        // A thumbnail exists for images, and for audio with embedded
-        // artwork (item 2.4); anything else serves no thumbnail.
+        // A thumbnail exists for images, and for audio/video with
+        // embedded artwork (items 2.4, 2.3); anything else serves no
+        // thumbnail.
         let thumbnail_url = if row.category == Category::Image.as_str()
-            || (row.category == Category::Audio.as_str() && row.has_artwork != 0)
+            || ((row.category == Category::Audio.as_str()
+                || row.category == Category::Video.as_str())
+                && row.has_artwork != 0)
         {
             Some(format!(
                 "files/{}/thumbnail?size={}",
@@ -1953,11 +1957,16 @@ pub async fn restore_file(
 /// trash-retention window ([`TRASH_RETENTION_DAYS`]); the file row and
 /// its versions are removed, blob refcounts are decremented, and the
 /// activity events survive (their `file_id` has no FK, FR-L2).
+/// The file's thumbnails are removed from `thumbnail_store` after
+/// the row commit (Phase 2 item 2.6) — derived files, so a failure
+/// there is logged, never fatal: the hourly `prune_thumbnails`
+/// sweep removes anything left behind.
 pub async fn permanently_delete_file(
     db: &Db,
     actor: &Actor,
     meta: &RequestMeta,
     file_id: &str,
+    thumbnail_store: &ThumbnailStore,
 ) -> AppResult<()> {
     let file = get_file_any_state(db.pool(), &actor.user_id, file_id)
         .await?
@@ -1988,6 +1997,13 @@ pub async fn permanently_delete_file(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    // Derived files go after the row commit: deleting them first
+    // would leave a live file thumbnail-less if the commit failed,
+    // and a failed cleanup here must not report the delete itself
+    // as failed — the orphan sweep covers leftovers.
+    if let Err(err) = thumbnail_store.delete_all(file_id).await {
+        tracing::warn!(file_id = %file_id, error = %err, "permanent delete: thumbnail cleanup failed, orphan sweep will retry");
+    }
     Ok(())
 }
 
@@ -2136,12 +2152,16 @@ pub async fn restore_folder(
 
 /// Permanently delete a trashed folder and everything under it (FR-F6).
 /// Only allowed after the trash-retention window; blob refcounts are
-/// decremented for every version of every deleted file.
+/// decremented for every version of every deleted file, and every
+/// deleted file's thumbnails are removed from `thumbnail_store`
+/// after the commit (Phase 2 item 2.6 — same terms as
+/// [`permanently_delete_file`]).
 pub async fn permanently_delete_folder(
     db: &Db,
     actor: &Actor,
     meta: &RequestMeta,
     folder_id: &str,
+    thumbnail_store: &ThumbnailStore,
 ) -> AppResult<()> {
     let folder = get_folder(db, actor, folder_id).await?;
     if !folder.is_deleted {
@@ -2172,6 +2192,9 @@ pub async fn permanently_delete_folder(
     event.details = json!({"permanent": true});
     apply_meta(&mut event, meta);
     crate::audit::record(&mut tx, &event).await?;
+    // Collect every deleted file id first: the rows are gone after
+    // the commit below, and the thumbnail cleanup needs the ids.
+    let mut deleted_file_ids: Vec<String> = Vec::new();
     for folder_id in &ids {
         let file_ids: Vec<(String,)> = sqlx::query_as("SELECT id FROM files WHERE folder_id = ?")
             .bind(folder_id)
@@ -2179,6 +2202,7 @@ pub async fn permanently_delete_folder(
             .await?;
         for (file_id,) in file_ids {
             decrement_file_refcounts(&mut tx, &file_id).await?;
+            deleted_file_ids.push(file_id);
         }
         sqlx::query("DELETE FROM files WHERE folder_id = ?")
             .bind(folder_id)
@@ -2192,6 +2216,11 @@ pub async fn permanently_delete_folder(
             .await?;
     }
     tx.commit().await?;
+    for file_id in deleted_file_ids {
+        if let Err(err) = thumbnail_store.delete_all(&file_id).await {
+            tracing::warn!(file_id = %file_id, error = %err, "permanent delete: thumbnail cleanup failed, orphan sweep will retry");
+        }
+    }
     Ok(())
 }
 
@@ -2526,7 +2555,8 @@ pub struct Classification {
     pub camera: Option<String>,
     /// Video codec fourcc (e.g. `avc1`), stored verbatim.
     pub codec: Option<String>,
-    /// Whether embedded audio artwork was extracted (item 2.4).
+    /// Whether embedded artwork was extracted — audio cover art
+    /// (item 2.4) or video cover art (item 2.3).
     pub has_artwork: bool,
 }
 
@@ -3099,6 +3129,9 @@ mod tests {
 
     /// Trash a file and permanently delete it, faking the trash age
     /// past the retention window (the permanent-delete gate).
+    /// Thumbnails go to a throwaway store (these tests assert the
+    /// row/refcount behavior, not the thumbnail cleanup — the
+    /// Stream 4 integration tests cover that against a real store).
     async fn trash_and_permanently_delete(db: &Db, actor: &Actor, file_id: &str) {
         trash_file(db, actor, &meta(), file_id)
             .await
@@ -3110,7 +3143,9 @@ mod tests {
             .execute(db.pool())
             .await
             .expect("fake trash age");
-        permanently_delete_file(db, actor, &meta(), file_id)
+        let store =
+            ThumbnailStore::new(std::env::temp_dir().join(format!("od-thumbs-test-{}", Id::new())));
+        permanently_delete_file(db, actor, &meta(), file_id, &store)
             .await
             .expect("permanent delete");
     }

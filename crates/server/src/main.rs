@@ -18,7 +18,8 @@ use open_drive_core::jobs::{JobHandler, JobKind};
 use open_drive_core::services::RequestMeta;
 use open_drive_core::services::activity::{ArchiveLogHandler, enqueue_archive_log};
 use open_drive_core::services::job_handlers::{
-    CompressionJobHandler, ExtractTextJobHandler, JobCtx, ThumbnailJobHandler,
+    CompressionJobHandler, ExtractTextJobHandler, JobCtx, PruneThumbnailsHandler,
+    ThumbnailJobHandler,
 };
 use open_drive_core::services::shares::expire_due_shares;
 use open_drive_core::services::tus::expire_uploads;
@@ -64,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(CompressionJobHandler::new(job_ctx.clone())),
         Arc::new(ThumbnailJobHandler::new(job_ctx.clone())),
         Arc::new(ExtractTextJobHandler::new(job_ctx.clone())),
+        Arc::new(PruneThumbnailsHandler::new(job_ctx.clone())),
         Arc::new(PruneVersionsHandler::new(state.db.clone())),
         Arc::new(GcBlobsHandler::new(
             state.db.clone(),
@@ -103,6 +105,13 @@ async fn main() -> anyhow::Result<()> {
             }
             if let Err(err) = maintenance_queue.enqueue(JobKind::GcBlobs, json!({})).await {
                 tracing::error!(error = %err, "maintenance: failed to enqueue gc_blobs");
+            }
+            // Phase 2 item 2.6: hourly orphan-thumbnail sweep.
+            if let Err(err) = maintenance_queue
+                .enqueue(JobKind::PruneThumbnails, json!({}))
+                .await
+            {
+                tracing::error!(error = %err, "maintenance: failed to enqueue prune_thumbnails");
             }
             match expire_uploads(&maintenance_db, now_ms).await {
                 Ok(swept) => {
