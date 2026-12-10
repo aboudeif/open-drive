@@ -358,20 +358,26 @@ async fn jobs_list_filters_by_status_and_only_shows_the_callers_jobs() {
     let app = stream4_app().await;
     seed_fixture(&app.db).await;
     let queue = JobQueue::new(app.db.clone());
+    // Enqueue + drive one job at a time: `claim_next` orders by
+    // `COALESCE(next_retry_at, created_at)`, and jobs enqueued within
+    // the same millisecond tie-break by id — so with several due jobs
+    // queued at once the claim order is not insertion order. Driving
+    // each job before the next exists keeps exactly one due job in
+    // the queue at every claim.
     let owner_dead = queue
         .enqueue_owned(JobKind::GcBlobs, serde_json::json!({}), Some("user-owner"))
         .await
         .expect("enqueue owner dead");
+    drive_to_dead(&app, &queue, &owner_dead, 3).await;
     let other_dead = queue
         .enqueue_owned(JobKind::GcBlobs, serde_json::json!({}), Some("user-other"))
         .await
         .expect("enqueue other dead");
+    drive_to_dead(&app, &queue, &other_dead, 3).await;
     let owner_pending = queue
         .enqueue_owned(JobKind::GcBlobs, serde_json::json!({}), Some("user-owner"))
         .await
         .expect("enqueue owner pending");
-    drive_to_dead(&app, &queue, &owner_dead, 3).await;
-    drive_to_dead(&app, &queue, &other_dead, 3).await;
 
     // `?status=dead` lists only the caller's dead jobs.
     let (status, body) = call(
