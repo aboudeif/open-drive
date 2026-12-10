@@ -30,6 +30,13 @@ endpoint is mine; otherwise the owning stream's responsibility):
 
 ## Endpoint table
 
+> Pre-Phase-1 assembly notes (Stream 6, 2026-12-08): every row
+> below is written against the old `/v1` prefix, which was the only
+> prefix at the time. The `/v1` mount was removed in Phase 1,
+> Batch 6 (2026-12-10, atomic cutover, no alias) — the live API is
+> `/api/v1` only (see the Phase 1 sections below). Do not read a
+> `/v1` row as a live endpoint.
+
 | Endpoint | Owner | Observed in staging | Notes |
 |---|---|---|---|
 | `POST /v1/auth/register` | §3.2 (Stream 2) | Service present (`services/auth_service.rs`); route file not yet landed | |
@@ -217,19 +224,21 @@ paths and are mounted under both `/v1` and `/api/v1`.*
 
 ## Phase 1 — `/api/v1` mount, envelope, and new endpoints (2026-12-09)
 
-The API is mounted twice (`app::build_router`): under `/v1` with the
+The API was mounted twice (`app::build_router`): under `/v1` with the
 current bare-body responses untouched, and under `/api/v1` with the
 `{data, meta}` / `{error}` envelope applied by
 `routes::envelope::api_envelope` (Phase 1 item 1.1). Every shared
-route exists under both prefixes with the same resource paths
+route existed under both prefixes with the same resource paths
 (`files`, `favorites`, `search`, `activity`, `shares`, `uploads`, …);
 the full rename to the spec's resource names (`files` → `nodes`,
 `users/me` → `me`) landed as Batch 1.5 below (backend only at the
-time; Batch 5 switched the frontend, SDK and e2e to `/api/v1`). The
-public share-embed routes (`/s/{token}/preview`, `/s/{token}/content`)
-live outside both prefixes. The tus creation `Location` header uses
-the prefix the client called (`/api/v1/uploads/{id}` vs
-`/v1/uploads/{id}`).
+time; Batch 5 switched the frontend, SDK and e2e to `/api/v1`).
+Batch 6 (2026-12-10) deleted the `/v1` mount entirely — atomic
+cutover, no alias — so the live API is `/api/v1` only. The public
+share-embed routes (`/s/{token}/preview`, `/s/{token}/content`) live
+outside the prefix. The tus creation `Location` header is built
+under `/api/v1` (`/api/v1/uploads/{id}`); the old prefix sniffing
+that chose between `/api/v1` and `/v1` went with the mount.
 
 Envelope (on `/api/v1` only): success `{data: <body>, meta:
 {request_id, …}}`; paginated bodies unwrap into `data` (items/rows)
@@ -659,3 +668,55 @@ backend tests. The client trees (`crates/frontend`, `sdk`,
 `tests/e2e`) contain no `/v1` reference at all (verified by grep);
 the only bare `/v1` mentions left in the repo are historical rows
 in this file's endpoint table (§3.2, pre-Phase-1 assembly notes).
+
+## Phase 1 Batch 6 — delete the legacy `/v1` routes (2026-12-10)
+
+Item 1.1 completion: the atomic cutover. The legacy `/v1` mount is
+deleted — no compatibility alias, no deprecation window (decision
+D-01, doc 12 §4.6 step 5, doc 13 §3).
+
+- Router (`app::build_router`): the dual mount is gone; only
+  `/api/v1` is nested. A request to any former `/v1…` path answers
+  404 with the bare standard error body (`{"code": "not_found", …}`)
+  from an explicit `/v1` + `/v1/*path` catch-all — never the SPA
+  fallback (`index.html`, or the `frontend_not_built` placeholder
+  when the frontend is not built) and never a 500. The `/api/v1`
+  404 fallback (Batch 1.5) is unchanged; `/healthz`, `/readyz` and
+  the public `/s/{token}` routes are untouched.
+- Legacy registrations deleted: `routes::auth_api::routes` and
+  `routes::files::routes` (the `/v1`-only builders) with the
+  handlers only they used — the legacy profile handlers
+  (`get_me`/`update_me`/`get_quota`, incl. the opaque-settings
+  `UpdateProfileRequest`) and the dispatching `create_handler`
+  (`POST /v1/files` multipart-or-folder). Every other route
+  module's `routes()` was shared by both mounts and now serves
+  `/api/v1` only. The tus `Location` no longer sniffs the prefix
+  from `OriginalUri`: it is always `/api/v1/uploads/{id}`.
+- Backend tests: the `/v1` suites are deleted (`activity_api`,
+  `auth_api`, `comments_api`, `favorites_api`, `files_api`,
+  `shares_api`, `tus_api`) and the shared `common::test_app`
+  harness went with them. The `/api/v1` suites stay and were
+  converted: `api_v1.rs` (legacy bare-body comparisons removed,
+  setup calls moved to `/api/v1`, plus the new negative test
+  `api_v1_legacy_prefix_returns_404` asserting 404 + bare
+  `not_found` body for 14 former `/v1` paths), `csrf_api.rs`
+  (folder mutations via `POST /api/v1/folders`, enveloped
+  assertions), `rate_limit_api.rs` (`/api/v1/uploads`,
+  `/api/v1/files`, `/api/v1/search`, enveloped 429 bodies),
+  `compression_api`/`media_api` (Stream 4 harness repointed to
+  `/api/v1`), and the `search.rs` unit tests (mount + URIs
+  repointed). The envelope's `threads` unwrap (Batch 5) is
+  untouched and still covered.
+- Coverage note: deleting the legacy suites removes their
+  dedicated depth (auth register/login/logout flows, multipart
+  upload + Range, version/dedup, folder ZIP, tus protocol detail,
+  comment/share/activity behaviour) from the suite — the
+  `/api/v1` suite covers the same endpoints at the level Batch 1–5
+  built it to. Restoring that depth under `/api/v1` is a
+  follow-up decision, not part of this batch.
+- Docs: this file (§3.2 note + this section), `README.md`
+  (Base `/api/v1/`), `CHANGELOG.md` ([0.2.0] entry). Historical
+  `/v1` mentions remain only where they are explicitly history:
+  this file's §3.2 table, `CHANGELOG.md` history entries,
+  `COMPLIANCE.md` §6 (Stream 1 scope), and the applied
+  migrations' comments (never edited).

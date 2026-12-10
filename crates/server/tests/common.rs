@@ -1,95 +1,27 @@
-//! Shared harness for the Stream 5 integration tests.
+//! Shared harness for the integration tests.
 //!
-//! Every test runs a real axum router (the Stream 5 routes merged) over
-//! a real SQLite file with the full migration set applied, including
-//! `0013_stream5_notifications` and `0013_stream5_share_sessions`.
+//! Seed + call helpers over a real SQLite file with the full migration
+//! set applied. The suites build their own apps (the production router
+//! in `api_v1`/`csrf_api`/`rate_limit_api`, the Stream 4 harness in
+//! `stream4_common`); this module only supplies the database seeding
+//! and the HTTP-call helpers.
 //!
-//! Authentication is supplied by the test-only middleware
-//! (`routes::auth::test_auth_middleware`), which reads `x-test-user-id`
-//! / `x-test-admin` headers and inserts a `CurrentUser`. Production
-//! routing never mounts that middleware — Stream 2's auth layer inserts
-//! the same extension type instead.
-
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+//! Authentication in the production-router suites is supplied by the
+//! test-only middleware (`routes::auth::test_auth_middleware`), which
+//! reads `x-test-user-id` / `x-test-admin` headers and inserts a
+//! `CurrentUser`. Production routing never mounts that middleware —
+//! Stream 2's auth layer inserts the same extension type instead.
+//!
+//! (Phase 1, Batch 6 deleted the Stream 5 `test_app` that mounted the
+//! shares/comments/favorites/activity routes under the legacy `/v1`
+//! prefix, with the suites that used it.)
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use open_drive::routes::activity::routes as activity_routes;
-use open_drive::routes::auth::test_auth_middleware;
-use open_drive::routes::comments::routes as comments_routes;
-use open_drive::routes::favorites::routes as favorites_routes;
-use open_drive::routes::shares::public_routes as shares_public_routes;
-use open_drive::routes::shares::routes as shares_routes;
-use open_drive::state::AppState;
-use open_drive_core::config::Config;
 use open_drive_core::db::{Db, now_epoch_ms};
-use open_drive_core::storage::LocalBlobStore;
 use serde_json::Value;
 use tower::ServiceExt;
-
-/// A test app plus its database and temp dir (kept alive by the test).
-/// Shared by the suites; some suites (e.g. `api_v1`) build their own
-/// app from the production router and only use the `call`/`seed`
-/// helpers, so the unused items are allowed here.
-#[allow(dead_code)]
-pub struct TestApp {
-    pub app: Router,
-    pub db: Db,
-    #[allow(dead_code)]
-    pub dir: PathBuf,
-}
-
-/// Build a fresh app + database in a unique temp directory.
-#[allow(dead_code)]
-pub async fn test_app() -> TestApp {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system time")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("open-drive-stream5-test-{nanos}"));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    let db_path = dir.join("test.db");
-    let archive_dir = dir.join("archive");
-    let mut vars = HashMap::new();
-    vars.insert(
-        "OPEN_DRIVE_DATABASE_URL".to_string(),
-        format!("sqlite://{}", db_path.display()),
-    );
-    vars.insert(
-        "OPEN_DRIVE_SECRET_KEY".to_string(),
-        "test-only-secret-key".to_string(),
-    );
-    vars.insert(
-        "OPEN_DRIVE_ACTIVITY_ARCHIVE_DIR".to_string(),
-        archive_dir.display().to_string(),
-    );
-    let config = Config::from_map(&vars).expect("test config must load");
-    let db = Db::connect(&config).await.expect("migrations must apply");
-    let state = AppState::new(
-        Arc::new(config),
-        db.clone(),
-        LocalBlobStore::new(dir.join("blobs")),
-    );
-    let app: Router<AppState> = Router::new()
-        .nest(
-            "/v1",
-            Router::new()
-                .merge(shares_routes(state.clone()))
-                .merge(comments_routes(state.clone()))
-                .merge(favorites_routes(state.clone()))
-                .merge(activity_routes(state.clone())),
-        )
-        // The public share-embed routes live outside both API
-        // prefixes, like in production (`app::build_router`).
-        .merge(shares_public_routes(state.clone()));
-    let app = app
-        .layer(axum::middleware::from_fn(test_auth_middleware))
-        .with_state(state);
-    TestApp { app, db, dir }
-}
 
 /// Seed one user. `role` is `user` or `admin`.
 pub async fn seed_user(db: &Db, id: &str, email: &str, display_name: &str, role: &str) {
@@ -218,24 +150,4 @@ pub async fn call_raw(
         .expect("read body")
         .to_vec();
     (status, headers, bytes)
-}
-
-/// Count activity events of one type (optionally for one target id).
-#[allow(dead_code)]
-pub async fn count_events(db: &Db, event_type: &str, target_id: Option<&str>) -> i64 {
-    match target_id {
-        Some(target_id) => sqlx::query_scalar(
-            "SELECT COUNT(*) FROM activity_events WHERE event_type = ? AND target_id = ?",
-        )
-        .bind(event_type)
-        .bind(target_id)
-        .fetch_one(db.pool())
-        .await
-        .expect("count events"),
-        None => sqlx::query_scalar("SELECT COUNT(*) FROM activity_events WHERE event_type = ?")
-            .bind(event_type)
-            .fetch_one(db.pool())
-            .await
-            .expect("count events"),
-    }
 }

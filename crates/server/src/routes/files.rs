@@ -1,27 +1,28 @@
 //! File/folder HTTP routes (doc 03 §5; doc 02 FR-F1–F10, FR-E1–E2).
 //!
-//! `routes` is the legacy mount: every path below keeps its `/v1`
-//! shape and is mounted under `/v1` only. `routes_api_v1` is the
-//! renamed mount (Phase 1, Batch 1.5): under `/api/v1` the list /
-//! single-item / rename / delete resources live at `/nodes`, folder
-//! creation at `/folders`, and only the `/files/{id}/…` sub-resources
-//! that keep their path (content, download, versions) plus the
-//! multipart upload (`POST /files`) stay under `/files`.
+//! All routes live under `/api/v1` (Phase 1, Batch 6 deleted the
+//! legacy `/v1` mount). `routes_api_v1` registers the `/files/{id}/…`
+//! sub-resources that keep their path (content, download, versions)
+//! plus the multipart upload (`POST /files`); the list / single-item
+//! / rename / delete resources live at `/nodes`, folder creation at
+//! `/folders`, and trash at `/trash` — those paths are registered by
+//! `routes::api_v1`, with the handlers in this module.
 //!
-//! - `GET /v1/files` — cursor listing (`parent_id`, `category` filters)
-//! - `GET /v1/files/{id}` — file or folder metadata
-//! - `GET /v1/files/{id}/content` — streaming download with Range for
+//! - `GET /api/v1/nodes` — cursor listing (`parent_id`, `category` filters)
+//! - `GET /api/v1/nodes/{id}` — file or folder metadata
+//! - `GET /api/v1/files/{id}/content` — streaming download with Range for
 //!   files; a ZIP archive of the folder's contents for folders (FR-F10)
-//! - `GET /v1/files/{id}/download` — same bytes, always `attachment`
-//!   (an `/api/v1`-only alias; see [`download_attachment_handler`])
-//! - `POST /v1/files` — small-file multipart upload, or folder creation
+//! - `GET /api/v1/files/{id}/download` — same bytes, always `attachment`
+//! - `POST /api/v1/files` — small-file multipart upload only
+//! - `POST /api/v1/folders` — folder creation
 //!   (JSON `{"kind": "folder", ...}`)
-//! - `PATCH /v1/files/{id}` — rename / move (optimistic concurrency)
-//! - `DELETE /v1/files/{id}` — trash; `?permanent=true` permanently
-//!   deletes after the retention window
-//! - `POST /v1/files/{id}/restore` — restore from trash
-//! - `GET /v1/files/{id}/versions` — version list
-//! - `POST /v1/files/{id}/versions/{version_id}/restore` — restore a
+//! - `PATCH /api/v1/nodes/{id}` — rename / move (optimistic concurrency)
+//! - `DELETE /api/v1/nodes/{id}` — trash
+//! - `POST /api/v1/trash/{id}/restore` — restore from trash
+//! - `DELETE /api/v1/trash/{id}` — permanent delete after the
+//!   retention window
+//! - `GET /api/v1/files/{id}/versions` — version list
+//! - `POST /api/v1/files/{id}/versions/{version_id}/restore` — restore a
 //!   version
 //!
 //! Handlers are thin adapters over `open_drive_core::services::files`
@@ -69,35 +70,6 @@ pub(crate) const FALLBACK_CONTENT_TYPE: &str = "application/octet-stream";
 
 /// Content-Type of a folder download: a ZIP archive (FR-F10).
 const FOLDER_ZIP_CONTENT_TYPE: &str = "application/zip";
-
-/// Build the files router. Takes the shared state for the
-/// `Router<AppState>` type; handlers read state from the extractor.
-/// Legacy mount: mounted under `/v1` only, paths unchanged.
-pub fn routes(state: AppState) -> Router<AppState> {
-    let multipart_limit = usize::try_from(state.config.small_upload_max_bytes)
-        .unwrap_or(usize::MAX)
-        .saturating_add(MULTIPART_FORM_OVERHEAD_BYTES);
-    Router::new()
-        .route(
-            "/files",
-            get(list_files_handler)
-                .post(create_handler)
-                .layer(DefaultBodyLimit::max(multipart_limit)),
-        )
-        .route(
-            "/files/{id}",
-            get(get_item_handler)
-                .patch(patch_handler)
-                .delete(delete_handler),
-        )
-        .route("/files/{id}/content", get(download_handler))
-        .route("/files/{id}/restore", post(restore_handler))
-        .route("/files/{id}/versions", get(list_versions_handler))
-        .route(
-            "/files/{id}/versions/{version_id}/restore",
-            post(restore_version_handler),
-        )
-}
 
 /// Build the `/api/v1` files router (Batch 1.5 renames): only the
 /// routes that keep their `/files` path under `/api/v1` — the
@@ -160,9 +132,10 @@ pub(crate) async fn list_files_handler(
 /// `GET /api/v1/trash` — the trashed items under one parent (root
 /// when `parent_id` is omitted), same sort / pagination as the node
 /// list. The `trash` query flag is ignored here: this route IS the
-/// trash view, so `trash=true` is forced. The `?trash=true` flag form
-/// keeps working under `/v1/files` (and under `/api/v1/files` it
-/// never existed — there is no `GET /api/v1/files`).
+/// trash view, so `trash=true` is forced. (The `?trash=true` flag form
+/// on the removed `/v1/files` list is gone with the `/v1` mount —
+/// Phase 1, Batch 6; under `/api/v1/files` it never existed, there is
+/// no `GET /api/v1/files`.)
 pub(crate) async fn list_trash_handler(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -661,42 +634,8 @@ pub struct CreateFolderRequest {
     pub parent_id: Option<String>,
 }
 
-/// `POST /v1/files` dispatches on Content-Type: `multipart/form-data`
-/// is a small-file upload; JSON is a folder creation. Multipart is the
-/// only path that accepts file bytes, and it streams them to a staging
-/// file (never into RAM, NFR-P2); files larger than the configured small
-/// cap must use tus (413 from the streaming cap below). Multipart
-/// uploads count against the per-user upload-create rate limit (Phase
-/// 1, item 1.10: 60/hour); folder creation does not.
-async fn create_handler(
-    State(state): State<AppState>,
-    user: CurrentUser,
-    headers: HeaderMap,
-    request: Request,
-) -> AppResult<Response> {
-    let content_type = headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    if content_type.starts_with("multipart/form-data") {
-        if let Some(retry_after) = crate::routes::rate_limit::check_upload_create(&state, &user.id)
-        {
-            return Ok(crate::routes::rate_limit::rate_limited_response(
-                retry_after,
-            ));
-        }
-        let file = upload_multipart(&state, &user, headers, request).await?;
-        return Ok((StatusCode::CREATED, Json(serde_json::to_value(file)?)).into_response());
-    }
-    let Json(req) = axum::Json::<CreateFolderRequest>::from_request(request, &state)
-        .await
-        .map_err(|_| AppError::validation_failed("file.invalid_create"))?;
-    let (status, body) = create_folder_inner(&state, &user, &headers, req).await?;
-    Ok((status, body).into_response())
-}
-
 /// `POST /api/v1/files` — multipart small-file upload ONLY. The folder
-/// payload that `POST /v1/files` also accepts moved to
+/// payload that the removed `POST /v1/files` also accepted moved to
 /// `POST /api/v1/folders`; a JSON body here is a validation failure,
 /// not a folder. Multipart uploads count against the per-user
 /// upload-create rate limit (Phase 1, item 1.10: 60/hour).
@@ -737,10 +676,9 @@ pub(crate) async fn create_folder_handler(
     create_folder_inner(&state, &user, &headers, req).await
 }
 
-/// Shared folder-creation body for [`create_handler`] (legacy JSON
-/// branch) and [`create_folder_handler`]: the payload must describe a
-/// folder (`{"kind": "folder", ...}` or the Drive-style folder MIME
-/// type); anything else is a validation failure.
+/// Shared folder-creation body for [`create_folder_handler`]: the
+/// payload must describe a folder (`{"kind": "folder", ...}` or the
+/// Drive-style folder MIME type); anything else is a validation failure.
 async fn create_folder_inner(
     state: &AppState,
     user: &CurrentUser,
@@ -868,7 +806,7 @@ pub(crate) async fn upload_multipart_as(
     get_file(&state.db, actor, &completed.file_id).await
 }
 
-/// Authenticated `POST /v1/files` multipart path: same upload, as the
+/// Authenticated `POST /api/v1/files` multipart path: same upload, as the
 /// session user.
 async fn upload_multipart(
     state: &AppState,

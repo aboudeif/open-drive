@@ -1,37 +1,34 @@
 //! Router construction (doc 03 §5).
 //!
-//! Two API mounts share most route modules, with different paths for
-//! the renamed resources (Phase 1, Batch 1.5):
-//!
-//! - under `/v1` — the legacy mount, with the current paths and bare
-//!   bodies untouched (the frontend still calls it until the
-//!   frontend-switch batch);
-//! - under `/api/v1` — the new mount, layered with the
-//!   [`envelope::api_envelope`] middleware, which re-wraps JSON bodies
-//!   in the `{data, meta}` / `{error}` envelope (Phase 1 item 1.1).
-//!   Its files/auth resources are the renamed ones
-//!   (`routes::files::routes_api_v1`, `routes::auth_api::routes_api_v1`:
-//!   `/nodes`, `/folders`, `/trash`, `/me`, `GET /auth/session`, the
-//!   `/files/{id}/download` alias) plus the `/api/v1`-only routes
-//!   (`routes::api_v1`: node move/path, single activity event, own
-//!   shares list) and the unchanged resources at their existing paths
-//!   (favorites, tus, comments, activity, shares, compression, media,
-//!   search).
+//! A single API mount under `/api/v1` (Phase 1, Batch 6 deleted the
+//! legacy `/v1` mount — atomic cutover, no alias, decision D-01):
+//! the files/auth resources are the renamed ones
+//! (`routes::files::routes_api_v1`, `routes::auth_api::routes_api_v1`:
+//! `/nodes`, `/folders`, `/trash`, `/me`, `GET /auth/session`, the
+//! `/files/{id}/download` alias) plus the `/api/v1`-only routes
+//! (`routes::api_v1`: node move/path, single activity event, own
+//! shares list) and the unchanged resources at their existing paths
+//! (favorites, tus, comments, activity, shares, compression, media,
+//! search), layered with the [`envelope::api_envelope`] middleware,
+//! which re-wraps JSON bodies in the `{data, meta}` / `{error}`
+//! envelope (Phase 1 item 1.1).
 //!
 //! The public share-embed routes (`/s/{token}/preview`,
-//! `/s/{token}/content`) live outside both prefixes and are
-//! registered at the top level. The auth middleware (permissive: it
-//! only inserts `CurrentUser` when a valid credential is present)
-//! layers over the whole router; dynamic per-key CORS and the
-//! app-wide security headers wrap everything, including the static
-//! frontend fallback. No fake/stub handlers are registered — an
-//! unimplemented route must 404, never pretend to work.
+//! `/s/{token}/content`) live outside the prefix and are registered
+//! at the top level. A request to any former `/v1…` path answers 404
+//! with the standard error body (`legacy_v1_gone`), never the SPA
+//! fallback. The auth middleware (permissive: it only inserts
+//! `CurrentUser` when a valid credential is present) layers over the
+//! whole router; dynamic per-key CORS and the app-wide security
+//! headers wrap everything, including the static frontend fallback.
+//! No fake/stub handlers are registered — an unimplemented route must
+//! 404, never pretend to work.
 
 use axum::Router;
 use axum::http::StatusCode;
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{any, get};
 use serde_json::json;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -39,29 +36,11 @@ use crate::state::AppState;
 
 /// Build the application router from shared state.
 ///
-/// The legacy modules mount under `/v1` with their current paths and
-/// bare bodies; the `/api/v1` mount uses the renamed files/auth
-/// routers plus the unchanged modules, the `/api/v1`-only routes, and
-/// the envelope middleware.
+/// The single `/api/v1` mount uses the renamed files/auth routers
+/// plus the unchanged modules, the `/api/v1`-only routes, and the
+/// envelope middleware. Former `/v1…` paths answer 404 from
+/// [`legacy_v1_gone`] instead of falling through to the SPA fallback.
 pub fn build_router(state: AppState) -> Router {
-    let api = Router::new()
-        .merge(crate::routes::auth_api::routes(state.clone()))
-        .merge(crate::routes::files::routes(state.clone()))
-        .merge(crate::routes::favorites::routes(state.clone()))
-        .merge(crate::routes::tus::routes(state.clone()))
-        .merge(crate::routes::comments::routes(state.clone()))
-        .merge(crate::routes::activity::routes(state.clone()))
-        .merge(crate::routes::shares::routes(state.clone()))
-        .merge(crate::routes::compression::routes(state.clone()))
-        .merge(crate::routes::media::routes(state.clone()))
-        .merge(crate::routes::search::routes(state.clone()))
-        // CSRF protection (Phase 1, item 1.9) layers on both API
-        // mounts. It runs after the outer auth middleware (which
-        // inserts `CurrentUser`) and before the handlers.
-        .layer(from_fn_with_state(
-            state.clone(),
-            crate::routes::csrf::csrf_middleware,
-        ));
     let api_v1 = Router::new()
         .merge(crate::routes::auth_api::routes_api_v1(state.clone()))
         .merge(crate::routes::files::routes_api_v1(state.clone()))
@@ -74,6 +53,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::routes::media::routes(state.clone()))
         .merge(crate::routes::search::routes(state.clone()))
         .merge(crate::routes::api_v1::routes(state.clone()))
+        // CSRF protection (Phase 1, item 1.9) layers on the `/api/v1`
+        // mount. It runs after the outer auth middleware (which
+        // inserts `CurrentUser`) and before the handlers.
         // Unmatched `/api/v1/*` paths answer 404 with the standard
         // error body (enveloped by the middleware below), never the
         // SPA fallback: a removed or mistyped API path must not return
@@ -94,7 +76,15 @@ pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .nest("/v1", api)
+        // The legacy `/v1` prefix was removed in Phase 1, Batch 6
+        // (atomic cutover, no alias). Any former `/v1…` path answers
+        // 404 with the standard error body, never the SPA fallback:
+        // an old client must get a machine-readable error, not
+        // `index.html` (or the `frontend_not_built` placeholder when
+        // the frontend is not built). CSRF does not apply here — this
+        // route sits outside the `/api/v1` nest.
+        .route("/v1", any(legacy_v1_gone))
+        .route("/v1/{*path}", any(legacy_v1_gone))
         .nest("/api/v1", api_v1)
         .merge(crate::routes::shares::public_routes(state.clone()))
         // The auth middleware only inserts `CurrentUser` when a valid
@@ -136,6 +126,14 @@ pub fn build_router(state: AppState) -> Router {
 /// Fallback for unmatched `/api/v1/*` paths: the standard 404 error
 /// (see [`build_router`]).
 async fn api_v1_not_found() -> open_drive_core::error::AppError {
+    open_drive_core::error::AppError::NotFound
+}
+
+/// Handler for any former legacy `/v1…` path: the standard 404 error
+/// (see [`build_router`]). The body is the bare standard error
+/// (`{"code": "not_found", …}`) — this route sits outside the
+/// `/api/v1` nest, so the envelope middleware does not apply.
+async fn legacy_v1_gone() -> open_drive_core::error::AppError {
     open_drive_core::error::AppError::NotFound
 }
 

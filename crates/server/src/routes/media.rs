@@ -1,6 +1,6 @@
 //! Media endpoint: thumbnails (doc 02 FR-D4; doc 03 §5).
 //!
-//! `GET /v1/files/{id}/thumbnail?size=256|1280` serves a derived
+//! `GET /api/v1/files/{id}/thumbnail?size=256|1280` serves a derived
 //! thumbnail PNG. Only the two MVP sizes exist; any other `size` is a
 //! validation error. Full originals are never served from this route
 //! (FR-D4: grids must not serve full originals).

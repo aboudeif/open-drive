@@ -1,4 +1,4 @@
-//! `GET /v1/search` (doc 02 FR-Q1–Q5, doc 04 §3.9).
+//! `GET /api/v1/search` (doc 02 FR-Q1–Q5, doc 04 §3.9).
 //!
 //! Thin translation layer: it extracts the authenticated caller (the
 //! [`CurrentUser`] extension Stream 2's auth layer inserts — these
@@ -39,7 +39,7 @@ pub fn routes(_state: AppState) -> Router<AppState> {
     Router::new().route("/search", get(search_handler))
 }
 
-/// Query string for `GET /v1/search`: the raw user query plus the
+/// Query string for `GET /api/v1/search`: the raw user query plus the
 /// shared cursor-pagination parameters (FR-F8: `page_size` default 100,
 /// max 1000, opaque `page_token`).
 ///
@@ -261,7 +261,7 @@ mod tests {
 
     fn test_app(state: AppState) -> axum::Router {
         Router::new()
-            .nest("/v1", routes(state.clone()))
+            .nest("/api/v1", routes(state.clone()))
             .layer(axum::middleware::from_fn(test_auth_middleware))
             .with_state(state)
     }
@@ -292,7 +292,7 @@ mod tests {
     async fn search_requires_authentication() {
         let (state, dir) = test_state().await;
         seed(&state.db).await;
-        let (status, body) = get(test_app(state), "/v1/search?q=report", None).await;
+        let (status, body) = get(test_app(state), "/api/v1/search?q=report", None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body["code"], "unauthorized");
         let _ = std::fs::remove_dir_all(&dir);
@@ -303,7 +303,7 @@ mod tests {
         let (state, dir) = test_state().await;
         seed(&state.db).await;
         let app = test_app(state);
-        let (status, body) = get(app.clone(), "/v1/search?q=report", Some("user-1")).await;
+        let (status, body) = get(app.clone(), "/api/v1/search?q=report", Some("user-1")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["items"].as_array().expect("items array").len(), 1);
         assert_eq!(body["items"][0]["id"], "file-1");
@@ -315,7 +315,7 @@ mod tests {
             "name highlight must mark the match: {}",
             body["items"][0]["name_highlight"]
         );
-        let (status, body) = get(app, "/v1/search?q=revenue", Some("user-1")).await;
+        let (status, body) = get(app, "/api/v1/search?q=revenue", Some("user-1")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["items"].as_array().expect("items array").len(), 1);
         assert_eq!(body["items"][0]["id"], "file-1");
@@ -336,12 +336,12 @@ mod tests {
         seed(&state.db).await;
         let app = test_app(state);
         // user-1 cannot see user-2's file, even by content.
-        let (status, body) = get(app.clone(), "/v1/search?q=apples", Some("user-1")).await;
+        let (status, body) = get(app.clone(), "/api/v1/search?q=apples", Some("user-1")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["items"].as_array().expect("items array").len(), 0);
         // An admin sees every user's files.
         let builder = Request::builder()
-            .uri("/v1/search?q=apples")
+            .uri("/api/v1/search?q=apples")
             .header("x-test-user-id", "user-1")
             .header("x-test-admin", "true");
         let response = app
@@ -371,7 +371,7 @@ mod tests {
             "{name}: report",
             "report; DROP TABLE files; --",
         ] {
-            let uri = format!("/v1/search?q={}", urlencoding(query));
+            let uri = format!("/api/v1/search?q={}", urlencoding(query));
             let (status, _) = get(app.clone(), &uri, Some("user-1")).await;
             assert_eq!(status, StatusCode::OK, "query {query:?} must not error");
         }
@@ -404,12 +404,12 @@ mod tests {
         let (state, dir) = test_state().await;
         seed(&state.db).await;
         let app = test_app(state);
-        let (status, body) = get(app.clone(), "/v1/search?q=%20%20", Some("user-1")).await;
+        let (status, body) = get(app.clone(), "/api/v1/search?q=%20%20", Some("user-1")).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body["message"], "search.empty_query");
         let (status, _) = get(
             app,
-            "/v1/search?q=report&page_token=!!!bad!!!",
+            "/api/v1/search?q=report&page_token=!!!bad!!!",
             Some("user-1"),
         )
         .await;
@@ -431,15 +431,19 @@ mod tests {
         .await
         .expect("seed file");
         let app = test_app(state);
-        let (status, first) =
-            get(app.clone(), "/v1/search?q=txt&page_size=1", Some("user-1")).await;
+        let (status, first) = get(
+            app.clone(),
+            "/api/v1/search?q=txt&page_size=1",
+            Some("user-1"),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(first["items"].as_array().expect("items array").len(), 1);
         let token = first["next_page_token"]
             .as_str()
             .expect("a second page must exist")
             .to_string();
-        let uri = format!("/v1/search?q=txt&page_size=1&page_token={token}");
+        let uri = format!("/api/v1/search?q=txt&page_size=1&page_token={token}");
         let (status, second) = get(app, &uri, Some("user-1")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(second["items"].as_array().expect("items array").len(), 1);

@@ -1,13 +1,13 @@
 //! tus 1.0.0 HTTP routes (doc 02 FR-F2; doc 03 §5).
 //!
-//! - `OPTIONS /v1/uploads` and `OPTIONS /v1/uploads/{id}` — advertise
+//! - `OPTIONS /api/v1/uploads` and `OPTIONS /api/v1/uploads/{id}` — advertise
 //!   version, extensions, max size, checksum algorithms
-//! - `POST /v1/uploads` — creation (+ creation-with-upload when the
+//! - `POST /api/v1/uploads` — creation (+ creation-with-upload when the
 //!   body is `application/offset+octet-stream`)
-//! - `HEAD /v1/uploads/{id}` — resume offset
-//! - `PATCH /v1/uploads/{id}` — append a chunk
-//! - `DELETE /v1/uploads/{id}` — terminate
-//! - `GET /v1/uploads/{id}` — status as JSON (not a tus operation;
+//! - `HEAD /api/v1/uploads/{id}` — resume offset
+//! - `PATCH /api/v1/uploads/{id}` — append a chunk
+//! - `DELETE /api/v1/uploads/{id}` — terminate
+//! - `GET /api/v1/uploads/{id}` — status as JSON (not a tus operation;
 //!   the SDK/frontend poll it until `file_id` appears)
 //!
 //! Authentication (FR-E4): a minted upload JWT (`Authorization:
@@ -28,7 +28,7 @@
 //! `AppError` already maps it).
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, OriginalUri, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, LOCATION};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -231,7 +231,6 @@ async fn create_handler(
     user: Option<CurrentUser>,
     headers: HeaderMap,
     Query(query): Query<CreateQuery>,
-    OriginalUri(original_uri): OriginalUri,
     request: Request,
 ) -> Response {
     if require_tus_resumable(header_str(&headers, "tus-resumable")).is_err() {
@@ -263,15 +262,7 @@ async fn create_handler(
         }
         (requested, bound) => requested.or_else(|| bound.clone()),
     };
-    let result = create_inner(
-        &state,
-        &caller,
-        &headers,
-        folder_id,
-        original_uri.path().to_string(),
-        request,
-    )
-    .await;
+    let result = create_inner(&state, &caller, &headers, folder_id, request).await;
     match result {
         Ok(response) => response,
         Err(err) => tus_error_response(err),
@@ -283,7 +274,6 @@ async fn create_inner(
     caller: &TusCaller,
     headers: &HeaderMap,
     folder_id: Option<String>,
-    request_path: String,
     request: Request,
 ) -> AppResult<Response> {
     let upload_length: u64 = header_str(headers, "upload-length")
@@ -343,21 +333,14 @@ async fn create_inner(
         completed_file_id = outcome.completed.map(|completed| completed.file_id);
     }
     let mut response_headers = tus_headers();
-    // The `Location` is built from the configured public URL, but the
-    // API prefix must match the one the client used: a creation under
-    // `/api/v1/uploads` must point at `/api/v1/uploads/{id}`, not
-    // `/v1/uploads/{id}`. The nested router strips the prefix from
-    // the request URI, so the prefix is read from `OriginalUri`
-    // (the full pre-nest URI) instead.
-    let api_prefix = if request_path.starts_with("/api/v1/") {
-        "/api/v1"
-    } else {
-        "/v1"
-    };
+    // The `Location` is built from the configured public URL under
+    // the single live API prefix, `/api/v1`. (Phase 1, Batch 6
+    // deleted the legacy `/v1` mount, so there is no second prefix
+    // to detect any more — the old `OriginalUri` prefix sniffing
+    // went with it. The tus tests prove the `/api/v1` Location.)
     let location = format!(
-        "{}{}/uploads/{}",
+        "{}/api/v1/uploads/{}",
         state.config.public_url.trim_end_matches('/'),
-        api_prefix,
         session.id
     );
     set_header(&mut response_headers, LOCATION.as_str(), &location);

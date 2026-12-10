@@ -1,6 +1,6 @@
 //! Compression report endpoint (doc 02 FR-C9; doc 03 §5).
 //!
-//! `GET /v1/files/{id}/compression` returns the latest honest
+//! `GET /api/v1/files/{id}/compression` returns the latest honest
 //! compression report for a file (preset, quality/level actually used,
 //! original vs compressed size, mode, metadata-strip / ICC flags, and
 //! the structured `details` the UI renders through locale files).
@@ -10,9 +10,9 @@
 //! Auth: the handler extracts [`CurrentUser`] (inserted by Stream 2's
 //! auth layer in production; the test-only middleware in tests) and
 //! requires file access via [`require_file_access`] — owner or admin
-//! only. The preset settings themselves live on `PATCH /v1/users/me`
-//! (Stream 2); this module only reads the resolved values the job
-//! handler stored.
+//! only. The preset settings themselves live on `PUT /api/v1/settings/compression`
+//! (typed settings, Phase 1 item 1.2); this module only reads the resolved
+//! values the job handler stored.
 
 use axum::Json;
 use axum::extract::{Path, State};

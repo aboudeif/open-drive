@@ -19,8 +19,8 @@
 //!
 //! Enforcement lives in the handlers, not in middleware, so it
 //! applies wherever the handler runs: `routes::tus::create_handler`
-//! (tus creation), `routes::files::create_handler` and
-//! `upload_multipart_handler` (multipart upload), and
+//! (tus creation), `routes::files::upload_multipart_handler`
+//! (multipart upload), and
 //! `routes::search::search_handler`. A limited request is answered
 //! `429` with the existing `rate_limited` code and a `Retry-After`
 //! header (seconds until the oldest attempt leaves the window).

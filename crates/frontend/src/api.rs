@@ -814,7 +814,8 @@ struct ErrorEnvelope {
 }
 
 /// One error body, enveloped or flat (the flat `{"code","message"}`
-/// shape is the legacy `/v1` body, kept as a fallback only).
+/// shape is the standard error body outside `/api/v1`, kept as a
+/// fallback only).
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 struct ErrorDetail {

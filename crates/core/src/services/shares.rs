@@ -247,7 +247,7 @@ pub struct CreateShareResponse {
     pub created_at: i64,
 }
 
-/// Public metadata for a share link (FR-E1 `GET /v1/shares/{token}`).
+/// Public metadata for a share link (FR-E1 `GET /api/v1/shares/{token}`).
 /// No password hash, no token beyond the one the caller already holds,
 /// no GPS data (decision D6: hidden in shared views by default).
 #[derive(Debug, Clone, Serialize)]
@@ -498,7 +498,7 @@ fn share_to_view(share: &Share, item: ShareItemView, now_ms: i64) -> ShareView {
 }
 
 /// One of a file's own share links, as listed by its owner
-/// (`GET /v1/files/{id}/shares`): the share's fields with the token
+/// (`GET /api/v1/files/{id}/shares`): the share's fields with the token
 /// included (the owner created it, so the token is theirs to see).
 #[derive(Debug, Clone, Serialize)]
 pub struct FileShareItem {

@@ -1,27 +1,27 @@
 //! Share-link routes (doc 02 FR-S1–S6, FR-E1, FR-E6; doc 03 §5).
 //!
-//! - `POST /v1/shares` — create a link (authenticated, creator owns
+//! - `POST /api/v1/shares` — create a link (authenticated, creator owns
 //!   the target or is an admin).
-//! - `GET /v1/shares/{token}` — public metadata for a link.
-//! - `POST /v1/shares/{token}/unlock` — password check, mints a
+//! - `GET /api/v1/shares/{token}` — public metadata for a link.
+//! - `POST /api/v1/shares/{token}/unlock` — password check, mints a
 //!   short-lived share session; the response is the public metadata
 //!   with the minted `session_token` attached.
-//! - `PATCH /v1/shares/{token}` — change label / visibility / expiry /
+//! - `PATCH /api/v1/shares/{token}` — change label / visibility / expiry /
 //!   download limit (creator or admin; a `hide_download` flip emits
 //!   `share.visibility_changed` with old→new values). The segment is
 //!   spelled `{token}` (not `{id}`) even though the value is the share
 //!   id: axum/matchit requires identical parameter names for the same
-//!   path shape, and `GET /v1/shares/{token}` already owns that shape.
-//! - `DELETE /v1/shares/{token}` — instant revoke (creator or admin);
+//!   path shape, and `GET /api/v1/shares/{token}` already owns that shape.
+//! - `DELETE /api/v1/shares/{token}` — instant revoke (creator or admin);
 //!   same shared segment name, same reason as `PATCH` above.
-//! - `GET /v1/files/{id}/shares` — the caller's own links on a file.
-//! - `POST /v1/shares/{token}/upload` — file-drop upload into an
+//! - `GET /api/v1/files/{id}/shares` — the caller's own links on a file.
+//! - `POST /api/v1/shares/{token}/upload` — file-drop upload into an
 //!   `uploader` link (no auth; the link itself authorises).
 //! - `GET /s/{token}/preview` — preview-embed JSON for the frontend
 //!   `/s/{token}` route (FR-S4): share metadata + exactly what the
-//!   link's role permits. This route lives OUTSIDE `/v1` — the
+//!   link's role permits. This route lives OUTSIDE `/api/v1` — the
 //!   coordinator merges this router at the top level, not inside the
-//!   `/v1` nest (see the app snippet).
+//!   `/api/v1` nest (see the app snippet).
 //! - `GET /s/{token}/content` — download one file through a link
 //!   (`?file_id=...`, session via `X-Share-Session` header or
 //!   `?session=`); the share's `download_count` is the audit trail,
@@ -65,8 +65,8 @@ use super::files::{
 /// Build the shares router. Takes the shared state for the
 /// `Router<AppState>` type; handlers read state from the extractor.
 /// The file-drop upload route carries the same multipart body limit as
-/// `POST /v1/files`. Paths are relative: the router is mounted under
-/// both `/v1` and `/api/v1` by `app::build_router`.
+/// `POST /api/v1/files`. Paths are relative: the router is mounted under
+/// `/api/v1` by `app::build_router`.
 pub fn routes(state: AppState) -> Router<AppState> {
     let multipart_limit = usize::try_from(state.config.small_upload_max_bytes)
         .unwrap_or(usize::MAX)
@@ -91,8 +91,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
 }
 
 /// Public share-embed routes. These live at the top level (`/s/...`),
-/// outside both API prefixes, so they are registered separately by
-/// `app::build_router` and never nested under `/v1` or `/api/v1`.
+/// outside the API prefix, so they are registered separately by
+/// `app::build_router` and never nested under `/api/v1`.
 pub fn public_routes(_state: AppState) -> Router<AppState> {
     Router::new()
         .route("/s/{token}/preview", get(preview_handler))
@@ -202,7 +202,7 @@ async fn preview_handler(
     Ok((response_headers, Json(serde_json::to_value(preview)?)))
 }
 
-/// `GET /v1/files/{id}/shares` — the caller's own links on a file
+/// `GET /api/v1/files/{id}/shares` — the caller's own links on a file
 /// (owner only). No cursor: a file's link list is short. `sort` must
 /// be `created_at` (the only key) when given; `order` is `asc` /
 /// `desc` (default).
@@ -267,12 +267,12 @@ async fn require_share_session(
     }
 }
 
-/// `POST /v1/shares/{token}/upload` — file-drop upload into an
+/// `POST /api/v1/shares/{token}/upload` — file-drop upload into an
 /// `uploader` link (FR-S1). No authentication: the link itself
 /// authorises. The file lands in the share's folder (for a file share,
 /// the shared file's folder; the owner's root when that file has no
 /// folder), uploaded as the share owner. Returns the created file
-/// (201), like `POST /v1/files`.
+/// (201), like `POST /api/v1/files`.
 async fn share_upload_handler(
     State(state): State<AppState>,
     Path(token): Path<String>,

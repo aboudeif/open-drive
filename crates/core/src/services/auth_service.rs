@@ -13,7 +13,7 @@
 //!   short-lived (see `API_JWT_LIFETIME_SECS_DEFAULT` in `config.rs`),
 //!   and represent the user with every scope in the catalogue.
 //! * **Upload JWTs** (`kind = "upload"`) are minted from an API key
-//!   only (`POST /v1/tokens/upload`), live 5–15 minutes, and are scoped
+//!   only (`POST /api/v1/tokens/upload`), live 5–15 minutes, and are scoped
 //!   to one folder + one operation set for browser use.
 //!
 //! The two JWT kinds are different claims structs with different verify
@@ -331,7 +331,7 @@ pub struct CreatedSession {
     pub expires_at_ms: i64,
 }
 
-/// Quota usage for `GET /v1/users/me/quota` (FR-V4: only the current
+/// Quota usage for `GET /api/v1/storage/usage` (FR-V4: only the current
 /// version counts towards the quota; older versions are reported
 /// separately so versioning cannot become a quota loophole).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -488,8 +488,10 @@ pub struct UploadClaims {
     pub api_key_id: String,
 }
 
-/// Patch fields for `PATCH /v1/users/me`. Every field is optional; only
-/// supplied fields change.
+/// Patch fields for the legacy opaque-settings profile update
+/// (`PATCH /v1/users/me`, removed with the `/v1` mount in Phase 1,
+/// Batch 6; the typed `/api/v1/me` uses `update_typed_profile`).
+/// Every field is optional; only supplied fields change.
 #[derive(Debug, Clone, Default)]
 pub struct UpdateProfilePatch {
     pub display_name: Option<String>,
@@ -1493,7 +1495,7 @@ fn validate_setting_value(key: &str, value: &Value) -> AppResult<()> {
         // merges the flat field as `png_level` and the compression
         // service reads `png_level`), but this validator used to check
         // only `png_optimization` — so a `png_level` value saved via
-        // `PATCH /v1/users/me` fell into the pass-through arm and
+        // the removed `PATCH /v1/users/me` fell into the pass-through arm and
         // bypassed range validation entirely. Both spellings are
         // validated now; `png_optimization` stays accepted for any
         // client that already sends it.

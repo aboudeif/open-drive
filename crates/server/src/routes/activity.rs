@@ -1,12 +1,12 @@
 //! Activity routes (doc 02 FR-L1, FR-L6, FR-L7; doc 03 §5).
 //!
-//! - `GET /v1/files/{id}/activity` — per-file timeline (query:
+//! - `GET /api/v1/files/{id}/activity` — per-file timeline (query:
 //!   `category`, `actor_id`, `page_size`, `page_token`). Rows are
 //!   `{key, params}` structures, never raw stored payloads.
-//! - `GET /v1/activity` — comprehensive log (query: `actor_id`,
+//! - `GET /api/v1/activity` — comprehensive log (query: `actor_id`,
 //!   `action`, `resource_id`, `from`, `to`, `page_size`, `page_token`).
 //!   Users see only their own rows; admins see all (enforced in SQL).
-//! - `GET /v1/activity/export?format=csv|json` — admin-only export.
+//! - `GET /api/v1/activity/export?format=csv|json` — admin-only export.
 //!   Exporting writes a `system.log_exported` audit event.
 
 use axum::extract::{Path, Query, State};

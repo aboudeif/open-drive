@@ -8,11 +8,12 @@
 //! coordinator merges this router at the top level (see the snippet in
 //! `snippets/auth-app-rs.md`).
 //!
-//! Paths are FULL paths (`/v1/auth/login`, …), matching the live
+//! Paths are FULL paths (`/api/v1/auth/login`, …), matching the live
 //! convention of the other stream routers in this directory (e.g.
-//! Stream 5's `shares.rs` registers `/v1/shares` and `/s/{token}`):
+//! Stream 5's `shares.rs` registers `/api/v1/shares` and `/s/{token}`):
 //! the coordinator merges routers at the top level and does NOT nest
-//! them under `/v1` again.
+//! them under `/api/v1` again. (Phase 1, Batch 6 deleted the legacy
+//! `/v1` mount; the routes here live under `/api/v1` only.)
 //!
 //! Handlers are thin: they parse the HTTP layer (headers, cookies,
 //! JSON) and call
@@ -42,7 +43,7 @@ use serde_json::{Value, json};
 use open_drive_core::config::SESSION_COOKIE_NAME;
 use open_drive_core::error::{AppError, AppResult};
 use open_drive_core::services::auth_service::{
-    ApiKeyCreated, AuthContext, AuthMethod, AuthService, CreateApiKeyParams, UpdateProfilePatch,
+    ApiKeyCreated, AuthContext, AuthMethod, AuthService, CreateApiKeyParams,
 };
 use open_drive_core::types::{PageParams, SortOrder};
 
@@ -64,24 +65,6 @@ pub(crate) const BEARER_SCHEME_PREFIX: &str = "Bearer ";
 /// Header the API key is sent in (FR-E3: a header, never the URL).
 const API_KEY_HEADER_NAME: &str = "x-api-key";
 
-/// Build the auth router. The `state` argument is required by the
-/// merge convention (`Router<AppState>`); handlers read state through
-/// the `State` extractor, so the value itself is not used here.
-/// Legacy mount: mounted under `/v1` only, paths unchanged.
-pub fn routes(state: AppState) -> Router<AppState> {
-    let _ = state;
-    Router::new()
-        .route("/auth/register", post(register))
-        .route("/auth/login", post(login))
-        .route("/auth/logout", post(logout))
-        .route("/auth/change-password", post(change_password))
-        .route("/users/me", get(get_me).patch(update_me))
-        .route("/users/me/quota", get(get_quota))
-        .route("/tokens/upload", post(mint_upload_token))
-        .route("/api-keys", post(create_api_key).get(list_api_keys))
-        .route("/api-keys/{id}", delete(revoke_api_key))
-}
-
 /// Build the `/api/v1` auth router (Batch 1.5 renames): the auth
 /// flows keep their paths, the profile moves from `/users/me` to
 /// `/me` (typed: locale/theme, no opaque `settings` blob — Phase 1,
@@ -89,7 +72,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
 /// storage-usage endpoints live here (Phase 1, items 1.2–1.3).
 /// `/users/me/quota` is NOT mounted here: it is replaced by
 /// `GET /storage/usage` (item 1.3) and the old path 404s under
-/// `/api/v1`; the legacy `/v1/users/me/quota` keeps working.
+/// `/api/v1`; the legacy `/v1` mount that kept it was removed in
+/// Phase 1, Batch 6 (atomic cutover, no alias).
 pub fn routes_api_v1(state: AppState) -> Router<AppState> {
     let _ = state;
     Router::new()
@@ -154,21 +138,6 @@ struct LoginRequest {
 struct ChangePasswordRequest {
     current_password: String,
     new_password: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct UpdateProfileRequest {
-    display_name: Option<String>,
-    compression_preset: Option<String>,
-    settings: Option<Value>,
-    /// Flat settings fields (merged into `settings` before the service
-    /// call, so the frontend can send them top-level instead of nested
-    /// under `settings`).
-    jpeg_quality: Option<u8>,
-    png_level: Option<u8>,
-    strip_metadata: Option<bool>,
-    keep_original: Option<bool>,
-    language: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -383,7 +352,7 @@ fn auth_response(
 // Handlers
 // ---------------------------------------------------------------------------
 
-/// `POST /v1/auth/register` (FR-A1). 201 + session cookie + API JWT.
+/// `POST /api/v1/auth/register` (FR-A1). 201 + session cookie + API JWT.
 /// Rate-limited per client IP (see the service).
 async fn register(
     State(state): State<AppState>,
@@ -402,7 +371,7 @@ async fn register(
     auth_response(&state, StatusCode::CREATED, user, &session.token, api_jwt)
 }
 
-/// `POST /v1/auth/login` (FR-A1, FR-A4). 200 + session cookie + API JWT.
+/// `POST /api/v1/auth/login` (FR-A1, FR-A4). 200 + session cookie + API JWT.
 /// A wrong password and an unknown email both return 401 with the same
 /// code; failures are rate-limited and logged by the service.
 async fn login(
@@ -421,7 +390,7 @@ async fn login(
     auth_response(&state, StatusCode::OK, user, &session.token, api_jwt)
 }
 
-/// `POST /v1/auth/logout` (FR-A3). Revokes the session server-side and
+/// `POST /api/v1/auth/logout` (FR-A3). Revokes the session server-side and
 /// clears the cookie. Requires the session cookie; a Bearer-only caller
 /// has no revocable session to log out of, so it gets a 401.
 async fn logout(
@@ -447,7 +416,7 @@ async fn logout(
     Ok((StatusCode::NO_CONTENT, response_headers))
 }
 
-/// `POST /v1/auth/change-password` (FR-A3). Session or API JWT only —
+/// `POST /api/v1/auth/change-password` (FR-A3). Session or API JWT only —
 /// an API key may not change the account password.
 async fn change_password(
     State(state): State<AppState>,
@@ -488,78 +457,6 @@ async fn session(
         "method": context.method.as_str(),
         "is_admin": context.is_admin,
     })))
-}
-
-/// `GET /v1/users/me` / `GET /api/v1/me`.
-async fn get_me(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, AppError> {
-    let context = authenticate(&state, &headers).await?;
-    let user = service(&state).get_profile(&context.user_id).await?;
-    Ok(Json(json!({ "user": user })))
-}
-
-/// `PATCH /v1/users/me` / `PATCH /api/v1/me` (FR-C1 settings surface). Session or API JWT.
-/// Flat settings fields (`jpeg_quality`, `png_level`,
-/// `strip_metadata`, `keep_original`, `language`) are merged into the
-/// `settings` object before the service call; an explicit `settings`
-/// object wins on a key collision.
-async fn update_me(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<UpdateProfileRequest>,
-) -> Result<Json<Value>, AppError> {
-    let context = authenticate_account(&state, &headers).await?;
-    let mut settings = body.settings.unwrap_or(Value::Object(Default::default()));
-    if let Value::Object(map) = &mut settings {
-        if let Some(value) = body.jpeg_quality {
-            map.entry("jpeg_quality".to_string())
-                .or_insert_with(|| json!(value));
-        }
-        if let Some(value) = body.png_level {
-            map.entry("png_level".to_string())
-                .or_insert_with(|| json!(value));
-        }
-        if let Some(value) = body.strip_metadata {
-            map.entry("strip_metadata".to_string())
-                .or_insert_with(|| json!(value));
-        }
-        if let Some(value) = body.keep_original {
-            map.entry("keep_original".to_string())
-                .or_insert_with(|| json!(value));
-        }
-        if let Some(value) = body.language {
-            map.entry("language".to_string())
-                .or_insert_with(|| json!(value));
-        }
-    }
-    let settings = if settings.is_null() {
-        None
-    } else {
-        Some(settings)
-    };
-    let user = service(&state)
-        .update_profile(
-            &context.user_id,
-            &UpdateProfilePatch {
-                display_name: body.display_name,
-                compression_preset: body.compression_preset,
-                settings,
-            },
-        )
-        .await?;
-    Ok(Json(json!({ "user": user })))
-}
-
-/// `GET /v1/users/me/quota` (FR-V4).
-async fn get_quota(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, AppError> {
-    let context = authenticate(&state, &headers).await?;
-    let quota = service(&state).quota(&context.user_id).await?;
-    Ok(Json(json!({ "quota": quota })))
 }
 
 // ---------------------------------------------------------------------------
@@ -621,7 +518,8 @@ fn optional_bool(body: &Value, key: &str, invalid_key: &'static str) -> AppResul
 
 /// `GET /api/v1/me` — the typed profile: locale/theme as typed fields,
 /// no opaque `settings` blob (Phase 1, item 1.2). The legacy
-/// `GET /v1/users/me` keeps returning the blob, byte-identical.
+/// `GET /v1/users/me` that returned the blob was removed in Phase 1,
+/// Batch 6 with the rest of the `/v1` mount.
 async fn get_me_api_v1(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -632,10 +530,10 @@ async fn get_me_api_v1(
 }
 
 /// `PATCH /api/v1/me` — the typed profile update: display name,
-/// locale, theme, compression preset. Session or API JWT only (same
-/// rule as the legacy `PATCH /v1/users/me`). `keep_original` is
-/// rejected (item 1.15); an opaque `settings` object is not accepted
-/// here — typed fields are the only transport under `/api/v1`.
+/// locale, theme, compression preset. Session or API JWT only.
+/// `keep_original` is rejected (item 1.15); an opaque `settings`
+/// object is not accepted here — typed fields are the only transport
+/// under `/api/v1`.
 async fn update_me_api_v1(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -753,7 +651,7 @@ async fn put_compression_settings_api_v1(
 
 /// `GET /api/v1/storage/usage` — used-only storage usage (Phase 1,
 /// item 1.3): live aggregates, no quota, no total, no plan. Replaces
-/// `GET /api/v1/users/me/quota`, which no longer exists.
+/// the removed `GET /v1/users/me/quota`.
 async fn get_storage_usage_api_v1(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -763,7 +661,7 @@ async fn get_storage_usage_api_v1(
     Ok(Json(json!({ "storage": usage })))
 }
 
-/// `POST /v1/tokens/upload` (FR-E4, AC25). API-key authentication ONLY:
+/// `POST /api/v1/tokens/upload` (FR-E4, AC25). API-key authentication ONLY:
 /// a session or a Bearer JWT cannot mint an upload token, and the
 /// minted JWT — never the API key — is what the browser receives.
 async fn mint_upload_token(
@@ -789,7 +687,7 @@ async fn mint_upload_token(
     ))
 }
 
-/// `POST /v1/api-keys` (FR-E3). 201; the response is the only one that
+/// `POST /api/v1/api-keys` (FR-E3). 201; the response is the only one that
 /// ever carries the raw key.
 async fn create_api_key(
     State(state): State<AppState>,
@@ -811,7 +709,7 @@ async fn create_api_key(
     Ok((StatusCode::CREATED, Json(json!({ "api_key": created }))))
 }
 
-/// `GET /v1/api-keys` (FR-E3). Cursor-paginated; never reveals a key.
+/// `GET /api/v1/api-keys` (FR-E3). Cursor-paginated; never reveals a key.
 /// `sort` must be `created_at` (the only key) when given; `order` is
 /// `asc` / `desc` (default).
 #[derive(Debug, Deserialize)]
@@ -850,7 +748,7 @@ async fn list_api_keys(
     })))
 }
 
-/// `DELETE /v1/api-keys/{id}` (FR-E3). Soft-revokes the key; 204.
+/// `DELETE /api/v1/api-keys/{id}` (FR-E3). Soft-revokes the key; 204.
 async fn revoke_api_key(
     State(state): State<AppState>,
     headers: HeaderMap,

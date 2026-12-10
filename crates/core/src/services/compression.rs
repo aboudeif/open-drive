@@ -173,9 +173,10 @@ impl CompressionPreset {
 }
 
 /// Per-user advanced compression settings (FR-C6), read from the
-/// `compression` object inside `users.settings` JSON (Stream 2 owns the
-/// PATCH /v1/users/me endpoint that writes them; top-level keys are also
-/// accepted as a fallback). Every field is optional; missing fields fall
+/// `compression` object inside `users.settings` JSON (the typed
+/// `PUT /api/v1/settings/compression` endpoint writes them; top-level
+/// keys are also accepted as a fallback). Every field is optional;
+/// missing fields fall
 /// back to the preset row from the data file.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UserCompressionSettings {

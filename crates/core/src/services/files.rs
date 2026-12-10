@@ -549,7 +549,7 @@ pub async fn get_folder(db: &Db, actor: &Actor, folder_id: &str) -> AppResult<Fo
     row.map(FolderDto::from).ok_or(AppError::NotFound)
 }
 
-/// Fetch a file or a folder by id, for `GET /v1/files/{id}`. Files are
+/// Fetch a file or a folder by id, for `GET /api/v1/nodes/{id}`. Files are
 /// tried first; a trashed item is `NotFound`.
 pub async fn get_item(db: &Db, actor: &Actor, id: &str) -> AppResult<ListItem> {
     if let Ok(file) = get_file(db, actor, id).await {

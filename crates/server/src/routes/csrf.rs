@@ -183,7 +183,7 @@ pub async fn csrf_middleware(
         // Safe methods are never challenged; a missing or malformed
         // cookie is minted on the response so the next mutation can
         // send it (this is what heals a session created before CSRF
-        // landed, on the app's startup `GET /v1/users/me`).
+        // landed, on the app's startup `GET /api/v1/me`).
         let mut response = next.run(request).await;
         if !cookie_valid && let Ok(cookie) = set_csrf_cookie(&state, &generate_csrf_token()) {
             response.headers_mut().append(header::SET_COOKIE, cookie);

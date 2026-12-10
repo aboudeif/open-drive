@@ -1,10 +1,9 @@
 //! `/api/v1`-only routes (Phase 1).
 //!
 //! The shared API routes (favorites, search, activity, …) are mounted
-//! under both `/v1` (via their legacy `routes`) and `/api/v1` (via
-//! their `routes_api_v1` where the paths differ, else `routes`) by
-//! `app::build_router`; this module holds only the endpoints that
-//! exist under `/api/v1` and have no `/v1` counterpart:
+//! under `/api/v1` by `app::build_router` (via their `routes_api_v1`
+//! where the paths differ, else `routes`); this module holds only the
+//! endpoints that exist under `/api/v1` and nowhere else:
 //!
 //! - `GET /api/v1/nodes`, `GET /api/v1/nodes/{id}`,
 //!   `PATCH /api/v1/nodes/{id}`, `DELETE /api/v1/nodes/{id}` — the
@@ -14,13 +13,13 @@
 //! - `POST /api/v1/folders` — dedicated folder creation (Batch 1.5).
 //! - `GET /api/v1/trash`, `POST /api/v1/trash/{id}/restore`,
 //!   `DELETE /api/v1/trash/{id}` — trash routes (Batch 1.5); the
-//!   `?trash=true` / `?permanent=true` flag forms keep working under
-//!   `/v1/files`.
+//!   `?trash=true` / `?permanent=true` flag forms on the removed
+//!   `/v1/files` list are gone with the `/v1` mount (Phase 1, Batch 6).
 //! - `GET /api/v1/activity/{id}` — one log event (1.7).
 //! - `GET /api/v1/shares` — the caller's own share links (1.8).
 //!
 //! The handlers themselves live in `routes::files` (nodes, folders,
-//! trash) and are shared with the legacy mount; only the paths differ.
+//! trash); only the paths differ.
 //! Responses here are bare JSON like everywhere else; the
 //! `{data, meta}` / `{error}` envelope is applied by the
 //! [`envelope::api_envelope`] middleware that layers over the

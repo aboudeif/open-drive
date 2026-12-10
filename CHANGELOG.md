@@ -40,6 +40,18 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the auth endpoints is never read for settings. One minimal backend
   fix: the envelope now also unwraps comment pages (`threads`).
 
+- Phase 1 Batch 6 (2026-12-10): the legacy `/v1` mount is deleted
+  (atomic cutover, no alias). The live API is `/api/v1` only; any
+  former `/v1…` path answers 404 with the standard error body,
+  never the SPA fallback. The legacy profile endpoints
+  (`/users/me`, `/users/me/quota`) and the dispatching
+  `POST /v1/files` (multipart-or-folder) are gone with it; folder
+  creation is `POST /api/v1/folders` and the profile is the typed
+  `GET/PATCH /api/v1/me`. Tus creation `Location` is always
+  `/api/v1/uploads/{id}`. The `/v1` backend test suites are deleted;
+  the `/api/v1` suites cover the cutover including a negative test
+  asserting 404 for former `/v1` paths.
+
 ## [0.1.0] - Unreleased
 
 ### Added

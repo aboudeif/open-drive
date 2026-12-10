@@ -1,9 +1,10 @@
 //! Response envelope middleware for the `/api/v1` mount (Phase 1,
 //! item 1.1).
 //!
-//! The legacy `/v1` mount keeps its current bare-body responses
-//! untouched; this middleware layers only over the `/api/v1` nest and
-//! re-wraps JSON bodies:
+//! This middleware layers only over the `/api/v1` nest and
+//! re-wraps JSON bodies (routes outside it — `/healthz`, the public
+//! share routes, the removed-`/v1` 404 — keep the bare standard
+//! error body):
 //!
 //! - success: `{data: <body>, meta: {request_id, ...}}`. Paginated
 //!   bodies (an object carrying `next_page_token` plus `items`,
@@ -15,7 +16,7 @@
 //!   shape; otherwise the code falls back to a status-derived string
 //!   and the message to the code. `details` is present only for
 //!   `validation_failed`, where it carries `{"detail": <message_key>}`
-//!   (the bare `/v1` error body drops the detail — see
+//!   (the bare error body drops the detail — see
 //!   [`AppError::error_body`]).
 //!
 //! Non-JSON bodies (downloads, thumbnails, folder ZIPs, CSV export,
@@ -171,7 +172,7 @@ fn success_envelope(body: &Value, request_id: &str) -> Value {
 /// Error envelope: `{error: {code, message, details, request_id}}`.
 /// The handler body's `code`/`message` are kept when present;
 /// `details` appears only for `validation_failed` (carrying the
-/// message key, which the bare `/v1` error body drops).
+/// message key, which the bare error body drops).
 fn error_envelope(body: &Value, status: StatusCode, request_id: &str) -> Value {
     let code = body
         .get("code")

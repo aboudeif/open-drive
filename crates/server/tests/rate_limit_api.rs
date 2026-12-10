@@ -144,7 +144,7 @@ async fn tus_create(app: &Router, user: Option<(&str, bool)>) -> (StatusCode, He
     call_json(
         app,
         Method::POST,
-        "/v1/uploads",
+        "/api/v1/uploads",
         user,
         None,
         &[
@@ -174,7 +174,7 @@ async fn multipart_upload(app: &Router, user: &str, index: u32) -> (StatusCode, 
     call_bytes(
         app,
         Method::POST,
-        "/v1/files",
+        "/api/v1/files",
         &[
             ("x-test-user-id", user),
             (
@@ -189,7 +189,15 @@ async fn multipart_upload(app: &Router, user: &str, index: u32) -> (StatusCode, 
 
 /// One search for `user`. Returns the status.
 async fn search(app: &Router, user: Option<(&str, bool)>) -> (StatusCode, HeaderMap, Value) {
-    call_json(app, Method::GET, "/v1/search?q=rl-test", user, None, &[]).await
+    call_json(
+        app,
+        Method::GET,
+        "/api/v1/search?q=rl-test",
+        user,
+        None,
+        &[],
+    )
+    .await
 }
 
 #[tokio::test]
@@ -203,7 +211,7 @@ async fn tus_upload_create_over_limit_is_429_with_retry_after() {
     }
     let (status, headers, body) = tus_create(&app.app, USER_A).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(body["code"], "rate_limited");
+    assert_eq!(body["error"]["code"], "rate_limited");
     let retry_after = retry_after(&headers).expect("429 must carry Retry-After");
     assert!(
         retry_after >= 1,
@@ -224,7 +232,7 @@ async fn multipart_upload_over_limit_is_429() {
     }
     let (status, headers, body) = multipart_upload(&app.app, "user-owner", 999).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(body["code"], "rate_limited");
+    assert_eq!(body["error"]["code"], "rate_limited");
     assert!(retry_after(&headers).is_some_and(|secs| secs >= 1));
 }
 
@@ -239,7 +247,7 @@ async fn search_over_limit_is_429_with_retry_after_and_per_user() {
     }
     let (status, headers, body) = search(&app.app, USER_A).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(body["code"], "rate_limited");
+    assert_eq!(body["error"]["code"], "rate_limited");
     let retry_after = retry_after(&headers).expect("429 must carry Retry-After");
     assert!(
         retry_after >= 1,
@@ -293,7 +301,7 @@ async fn upload_jwt_creation_counts_toward_the_same_user_budget() {
     let (status, _, body) = call_json(
         &app.app,
         Method::POST,
-        "/v1/uploads",
+        "/api/v1/uploads",
         None,
         None,
         &[
@@ -305,5 +313,5 @@ async fn upload_jwt_creation_counts_toward_the_same_user_budget() {
     )
     .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(body["code"], "rate_limited");
+    assert_eq!(body["error"]["code"], "rate_limited");
 }

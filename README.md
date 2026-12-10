@@ -86,7 +86,7 @@ environment-dependent value is hardcoded.
 ```
 crates/core/        Shared core: config, errors, SQLite, blob store,
                     hashing, auth helpers, job queue, audit writer
-crates/server/      `open-drive` binary: axum server, /healthz, /v1 API
+crates/server/      `open-drive` binary: axum server, /healthz, /api/v1 API
 crates/frontend/    Leptos CSR web UI (English + Arabic, RTL)
 migrations/         Numbered SQLite migrations (sqlx)
 tests/e2e/          Playwright end-to-end tests
@@ -94,7 +94,7 @@ tests/e2e/          Playwright end-to-end tests
 
 ## API (MVP sketch)
 
-Base: `/v1/`. Cursor pagination everywhere (`page_size` default 100,
+Base: `/api/v1/`. Cursor pagination everywhere (`page_size` default 100,
 max 1000, opaque `next_page_token`). See `docs/03` in the project Drive
 folder for the full sketch; endpoints land stream by stream.
 

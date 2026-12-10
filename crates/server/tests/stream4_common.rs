@@ -15,9 +15,8 @@
 #![allow(dead_code)]
 // Shared harness: this file is compiled as its own test target AND
 // included by `media_api.rs` (`mod stream4_common`). Items used only
-// through the latter (`TestApp`, `test_app`, `count_events`) look
-// unused to the standalone target, so dead-code lints are silenced
-// for this file only.
+// through the latter look unused to the standalone target, so
+// dead-code lints are silenced for this file only.
 
 #[path = "common.rs"]
 mod common;
@@ -78,8 +77,10 @@ pub async fn stream4_app() -> Stream4App {
     let db = Db::connect(&config).await.expect("migrations must apply");
     let blobs = LocalBlobStore::new(dir.join("blobs"));
     let state = AppState::new(config.clone(), db.clone(), blobs.clone());
+    // Phase 1, Batch 6: the legacy `/v1` mount is gone — the
+    // compression + media routes are served under `/api/v1` only.
     let app: Router<AppState> = Router::new().nest(
-        "/v1",
+        "/api/v1",
         Router::new()
             .merge(compression_routes(state.clone()))
             .merge(media_routes(state.clone())),
@@ -324,7 +325,7 @@ pub async fn run_job(
     .expect("job must succeed");
 }
 
-/// `GET /v1/files/{id}/compression` as `user` (`None` = anonymous).
+/// `GET /api/v1/files/{id}/compression` as `user` (`None` = anonymous).
 pub async fn report_via_api(
     app: &Stream4App,
     file_id: &str,
@@ -333,14 +334,14 @@ pub async fn report_via_api(
     common::call(
         &app.app,
         axum::http::Method::GET,
-        &format!("/v1/files/{file_id}/compression"),
+        &format!("/api/v1/files/{file_id}/compression"),
         user,
         None,
     )
     .await
 }
 
-/// `GET /v1/files/{id}/thumbnail?size={size}` as `user`, raw bytes.
+/// `GET /api/v1/files/{id}/thumbnail?size={size}` as `user`, raw bytes.
 pub async fn thumbnail_via_api(
     app: &Stream4App,
     file_id: &str,
@@ -348,8 +349,8 @@ pub async fn thumbnail_via_api(
     user: Option<(&str, bool)>,
 ) -> (axum::http::StatusCode, axum::http::HeaderMap, Vec<u8>) {
     let uri = match size {
-        Some(size) => format!("/v1/files/{file_id}/thumbnail?size={size}"),
-        None => format!("/v1/files/{file_id}/thumbnail"),
+        Some(size) => format!("/api/v1/files/{file_id}/thumbnail?size={size}"),
+        None => format!("/api/v1/files/{file_id}/thumbnail"),
     };
     common::call_raw(&app.app, axum::http::Method::GET, &uri, user, None, &[]).await
 }

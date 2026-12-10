@@ -1,20 +1,22 @@
 //! Integration tests for the `/api/v1` mount (Phase 1, Batches 1 +
-//! 1.5): envelope, dual mount, node move/path, single activity event,
+//! 1.5): envelope, node move/path, single activity event,
 //! own shares list, download attachment, favorites ordering,
 //! node sort, and search params — plus the Batch 1.5 resource
 //! renames: `/nodes`, `/folders`, `/trash`, `/me`, `/auth/session`,
 //! the `/files/{id}/download` alias, and proof that the old
-//! `/api/v1/files…` / `/api/v1/users/me` paths no longer exist
-//! (while `/v1` keeps them byte-identical) — plus the Batch 2 typed
-//! settings, typed compression settings, used-only storage usage,
-//! the `png_level` validation fix, and the `keep_original` removal.
+//! `/api/v1/files…` / `/api/v1/users/me` paths no longer exist —
+//! plus the Batch 2 typed settings, typed compression settings,
+//! used-only storage usage, the `png_level` validation fix, and the
+//! `keep_original` removal. Batch 6 deleted the legacy `/v1` mount
+//! (atomic cutover, no alias): former `/v1…` paths answer 404
+//! (see `api_v1_legacy_prefix_returns_404`).
 //!
 //! Unlike the other suites, which merge individual route modules,
 //! this suite drives the REAL production router
 //! ([`open_drive::app::build_router`]) layered with the test-only
-//! auth middleware outermost — so the envelope middleware, the dual
-//! mount and the `/api/v1`-only routes are exercised exactly as
-//! production wires them.
+//! auth middleware outermost — so the envelope middleware and the
+//! `/api/v1`-only routes are exercised exactly as production wires
+//! them.
 
 mod common;
 
@@ -80,9 +82,8 @@ async fn test_app() -> ApiV1App {
 }
 
 /// One multipart upload call (single `file` field) against the real
-/// router, to `uri` (`/v1/files` for the legacy mount,
-/// `/api/v1/files` for the renamed mount). Returns the created
-/// file's id.
+/// router, to `uri` (`/api/v1/files` for the multipart upload).
+/// Returns the created file's id.
 async fn upload_file_to(
     app: &Router,
     user: &str,
@@ -120,20 +121,18 @@ async fn upload_file_to(
         .await
         .expect("read body");
     let value: Value = serde_json::from_slice(&bytes).expect("upload body must be JSON");
-    // The legacy mount returns the bare file; the /api/v1 mount
-    // envelopes it under `data`.
+    // The /api/v1 mount envelopes the created file under `data`.
     let file = value.get("data").unwrap_or(&value);
     file["id"].as_str().expect("uploaded file id").to_string()
 }
 
-/// Multipart upload to the legacy mount (the helper the Batch 1
-/// tests use).
+/// Multipart upload to `/api/v1/files`.
 async fn upload_file(app: &Router, user: &str, filename: &str, content: &[u8]) -> String {
-    upload_file_to(app, user, "/v1/files", filename, content).await
+    upload_file_to(app, user, "/api/v1/files", filename, content).await
 }
 
 #[tokio::test]
-async fn api_v1_envelopes_success_and_v1_stays_bare() {
+async fn api_v1_envelopes_success() {
     let app = test_app().await;
     seed_fixture(&app.db).await;
 
@@ -151,12 +150,6 @@ async fn api_v1_envelopes_success_and_v1_stays_bare() {
     assert!(
         body["meta"]["next_page_token"].is_string() || body["meta"]["next_page_token"].is_null()
     );
-
-    // The same call under /v1 keeps the old bare body.
-    let (status, bare) = call(&app.app, Method::GET, "/v1/files", OWNER, None).await;
-    assert_eq!(status, StatusCode::OK, "{bare}");
-    assert!(bare.get("data").is_none(), "v1 must stay bare: {bare}");
-    assert!(bare.get("items").is_some(), "v1 keeps items: {bare}");
 
     // The request id is echoed as a response header.
     let (status, headers, _) = call_raw(
@@ -194,19 +187,6 @@ async fn api_v1_envelopes_errors_with_details_for_validation() {
     assert_eq!(body["error"]["code"], "not_found");
     assert!(body["error"]["request_id"].is_string());
 
-    // /v1 keeps the bare error body (no request_id, no details).
-    let (status, bare) = call(
-        &app.app,
-        Method::GET,
-        "/v1/files/does-not-exist",
-        OWNER,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{bare}");
-    assert_eq!(bare["code"], "not_found");
-    assert!(bare.get("error").is_none());
-
     // A validation failure carries details.detail under /api/v1.
     let (status, body) = call(
         &app.app,
@@ -219,6 +199,44 @@ async fn api_v1_envelopes_errors_with_details_for_validation() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"]["code"], "validation_failed");
     assert_eq!(body["error"]["details"]["detail"], "list.invalid_sort");
+}
+
+/// The legacy `/v1` prefix is gone (Phase 1, Batch 6 — atomic
+/// cutover, no alias). Every former `/v1…` path answers 404 with the
+/// bare standard error body — never the SPA fallback (`index.html`,
+/// or the `frontend_not_built` placeholder when the frontend is not
+/// built) and never a 500. The bare prefix itself 404s too.
+#[tokio::test]
+async fn api_v1_legacy_prefix_returns_404() {
+    let app = test_app().await;
+    seed_fixture(&app.db).await;
+
+    for (method, uri) in [
+        (Method::GET, "/v1"),
+        (Method::GET, "/v1/files"),
+        (Method::GET, "/v1/files/file-1"),
+        (Method::POST, "/v1/files"),
+        (Method::GET, "/v1/users/me"),
+        (Method::GET, "/v1/users/me/quota"),
+        (Method::POST, "/v1/auth/login"),
+        (Method::POST, "/v1/auth/register"),
+        (Method::GET, "/v1/search?q=report"),
+        (Method::POST, "/v1/uploads"),
+        (Method::GET, "/v1/uploads/some-id"),
+        (Method::POST, "/v1/shares"),
+        (Method::GET, "/v1/activity"),
+        (Method::GET, "/v1/favorites"),
+    ] {
+        let (status, _, bytes) = call_raw(&app.app, method, uri, OWNER, None, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        let body: Value =
+            serde_json::from_slice(&bytes).expect("legacy-prefix 404 body must be JSON");
+        assert_eq!(body["code"], "not_found", "{uri}: {body}");
+        assert!(
+            body.get("data").is_none() && body.get("error").is_none(),
+            "legacy 404 is the bare error body, not enveloped: {uri}: {body}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -288,7 +306,7 @@ async fn api_v1_activity_single_and_category_filter() {
     let (status, _) = call(
         &app.app,
         Method::PUT,
-        "/v1/files/file-1/favorite",
+        "/api/v1/files/file-1/favorite",
         OWNER,
         None,
     )
@@ -351,7 +369,7 @@ async fn api_v1_shares_list_is_own_links_only() {
     let (status, created) = call(
         &app.app,
         Method::POST,
-        "/v1/shares",
+        "/api/v1/shares",
         OWNER,
         Some(json!({ "file_id": "file-1", "role": "viewer" })),
     )
@@ -363,7 +381,7 @@ async fn api_v1_shares_list_is_own_links_only() {
     let (status, other_created) = call(
         &app.app,
         Method::POST,
-        "/v1/shares",
+        "/api/v1/shares",
         OTHER,
         Some(json!({ "file_id": "file-3", "role": "viewer" })),
     )
@@ -378,10 +396,10 @@ async fn api_v1_shares_list_is_own_links_only() {
     assert_eq!(items[0]["item_kind"], "file");
     assert!(items[0]["token"].is_string());
 
-    // The list does not exist under /v1: GET on the POST-only
-    // /v1/shares path is 405 (the path exists, the method does not).
+    // The former `/v1/shares` path is gone with the `/v1` mount
+    // (Phase 1, Batch 6): 404, not 405.
     let (status, _) = call(&app.app, Method::GET, "/v1/shares", OWNER, None).await;
-    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -437,7 +455,7 @@ async fn api_v1_favorites_order_is_newest_first() {
         let (status, _) = call(
             &app.app,
             Method::PUT,
-            &format!("/v1/files/{file}/favorite"),
+            &format!("/api/v1/files/{file}/favorite"),
             OWNER,
             None,
         )
@@ -742,15 +760,6 @@ async fn api_v1_nodes_rename_and_old_files_paths_are_gone() {
             assert_eq!(body["error"]["code"], "not_found", "{uri}: {body}");
         }
     }
-
-    // /v1 keeps the old paths, byte-identical (bare bodies).
-    let (status, bare) = call(&app.app, Method::GET, "/v1/files/file-1", OWNER, None).await;
-    assert_eq!(status, StatusCode::OK, "{bare}");
-    assert!(bare.get("data").is_none(), "v1 must stay bare: {bare}");
-    assert_eq!(bare["name"], "renamed.pdf");
-    let (status, bare) = call(&app.app, Method::GET, "/v1/files", OWNER, None).await;
-    assert_eq!(status, StatusCode::OK, "{bare}");
-    assert!(bare.get("items").is_some(), "v1 keeps items: {bare}");
 }
 
 #[tokio::test]
@@ -827,23 +836,10 @@ async fn api_v1_folders_create_and_files_upload_split() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["name"], "api-file.txt");
-
-    // The legacy folder payload still works under /v1 (bare body).
-    let (status, bare) = call(
-        &app.app,
-        Method::POST,
-        "/v1/files",
-        OWNER,
-        Some(json!({ "kind": "folder", "name": "Legacy" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{bare}");
-    assert!(bare.get("data").is_none(), "v1 must stay bare: {bare}");
-    assert_eq!(bare["kind"], "folder");
 }
 
 #[tokio::test]
-async fn api_v1_trash_routes_and_v1_flag_forms() {
+async fn api_v1_trash_routes() {
     let app = test_app().await;
     seed_fixture(&app.db).await;
     // A real uploaded file (root parent): the seeded rows have no
@@ -899,12 +895,6 @@ async fn api_v1_trash_routes_and_v1_flag_forms() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let items = body["data"].as_array().expect("trash items");
     assert!(!items.iter().any(|item| item["id"] == file_id), "{body}");
-
-    // The ?trash=true flag form still works under /v1.
-    let (status, bare) = call(&app.app, Method::GET, "/v1/files?trash=true", OWNER, None).await;
-    assert_eq!(status, StatusCode::OK, "{bare}");
-    let items = bare["items"].as_array().expect("v1 trash items");
-    assert!(items.iter().any(|item| item["id"] == file_id), "{bare}");
 
     // The old restore path is gone (404 via the /api/v1 fallback).
     let (status, _) = call(
@@ -971,17 +961,19 @@ async fn api_v1_trash_routes_and_v1_flag_forms() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["error"]["details"]["detail"], "file.not_trashed");
 
-    // The same rule applies to the /v1 ?permanent=true flag form.
-    let (status, bare) = call(
+    // The same rule applies to the `?permanent=true` flag form on
+    // `DELETE /nodes/{id}` (the removed `/v1/files` flag form is gone
+    // with the `/v1` mount — Phase 1, Batch 6).
+    let (status, body) = call(
         &app.app,
         Method::DELETE,
-        "/v1/files/file-2?permanent=true",
+        "/api/v1/nodes/file-2?permanent=true",
         OWNER,
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bare}");
-    assert_eq!(bare["code"], "validation_failed");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["details"]["detail"], "file.not_trashed");
 }
 
 #[tokio::test]
@@ -1069,24 +1061,6 @@ async fn api_v1_me_and_session() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let body: Value = serde_json::from_slice(&bytes).expect("fallback body must be JSON");
     assert_eq!(body["error"]["code"], "not_found");
-
-    // …but it still works under /v1 (bare body).
-    let (status, _headers, body) = call_raw(
-        &app.app,
-        Method::GET,
-        "/v1/users/me",
-        None,
-        None,
-        &[
-            ("cookie", session.cookie.as_str()),
-            ("x-csrf-token", session.csrf_token.as_str()),
-        ],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    let body: Value = serde_json::from_slice(&body).expect("v1 me body must be JSON");
-    assert!(body.get("data").is_none(), "v1 must stay bare: {body}");
-    assert_eq!(body["user"]["email"], "me@example.com");
 }
 
 #[tokio::test]
@@ -1319,28 +1293,6 @@ async fn api_v1_me_typed_patch_and_keep_original_rejected() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_field_error(&body, "settings.keep_original_removed");
-
-    // The legacy profile still carries the opaque blob, byte-identical.
-    let (status, _headers, bytes) = call_raw(
-        &app.app,
-        Method::GET,
-        "/v1/users/me",
-        None,
-        None,
-        &[
-            ("cookie", session.cookie.as_str()),
-            ("x-csrf-token", session.csrf_token.as_str()),
-        ],
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&bytes)
-    );
-    let body: Value = serde_json::from_slice(&bytes).expect("v1 me body must be JSON");
-    assert!(body["user"]["settings"].is_object(), "{body}");
 }
 
 #[tokio::test]
@@ -1456,31 +1408,12 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_field_error(&body, "settings.keep_original_removed");
 
-    // Item 1.11 regression: the legacy profile patch used to store a
-    // `png_level` of 99 without any validation (the validator checked
-    // only `png_optimization`). Both spellings are now rejected, while
-    // a valid level still stores.
-    for (patch, expected) in [
-        (
-            json!({ "settings": { "png_level": 99 } }),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ),
-        (
-            json!({ "settings": { "png_optimization": 99 } }),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ),
-        (json!({ "settings": { "png_level": 6 } }), StatusCode::OK),
-    ] {
-        let (status, body) = call_cookie(
-            &app.app,
-            Method::PATCH,
-            "/v1/users/me",
-            &session,
-            Some(patch),
-        )
-        .await;
-        assert_eq!(status, expected, "{body}");
-    }
+    // Item 1.11 regression: the removed legacy profile patch used to
+    // store a `png_level` of 99 without any validation (the validator
+    // checked only `png_optimization`). Both spellings are rejected
+    // on the typed endpoint above (`PUT /api/v1/settings/compression`
+    // validates `png_level`, and `png_optimization` is not a typed
+    // field at all), so the loop above is the live regression cover.
 }
 
 #[tokio::test]
@@ -1552,25 +1485,7 @@ async fn api_v1_storage_usage_is_used_only() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let body: Value = serde_json::from_slice(&bytes).expect("fallback body must be JSON");
     assert_eq!(body["error"]["code"], "not_found");
-    let (status, _headers, bytes) = call_raw(
-        &app.app,
-        Method::GET,
-        "/v1/users/me/quota",
-        None,
-        None,
-        &[
-            ("cookie", session.cookie.as_str()),
-            ("x-csrf-token", session.csrf_token.as_str()),
-        ],
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&bytes)
-    );
-    let body: Value = serde_json::from_slice(&bytes).expect("v1 quota body must be JSON");
-    assert!(body.get("data").is_none(), "v1 must stay bare: {body}");
-    assert_eq!(body["quota"]["used_bytes"], 11);
+    // The removed `/v1/users/me/quota` path is 404 (see
+    // `api_v1_legacy_prefix_returns_404`); the used-only usage above
+    // is its replacement.
 }

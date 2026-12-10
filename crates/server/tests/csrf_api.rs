@@ -118,16 +118,16 @@ async fn cookie_mutation_without_token_is_403_csrf_failed() {
     let (status, _headers, body) = call_json(
         &app.app,
         Method::POST,
-        "/v1/files",
+        "/api/v1/folders",
         SESSION_USER,
         Some(folder_body("no-token")),
         &session_extra(None, None),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["code"], "csrf_failed");
+    assert_eq!(body["error"]["code"], "csrf_failed");
     // No detail is leaked: the message is the code itself.
-    assert_eq!(body["message"], "csrf_failed");
+    assert_eq!(body["error"]["message"], "csrf_failed");
 }
 
 #[tokio::test]
@@ -138,14 +138,14 @@ async fn cookie_mutation_with_matching_token_succeeds() {
     let (status, _headers, body) = call_json(
         &app.app,
         Method::POST,
-        "/v1/files",
+        "/api/v1/folders",
         SESSION_USER,
         Some(folder_body("with-token")),
         &session_extra(Some(&cookie), Some(TOKEN_A)),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "body: {body}");
-    assert_eq!(body["name"], "with-token");
+    assert_eq!(body["data"]["name"], "with-token");
 }
 
 #[tokio::test]
@@ -157,38 +157,38 @@ async fn mismatched_token_and_header_without_cookie_are_403() {
     let (status, _headers, body) = call_json(
         &app.app,
         Method::POST,
-        "/v1/files",
+        "/api/v1/folders",
         SESSION_USER,
         Some(folder_body("mismatch")),
         &session_extra(Some(&cookie), Some(TOKEN_B)),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["code"], "csrf_failed");
+    assert_eq!(body["error"]["code"], "csrf_failed");
     // Header with no cookie at all.
     let (status, _headers, body) = call_json(
         &app.app,
         Method::POST,
-        "/v1/files",
+        "/api/v1/folders",
         SESSION_USER,
         Some(folder_body("header-only")),
         &session_extra(None, Some(TOKEN_A)),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["code"], "csrf_failed");
+    assert_eq!(body["error"]["code"], "csrf_failed");
     // Cookie with no header at all.
     let (status, _headers, body) = call_json(
         &app.app,
         Method::POST,
-        "/v1/files",
+        "/api/v1/folders",
         SESSION_USER,
         Some(folder_body("cookie-only")),
         &session_extra(Some(&cookie), None),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["code"], "csrf_failed");
+    assert_eq!(body["error"]["code"], "csrf_failed");
 }
 
 #[tokio::test]
@@ -198,7 +198,7 @@ async fn safe_method_needs_no_token_and_mints_a_cookie() {
     let (status, headers, _body) = call_json(
         &app.app,
         Method::GET,
-        "/v1/files",
+        "/api/v1/nodes",
         SESSION_USER,
         None,
         &session_extra(None, None),
@@ -226,7 +226,7 @@ async fn safe_method_needs_no_token_and_mints_a_cookie() {
     let (status, _headers, body) = call_json(
         &app.app,
         Method::POST,
-        "/v1/files",
+        "/api/v1/folders",
         SESSION_USER,
         Some(folder_body("minted-token")),
         &session_extra(Some(&cookie), Some(token)),
@@ -244,7 +244,7 @@ async fn bearer_mutation_needs_no_token() {
     let (status, _headers, body) = call_json(
         &app.app,
         Method::POST,
-        "/v1/files",
+        "/api/v1/folders",
         SESSION_USER,
         Some(folder_body("bearer-folder")),
         &[],
@@ -265,7 +265,7 @@ async fn explicit_credential_exempts_a_cookie_caller() {
     let (status, _headers, body) = call_json(
         &app.app,
         Method::POST,
-        "/v1/files",
+        "/api/v1/folders",
         SESSION_USER,
         Some(folder_body("key-folder")),
         &extra,
@@ -354,7 +354,7 @@ async fn real_register_issues_csrf_cookie_and_login_flow_enforces_it() {
     let (status, headers, body) = call_json(
         &app,
         Method::POST,
-        "/v1/auth/register",
+        "/api/v1/auth/register",
         None,
         Some(json!({
             "email": "csrf@example.com",
@@ -371,7 +371,7 @@ async fn real_register_issues_csrf_cookie_and_login_flow_enforces_it() {
         set_cookie_value(&headers, "open_drive_csrf").expect("register must set a CSRF cookie");
     assert_eq!(csrf.len(), 64);
     let cookie_hdr = format!("open_drive_session={session}; open_drive_csrf={csrf}");
-    let api_jwt = body["access_token"]
+    let api_jwt = body["data"]["access_token"]
         .as_str()
         .expect("register must return an API JWT")
         .to_string();
@@ -380,20 +380,20 @@ async fn real_register_issues_csrf_cookie_and_login_flow_enforces_it() {
     let (status, _headers, body) = call_json(
         &app,
         Method::POST,
-        "/v1/files",
+        "/api/v1/folders",
         None,
         Some(folder_body("real-no-token")),
         &[("cookie", cookie_hdr.as_str())],
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["code"], "csrf_failed");
+    assert_eq!(body["error"]["code"], "csrf_failed");
 
     // Same request with the token: 201.
     let (status, _headers, body) = call_json(
         &app,
         Method::POST,
-        "/v1/files",
+        "/api/v1/folders",
         None,
         Some(folder_body("real-with-token")),
         &[
@@ -409,7 +409,7 @@ async fn real_register_issues_csrf_cookie_and_login_flow_enforces_it() {
     let (status, _headers, body) = call_json(
         &app,
         Method::POST,
-        "/v1/files",
+        "/api/v1/folders",
         None,
         Some(folder_body("real-bearer")),
         &[
@@ -424,7 +424,7 @@ async fn real_register_issues_csrf_cookie_and_login_flow_enforces_it() {
     let (status, headers, _body) = call_json(
         &app,
         Method::POST,
-        "/v1/auth/logout",
+        "/api/v1/auth/logout",
         None,
         None,
         &[

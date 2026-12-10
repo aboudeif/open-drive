@@ -1,17 +1,17 @@
 //! Comment + notification routes (doc 02 FR-M1–M8; doc 03 §5).
 //!
-//! - `GET /v1/files/{id}/comments` — threads (query: `page_size`,
+//! - `GET /api/v1/files/{id}/comments` — threads (query: `page_size`,
 //!   `page_token`, `include_deleted`).
-//! - `POST /v1/files/{id}/comments` — top-level comment.
-//! - `POST /v1/files/{id}/comments/{comment_id}/replies` — reply, or
+//! - `POST /api/v1/files/{id}/comments` — top-level comment.
+//! - `POST /api/v1/files/{id}/comments/{comment_id}/replies` — reply, or
 //!   `{"action": "resolve" | "reopen"}` (FR-M3: resolve/reopen is an
 //!   action on a reply, never a direct PATCH of `resolved`).
-//! - `PATCH /v1/files/{id}/comments/{comment_id}` — edit (author only).
-//! - `DELETE /v1/files/{id}/comments/{comment_id}` — soft delete
+//! - `PATCH /api/v1/files/{id}/comments/{comment_id}` — edit (author only).
+//! - `DELETE /api/v1/files/{id}/comments/{comment_id}` — soft delete
 //!   (author, or file owner / admin for moderation).
-//! - `GET /v1/notifications` — the caller's notifications.
-//! - `POST /v1/notifications/{id}/read` — mark one read.
-//! - `POST /v1/notifications/read-all` — mark all read.
+//! - `GET /api/v1/notifications` — the caller's notifications.
+//! - `POST /api/v1/notifications/{id}/read` — mark one read.
+//! - `POST /api/v1/notifications/read-all` — mark all read.
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -130,7 +130,7 @@ async fn create_reply_handler(
     Ok(Json(serde_json::to_value(comment)?))
 }
 
-/// `POST /v1/files/{id}/comments/read` body: the newest comment the
+/// `POST /api/v1/files/{id}/comments/read` body: the newest comment the
 /// caller has seen. Advances their read marker (FR-M5).
 #[derive(Debug, Deserialize)]
 pub struct MarkCommentsReadRequest {
