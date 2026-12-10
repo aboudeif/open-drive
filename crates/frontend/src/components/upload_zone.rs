@@ -111,6 +111,11 @@ pub struct UploadStore {
     /// Entry id awaiting a re-selected file (the panel's resume file
     /// input serves exactly one entry at a time).
     pub resume_target: RwSignal<Option<u64>>,
+    /// The listing-refresh callback published by `UploadZone` (the
+    /// only place that owns one). Recovered entries are created with
+    /// a no-op callback and pick this one up in `resume_with_file`,
+    /// so a resumed upload refreshes the browser on completion.
+    pub on_uploaded: RwSignal<Callback<()>>,
 }
 
 /// Provide the upload store in context. Called once at the app root.
@@ -120,6 +125,7 @@ pub fn provide_uploads() -> UploadStore {
         next_id: RwSignal::new(0),
         collapsed: RwSignal::new(false),
         resume_target: RwSignal::new(None),
+        on_uploaded: RwSignal::new(Callback::new(|_| {})),
     };
     provide_context(store);
     recover_persisted_uploads(store);
@@ -236,6 +242,9 @@ fn recover_persisted_uploads(store: UploadStore) {
                 error_message: None,
                 file: None,
                 parent_id: record.parent_id.clone(),
+                // No-op until the user resumes: `resume_with_file`
+                // replaces it with the live callback published by
+                // `UploadZone` (see `UploadStore::on_uploaded`).
                 on_uploaded: Callback::new(|_| {}),
                 upload_id: Some(record.upload_id.clone()),
                 upload_url: Some(record.upload_url.clone()),
@@ -600,6 +609,16 @@ fn resume_with_file(store: UploadStore, id: u64, file: web_sys::File) {
         return;
     }
     let parent_id = entry.parent_id.clone();
+    // A recovered entry carries a no-op callback (nothing could
+    // refresh the listing at recovery time); attach the live one
+    // published by `UploadZone` so the browser refreshes when this
+    // resumed upload completes.
+    let on_uploaded = store.on_uploaded.get_untracked();
+    store.entries.update(|list| {
+        if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
+            entry.on_uploaded = on_uploaded;
+        }
+    });
     if entry.state == UploadState::Expired {
         start_transport(store, id, file, parent_id, None, false);
     } else if let (Some(upload_id), Some(upload_url)) = (entry.upload_id, entry.upload_url) {
@@ -656,6 +675,12 @@ pub fn UploadZone(
     #[prop(into)] on_uploaded: Callback<()>,
 ) -> impl IntoView {
     let store = use_uploads();
+    // Publish the listing-refresh callback on the store, so a
+    // recovered entry resumed from the panel (which owns no callback
+    // of its own) refreshes the browser when it completes.
+    Effect::new(move |_| {
+        store.on_uploaded.set(on_uploaded);
+    });
     let drag_over: RwSignal<bool> = RwSignal::new(false);
     let input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
 
@@ -947,7 +972,7 @@ pub fn UploadsPanel() -> impl IntoView {
                             let:entry
                         >
                             <UploadRow
-                                entry=entry
+                                id=entry.id
                                 on_dismiss=dismiss
                                 on_pause=pause
                                 on_resume=resume
@@ -970,104 +995,154 @@ pub fn UploadsPanel() -> impl IntoView {
 }
 
 /// One upload's progress row.
+///
+/// The row reads its entry from the store signal on every render
+/// pass instead of snapshotting the `<For>` item: a keyed `<For>`
+/// only re-runs its children closure for newly added keys (tachys
+/// `keyed::apply_diff` keeps the built view for unchanged keys), so
+/// a snapshot would freeze the row at "Preparing… 0 B" forever and
+/// pause / cancel / progress would never appear, even though the
+/// driver and the mirror loop keep the store current. Reading the
+/// store here is what makes the row live.
 #[component]
 fn UploadRow(
-    entry: UploadEntry,
+    id: u64,
     #[prop(into)] on_dismiss: Callback<u64>,
     #[prop(into)] on_pause: Callback<u64>,
     #[prop(into)] on_resume: Callback<u64>,
     #[prop(into)] on_cancel: Callback<u64>,
 ) -> impl IntoView {
-    let percent = entry
-        .progress
-        .map(|progress| (progress * PERCENT_SCALE) as u64);
-    let name = entry.name.clone();
-    // A separate clone for the aria-label closure, so the closure's
-    // `move` does not take the name the row itself renders.
-    let aria_name = entry.name.clone();
-    let state = entry.state;
-    let status_key = state.locale_key();
-    let status_text = tr(status_key);
-    let transferred = if entry.size_bytes > 0 {
-        tr_params(
-            "upload.transferred",
-            &[
-                ("transferred", &format_size(entry.uploaded_bytes)),
-                ("total", &format_size(entry.size_bytes)),
-            ],
-        )
-    } else {
-        String::new()
+    let store = use_uploads();
+    let entry = move || store.entries.get().into_iter().find(|entry| entry.id == id);
+    let percent = move || {
+        entry()
+            .and_then(|entry| entry.progress)
+            .map(|progress| (progress * PERCENT_SCALE) as u64)
     };
-    let has_transferred = !transferred.is_empty();
-    let error_text = entry.error_message.clone();
-    let has_error = error_text.is_some();
-    let error_text = error_text.unwrap_or_default();
-    let is_tus = entry.driver.is_some();
-    let can_pause = is_tus && state.can_pause();
-    let can_resume = state.can_resume();
-    let can_cancel = state.can_cancel();
-    let can_dismiss = state.can_dismiss();
-    let show_hint = state == UploadState::Interrupted;
-    // Failed rows retry (from the server offset when the session is
-    // still alive); expired rows restart from zero; anything else
-    // resumes.
-    let resume_label = if state == UploadState::Expired {
-        "upload.restart"
-    } else if state == UploadState::Failed {
-        "upload.retry"
-    } else {
-        "upload.resume"
+    let name = move || entry().map(|entry| entry.name).unwrap_or_default();
+    let status_text = move || {
+        entry()
+            .map(|entry| tr(entry.state.locale_key()))
+            .unwrap_or_default()
     };
-    let dismiss_id = entry.id;
-    let dismiss = move |_| on_dismiss.run(dismiss_id);
-    let pause_id = entry.id;
-    let pause = move |_| on_pause.run(pause_id);
-    let resume_id = entry.id;
-    let resume = move |_| on_resume.run(resume_id);
-    let cancel_id = entry.id;
-    let cancel = move |_| on_cancel.run(cancel_id);
+    let transferred = move || {
+        entry()
+            .map(|entry| {
+                if entry.size_bytes > 0 {
+                    tr_params(
+                        "upload.transferred",
+                        &[
+                            ("transferred", &format_size(entry.uploaded_bytes)),
+                            ("total", &format_size(entry.size_bytes)),
+                        ],
+                    )
+                } else {
+                    String::new()
+                }
+            })
+            .unwrap_or_default()
+    };
+    let has_transferred = move || entry().map(|entry| entry.size_bytes > 0).unwrap_or(false);
+    let error_text = move || {
+        entry()
+            .and_then(|entry| entry.error_message)
+            .unwrap_or_default()
+    };
+    let has_error = move || {
+        entry()
+            .map(|entry| entry.error_message.is_some())
+            .unwrap_or(false)
+    };
+    let can_pause = move || {
+        entry()
+            .map(|entry| entry.driver.is_some() && entry.state.can_pause())
+            .unwrap_or(false)
+    };
+    let can_resume = move || {
+        entry()
+            .map(|entry| entry.state.can_resume())
+            .unwrap_or(false)
+    };
+    let can_cancel = move || {
+        entry()
+            .map(|entry| entry.state.can_cancel())
+            .unwrap_or(false)
+    };
+    let can_dismiss = move || {
+        entry()
+            .map(|entry| entry.state.can_dismiss())
+            .unwrap_or(false)
+    };
+    let show_hint = move || {
+        entry()
+            .map(|entry| entry.state == UploadState::Interrupted)
+            .unwrap_or(false)
+    };
+    let dismiss = move |_| on_dismiss.run(id);
+    let pause = move |_| on_pause.run(id);
+    let resume = move |_| on_resume.run(id);
+    let cancel = move |_| on_cancel.run(id);
     view! {
-        <li class="upload-row" data-testid="upload-row" data-state=format!("{state:?}")>
+        <li
+            class="upload-row"
+            data-testid="upload-row"
+            data-state=move || {
+                entry()
+                    .map(|entry| format!("{:?}", entry.state))
+                    .unwrap_or_default()
+            }
+        >
             <span class="upload-name">{name}</span>
             <progress
-                value=move || percent.map(|value| value.to_string())
+                value=move || percent().map(|value| value.to_string())
                 max="100"
                 aria-label=move || {
-                    tr_params("upload.progress", &[("name", &aria_name)])
+                    let name = entry().map(|entry| entry.name).unwrap_or_default();
+                    tr_params("upload.progress", &[("name", &name)])
                 }
             >
-                {move || percent.map(|value| format!("{value}%")).unwrap_or_default()}
+                {move || percent().map(|value| format!("{value}%")).unwrap_or_default()}
             </progress>
             <span class="upload-status">
-                {status_text} " " {move || percent.map(|value| format!("{value}%")).unwrap_or_default()}
+                {status_text} " " {move || percent().map(|value| format!("{value}%")).unwrap_or_default()}
             </span>
-            <Show when=move || has_transferred fallback=|| view! { <></> }>
-                <span class="upload-transferred">{transferred.clone()}</span>
+            <Show when=has_transferred fallback=|| view! { <></> }>
+                <span class="upload-transferred">{transferred}</span>
             </Show>
-            <Show when=move || show_hint fallback=|| view! { <></> }>
+            <Show when=show_hint fallback=|| view! { <></> }>
                 <span class="upload-hint">{move || tr("upload.resume_hint")}</span>
             </Show>
-            <Show when=move || has_error fallback=|| view! { <></> }>
-                <span class="error" role="alert">{error_text.clone()}</span>
+            <Show when=has_error fallback=|| view! { <></> }>
+                <span class="error" role="alert">{error_text}</span>
             </Show>
             <span class="upload-actions">
-                <Show when=move || can_pause fallback=|| view! { <></> }>
+                <Show when=can_pause fallback=|| view! { <></> }>
                     <button type="button" class="btn" data-testid="upload-pause" on:click=pause>
                         {move || tr("upload.pause")}
                     </button>
                 </Show>
-                <Show when=move || can_resume fallback=|| view! { <></> }>
+                <Show when=can_resume fallback=|| view! { <></> }>
                     <button type="button" class="btn" data-testid="upload-resume" on:click=resume>
-                        {move || tr(resume_label)}
+                        {move || {
+                            // Failed rows retry (from the server offset
+                            // when the session is still alive); expired
+                            // rows restart from zero; anything else
+                            // resumes.
+                            let key = match entry().map(|entry| entry.state) {
+                                Some(UploadState::Expired) => "upload.restart",
+                                Some(UploadState::Failed) => "upload.retry",
+                                _ => "upload.resume",
+                            };
+                            tr(key)
+                        }}
                     </button>
                 </Show>
-                <Show when=move || can_cancel fallback=|| view! { <></> }>
+                <Show when=can_cancel fallback=|| view! { <></> }>
                     <button type="button" class="btn" data-testid="upload-cancel" on:click=cancel>
                         {move || tr("upload.cancel")}
                     </button>
                 </Show>
-                <Show when=move || can_dismiss fallback=|| view! { <></> }>
+                <Show when=can_dismiss fallback=|| view! { <></> }>
                     <button
                         type="button"
                         class="btn btn-icon"
