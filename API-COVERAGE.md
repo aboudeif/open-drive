@@ -259,6 +259,8 @@ New `/api/v1`-only endpoints (`routes::api_v1`):
 | `GET /api/v1/nodes/{id}/path` | 1.6 | Breadcrumb: root folder first, the node itself last. |
 | `GET /api/v1/activity/{id}` | 1.7 | One log event; non-admins see only their own rows, otherwise `NotFound`. |
 | `GET /api/v1/shares` | 1.8 | The caller's own share links only (even for admins), newest first by default; cursor-paginated, `order=asc\|desc`. |
+| `GET /api/v1/jobs/{id}` | 2.7 | One of the caller's own background jobs (`JobDto`: `id`, `kind`, `status`, `attempts`, `max_attempts`, `next_retry_at_ms`, `last_error`, `created_at_ms`, `updated_at_ms`); another user's job — or an owner-less system job — is `NotFound`. |
+| `GET /api/v1/jobs` | 2.7 | The caller's own background jobs only, newest first by default; cursor-paginated, `order=asc\|desc`, optional `status` filter validated against `JobStatus` (`pending` / `running` / `failed` / `dead` / `completed`). |
 
 Other Phase 1 behaviour changes (both prefixes):
 

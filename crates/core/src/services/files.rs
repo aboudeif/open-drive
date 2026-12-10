@@ -2778,7 +2778,10 @@ async fn finalize_upload_inner(
         "blob_hash": completed.blob_hash,
     });
     for kind in [JobKind::Compress, JobKind::ExtractText, JobKind::Thumbnails] {
-        if let Err(err) = jobs.enqueue(kind, payload.clone()).await {
+        if let Err(err) = jobs
+            .enqueue_owned(kind, payload.clone(), Some(&actor.user_id))
+            .await
+        {
             tracing::error!(error = %err, kind = kind.as_str(), "failed to enqueue post-upload job");
         }
     }

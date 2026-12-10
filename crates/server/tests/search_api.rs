@@ -402,8 +402,12 @@ async fn extract_job_entry_point_indexes_a_text_file() {
             "version_id": "version-job",
             "blob_hash": hash,
         }),
+        owner_id: Some("user-owner".to_string()),
         status: JobStatus::Pending,
         attempts: 0,
+        max_attempts: open_drive_core::config::JOB_MAX_ATTEMPTS,
+        next_retry_at_ms: None,
+        last_error: None,
         created_at_ms: 0,
         updated_at_ms: 0,
     };

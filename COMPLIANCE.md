@@ -86,6 +86,9 @@ from doc 02/03; "choice" means Stream 1 chose it and documented why.
 | `PASSWORD_MIN_CHARS` / `MAX_CHARS` | 8 / 128 | Choice: OWASP minimum + hashing-DoS guard |
 | `ARGON2_MEMORY_KIB` / `ITERATIONS` / `PARALLELISM` / `OUTPUT_LEN_BYTES` | 19456 KiB / 2 / 1 / 32 | OWASP-recommended argon2id parameters (doc 02 FR-A1) |
 | `JOB_MAX_ATTEMPTS` | 3 | Choice: standard retry bound |
+| `JOB_RETRY_BASE_DELAY_SECS` | 30 s | Choice (Phase 2 item 2.7): long enough for a transient fault to clear, short enough that a retry still lands promptly |
+| `JOB_RETRY_BACKOFF_MULTIPLIER` | 2 | Choice (Phase 2 item 2.7): each failed attempt doubles the wait (30 s, then 60 s, …), up to `JOB_RETRY_MAX_DELAY_SECS` |
+| `JOB_RETRY_MAX_DELAY_SECS` | 1800 s (30 min) | Choice (Phase 2 item 2.7): a job that keeps failing is almost certainly broken, not transient; the cap bounds the delay formula for any attempt count (the dead-letter transition at `JOB_MAX_ATTEMPTS` fires long before it binds in practice) |
 | `JOB_POLL_INTERVAL_SECS` | 5 s | Choice: responsive without busy-polling |
 | `JOB_TIMEOUT_SECS_DEFAULT` | 600 s (10 min) | Choice: long enough for a large encode, short enough to notice a stuck job |
 | `JOB_CONCURRENCY_COMPRESS` | 2 | Choice: mozjpeg is 3–7× slower than libjpeg-turbo (doc 00 §(d)); encodes are the scarcest CPU resource |

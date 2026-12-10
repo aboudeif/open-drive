@@ -571,6 +571,25 @@ pub const ARGON2_OUTPUT_LEN_BYTES: usize = 32;
 /// Maximum attempts for a background job before it is marked failed.
 pub const JOB_MAX_ATTEMPTS: u32 = 3;
 
+/// Base retry delay in seconds for a failed background job (Phase 2
+/// item 2.7). Implementation choice: 30 s — long enough for a transient
+/// fault (a locked file, a slow encode) to clear, short enough that a
+/// retry still lands promptly.
+pub const JOB_RETRY_BASE_DELAY_SECS: u64 = 30;
+
+/// Exponential backoff multiplier for job retries (Phase 2 item 2.7):
+/// each failed attempt doubles the wait (30 s, then 60 s, …), up to
+/// [`JOB_RETRY_MAX_DELAY_SECS`].
+pub const JOB_RETRY_BACKOFF_MULTIPLIER: u64 = 2;
+
+/// Maximum retry delay in seconds for a failed background job (Phase 2
+/// item 2.7). Implementation choice: 30 min — a job that keeps failing
+/// is almost certainly broken, not transient, and the dead-letter
+/// transition at [`JOB_MAX_ATTEMPTS`] fires long before this cap
+/// binds in practice; the cap exists so the delay formula stays
+/// bounded for any attempt count.
+pub const JOB_RETRY_MAX_DELAY_SECS: u64 = 1800;
+
 /// How often in seconds the job worker polls the `jobs` table for work.
 pub const JOB_POLL_INTERVAL_SECS: u64 = 5;
 

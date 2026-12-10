@@ -17,6 +17,10 @@
 //!   `/v1/files` list are gone with the `/v1` mount (Phase 1, Batch 6).
 //! - `GET /api/v1/activity/{id}` — one log event (1.7).
 //! - `GET /api/v1/shares` — the caller's own share links (1.8).
+//! - `GET /api/v1/jobs/{id}` — one of the caller's own background jobs
+//!   (Phase 2 item 2.7).
+//! - `GET /api/v1/jobs` — the caller's own background jobs, optionally
+//!   filtered by `status` (Phase 2 item 2.7).
 //!
 //! The handlers themselves live in `routes::files` (nodes, folders,
 //! trash); only the paths differ.
@@ -33,6 +37,7 @@ use serde::Deserialize;
 
 use crate::state::AppState;
 use open_drive_core::error::{AppError, AppResult};
+use open_drive_core::jobs::{JobDto, JobStatus};
 use open_drive_core::services::activity::get_log_event;
 use open_drive_core::services::files::{
     ListItem, enrich_file_favorites, enrich_folder_aggregates, move_node, node_path,
@@ -65,6 +70,8 @@ pub fn routes(_state: AppState) -> Router<AppState> {
         .route("/trash/{id}", delete(permanent_delete_handler))
         .route("/activity/{id}", get(activity_event_handler))
         .route("/shares", get(list_own_shares_handler))
+        .route("/jobs/{id}", get(job_handler))
+        .route("/jobs", get(list_jobs_handler))
 }
 
 /// Move body: `{"parent_id": <folder id | null>, "base_version": n}`.
@@ -192,5 +199,60 @@ async fn list_own_shares_handler(
         None => SortOrder::Desc,
     };
     let page = list_shares_for_user(&state.db, &user.as_actor(), page_size, order, cursor).await?;
+    Ok(Json(serde_json::to_value(page)?))
+}
+
+/// `GET /api/v1/jobs/{id}` — one of the caller's own background jobs
+/// (Phase 2 item 2.7). Another user's job — including an owner-less
+/// system job — is `NotFound` (no existence oracle).
+async fn job_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let job = state.jobs.get_job_for_user(&user.as_actor(), &id).await?;
+    Ok(Json(serde_json::to_value(JobDto::from(&job))?))
+}
+
+/// Own-jobs query: optional `status` filter (validated against
+/// `JobStatus`), cursor pagination plus sort direction (`asc` /
+/// `desc`, default). The only sort key is `created_at`.
+#[derive(Debug, Deserialize)]
+pub struct OwnJobsQuery {
+    /// Status filter: `pending` / `running` / `completed` / `failed` /
+    /// `dead`. Anything else is a validation error, never a silent
+    /// default or an unfiltered list.
+    pub status: Option<String>,
+    pub order: Option<String>,
+    pub page_size: Option<u32>,
+    pub page_token: Option<String>,
+}
+
+/// `GET /api/v1/jobs` — the caller's own background jobs (Phase 2
+/// item 2.7), newest first by default. Even an admin sees only the
+/// jobs they own; system jobs (no owner) are never listed here.
+async fn list_jobs_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Query(query): Query<OwnJobsQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let params = PageParams {
+        page_size: query.page_size,
+        page_token: query.page_token,
+    };
+    let page_size = params.page_size();
+    let cursor = params.cursor()?;
+    let order = match query.order.as_deref() {
+        Some(value) => SortOrder::parse(value)?,
+        None => SortOrder::Desc,
+    };
+    let status = match query.status.as_deref() {
+        Some(value) => Some(JobStatus::from_db_value(value)?),
+        None => None,
+    };
+    let page = state
+        .jobs
+        .list_jobs_for_user(&user.as_actor(), status, page_size, order, cursor)
+        .await?;
     Ok(Json(serde_json::to_value(page)?))
 }

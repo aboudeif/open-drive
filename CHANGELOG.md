@@ -7,6 +7,16 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Phase 2 Batch C (2026-12-10): job improvements. Failed jobs retry
+  with exponential backoff (30 s, then 60 s, capped at 30 min) instead
+  of immediately, and a job that exhausts its 3 attempts moves to the
+  dead-letter state `dead` (never claimed again) with the stable
+  failure message key stored as `last_error`. New owner-scoped
+  endpoints `GET /api/v1/jobs/{id}` and `GET /api/v1/jobs`
+  (`?status=` filter, cursor-paginated); another user's job — or an
+  owner-less system job — answers `NotFound`. No version bump (stays
+  0.2.0).
+
 - Phase 2 Batch A (2026-12-10): media extraction core. Video
   metadata (duration, dimensions, codec) from a hand-rolled pure-Rust
   ISOBMFF + Matroska/WebM parser — no ffprobe, no new dependency
@@ -27,6 +37,14 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   app icon.
 
 ### Fixed
+
+- Phase 2 Batch C (2026-12-10): the hourly `prune_thumbnails` job
+  could never be enqueued — migration 0012 constrained the `jobs.kind`
+  CHECK to six values and `prune_thumbnails` was not among them, so
+  every hourly enqueue failed with a CHECK violation (logged by the
+  maintenance loop) and the orphan-thumbnail sweep never ran as a job.
+  Migration 0025 widens the CHECK to all seven kinds; a regression
+  test enqueues and claims a `prune_thumbnails` job.
 
 - Phase 5 §6 audit fixes V1–V3: cursor overfetch now uses the single
   `PAGE_OVERFETCH_ROWS` constant everywhere (no bare `+ 1`, no local

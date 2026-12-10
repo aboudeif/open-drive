@@ -35,6 +35,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
+use open_drive::routes::api_v1::routes as api_v1_routes;
 use open_drive::routes::auth::test_auth_middleware;
 use open_drive::routes::compression::routes as compression_routes;
 use open_drive::routes::media::routes as media_routes;
@@ -79,11 +80,15 @@ pub async fn stream4_app() -> Stream4App {
     let state = AppState::new(config.clone(), db.clone(), blobs.clone());
     // Phase 1, Batch 6: the legacy `/v1` mount is gone — the
     // compression + media routes are served under `/api/v1` only.
+    // Phase 2 item 2.7: the `/api/v1`-only routes (jobs status
+    // endpoints) are merged here too, so the jobs API suite can use
+    // this harness.
     let app: Router<AppState> = Router::new().nest(
         "/api/v1",
         Router::new()
             .merge(compression_routes(state.clone()))
-            .merge(media_routes(state.clone())),
+            .merge(media_routes(state.clone()))
+            .merge(api_v1_routes(state.clone())),
     );
     let app = app
         .layer(axum::middleware::from_fn(test_auth_middleware))

@@ -23,7 +23,7 @@ pub use audit::{ActivityEvent, ActorKind, Outcome};
 pub use config::Config;
 pub use db::Db;
 pub use error::{AppError, AppResult};
-pub use jobs::{Job, JobHandler, JobKind, JobQueue, JobStatus};
+pub use jobs::{Job, JobDto, JobHandler, JobKind, JobQueue, JobStatus};
 pub use storage::{BlobStore, LocalBlobStore};
 pub use types::{Cursor, Id, Page, PageParams, SortOrder, SortedCursor};
 
