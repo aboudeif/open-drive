@@ -56,6 +56,10 @@ zstd = "=0.14.5"
 
 open-drive-core = { path = "crates/core" }
 
+[profile.dev.package.open-drive-frontend]
+# Omit heavy WASM DWARF debug info for deeply nested Leptos/tachys view types in dev builds.
+debug = 0
+
 [profile.release]
 # Keep some debug info in release builds so production stack traces are useful.
 debug = 1

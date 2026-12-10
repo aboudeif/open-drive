@@ -236,6 +236,9 @@ pub struct FileItem {
     pub track_no: Option<u32>,
     pub date_taken: Option<i64>,
     pub has_gps: bool,
+    pub camera: Option<String>,
+    pub codec: Option<String>,
+    pub has_artwork: bool,
     /// BLAKE3 hash of the current version's blob, when one exists.
     pub checksum: Option<String>,
     /// Hash algorithm of `checksum` (`blake3` when a checksum is set).
@@ -599,6 +602,7 @@ pub struct ActivityEvent {
 #[serde(default)]
 pub struct SearchResult {
     pub id: String,
+    pub folder_id: String,
     pub name: String,
     pub category: Option<String>,
     pub snippet: Option<String>,
@@ -756,6 +760,57 @@ pub struct StorageByCategory {
     pub video: u64,
     pub audio: u64,
     pub other: u64,
+}
+
+/// In-app notification (`GET /api/v1/notifications`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct NotificationItem {
+    pub id: String,
+    pub kind: String,
+    pub file_id: String,
+    pub file_name: Option<String>,
+    pub comment_id: Option<String>,
+    pub is_read: bool,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+struct UnreadCountResponse {
+    unread_count: u64,
+}
+
+/// API key record (`GET /api/v1/api-keys`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct ApiKeyItem {
+    pub id: String,
+    pub name: Option<String>,
+    pub prefix: String,
+    pub scopes: Vec<String>,
+    pub root_folder_id: Option<String>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+}
+
+/// Newly created API key (only response carrying the raw secret key).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct ApiKeyCreatedItem {
+    pub id: String,
+    pub name: Option<String>,
+    pub prefix: String,
+    pub key: String,
+    pub scopes: Vec<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+struct ApiKeyCreatedEnvelope {
+    api_key: ApiKeyCreatedItem,
 }
 
 /// The `GET /api/v1/storage/usage` envelope: the usage nested under
@@ -1073,6 +1128,29 @@ pub async fn list_files(
     sort: Option<&str>,
     order: Option<&str>,
 ) -> Result<ListResponse<FileItem>, ApiError> {
+    list_files_with_scope(parent_id, category, None, trash, page_token, sort, order).await
+}
+
+/// List all files across every folder (`scope=all`), used by the library
+/// views (Images, Music, Videos, Recent).
+pub async fn list_files_all(
+    category: Option<&str>,
+    page_token: Option<&str>,
+    sort: Option<&str>,
+    order: Option<&str>,
+) -> Result<ListResponse<FileItem>, ApiError> {
+    list_files_with_scope(None, category, Some("all"), false, page_token, sort, order).await
+}
+
+async fn list_files_with_scope(
+    parent_id: Option<&str>,
+    category: Option<&str>,
+    scope: Option<&str>,
+    trash: bool,
+    page_token: Option<&str>,
+    sort: Option<&str>,
+    order: Option<&str>,
+) -> Result<ListResponse<FileItem>, ApiError> {
     let mut pairs: Vec<(String, String)> =
         vec![("page_size".to_string(), PAGE_SIZE_DEFAULT.to_string())];
     if let Some(parent_id) = parent_id {
@@ -1080,6 +1158,9 @@ pub async fn list_files(
     }
     if let Some(category) = category {
         pairs.push(("category".to_string(), category.to_string()));
+    }
+    if let Some(scope) = scope {
+        pairs.push(("scope".to_string(), scope.to_string()));
     }
     if let Some(sort) = sort {
         pairs.push(("sort".to_string(), sort.to_string()));
@@ -1619,7 +1700,7 @@ pub async fn get_activity_event(id: &str) -> Result<ActivityEvent, ApiError> {
 /// from the row's `action`, `day` is derived from the timestamp).
 pub async fn list_activity(
     category: Option<&str>,
-    action: Option<&str>,
+    actor_id: Option<&str>,
     from: Option<&str>,
     to: Option<&str>,
     page_token: Option<&str>,
@@ -1629,8 +1710,8 @@ pub async fn list_activity(
     if let Some(category) = category {
         pairs.push(("category".to_string(), category.to_string()));
     }
-    if let Some(action) = action {
-        pairs.push(("action".to_string(), action.to_string()));
+    if let Some(actor_id) = actor_id {
+        pairs.push(("actor_id".to_string(), actor_id.to_string()));
     }
     if let Some(from) = from
         && let Some(from_ms) = date_to_epoch_ms(from)
@@ -1668,16 +1749,27 @@ pub async fn list_activity(
 // Search (doc 03 §5)
 // ---------------------------------------------------------------------------
 
-/// BM25 search over name + content (doc 02 FR-Q1). The server sanitises
-/// the query for FTS5 `MATCH` (FR-Q3); the UI sends the raw query.
-pub async fn search(
+/// Scoped BM25 search (by folder subtree and/or media category).
+pub async fn search_scoped(
     query: &str,
+    scope: Option<&str>,
+    parent_id: Option<&str>,
+    kind: Option<&str>,
     page_token: Option<&str>,
 ) -> Result<ListResponse<SearchResult>, ApiError> {
     let mut pairs: Vec<(String, String)> = vec![
         ("q".to_string(), query.to_string()),
         ("page_size".to_string(), PAGE_SIZE_DEFAULT.to_string()),
     ];
+    if let Some(scope) = scope {
+        pairs.push(("scope".to_string(), scope.to_string()));
+    }
+    if let Some(parent_id) = parent_id {
+        pairs.push(("parent_id".to_string(), parent_id.to_string()));
+    }
+    if let Some(kind) = kind {
+        pairs.push(("kind".to_string(), kind.to_string()));
+    }
     if let Some(token) = page_token {
         pairs.push(("page_token".to_string(), token.to_string()));
     }
@@ -1687,6 +1779,73 @@ pub async fn search(
         .collect::<Vec<String>>()
         .join("&");
     fetch_page::<SearchResult>("GET", &format!("{API_BASE}/search?{query_string}"), None).await
+}
+
+// ---------------------------------------------------------------------------
+// Notifications & API keys
+// ---------------------------------------------------------------------------
+
+pub async fn list_notifications(
+    page_token: Option<&str>,
+) -> Result<ListResponse<NotificationItem>, ApiError> {
+    let query = match page_token {
+        Some(token) => format!(
+            "page_size={PAGE_SIZE_DEFAULT}&page_token={}",
+            url_encode(token)
+        ),
+        None => format!("page_size={PAGE_SIZE_DEFAULT}"),
+    };
+    fetch_page::<NotificationItem>("GET", &format!("{API_BASE}/notifications?{query}"), None).await
+}
+
+pub async fn get_unread_notification_count() -> Result<u64, ApiError> {
+    let response = fetch_json::<UnreadCountResponse>(
+        "GET",
+        &format!("{API_BASE}/notifications/unread-count"),
+        None,
+    )
+    .await?;
+    Ok(response.unread_count)
+}
+
+pub async fn mark_notification_read(id: &str) -> Result<(), ApiError> {
+    fetch_empty(
+        "POST",
+        &format!("{API_BASE}/notifications/{}/read", url_encode(id)),
+        None,
+    )
+    .await
+}
+
+pub async fn mark_all_notifications_read() -> Result<(), ApiError> {
+    fetch_empty("POST", &format!("{API_BASE}/notifications/read-all"), None).await
+}
+
+pub async fn list_api_keys() -> Result<ListResponse<ApiKeyItem>, ApiError> {
+    fetch_page::<ApiKeyItem>("GET", &format!("{API_BASE}/api-keys"), None).await
+}
+
+pub async fn create_api_key(name: Option<&str>) -> Result<ApiKeyCreatedItem, ApiError> {
+    let body = serde_json::json!({
+        "name": name,
+        "scopes": ["files:read", "files:write", "shares:write"],
+    });
+    let response = fetch_json::<ApiKeyCreatedEnvelope>(
+        "POST",
+        &format!("{API_BASE}/api-keys"),
+        Some(&body.to_string()),
+    )
+    .await?;
+    Ok(response.api_key)
+}
+
+pub async fn revoke_api_key(id: &str) -> Result<(), ApiError> {
+    fetch_empty(
+        "DELETE",
+        &format!("{API_BASE}/api-keys/{}", url_encode(id)),
+        None,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------

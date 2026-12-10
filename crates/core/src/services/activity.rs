@@ -453,12 +453,22 @@ pub async fn list_log(
     let mut query = sqlx::QueryBuilder::new("SELECT * FROM activity_events WHERE 1 = 1");
     if actor.is_admin {
         if let Some(actor_id) = &filters.actor_id {
-            query.push(" AND actor_id = ");
+            query.push(" AND (actor_id = ");
             query.push_bind(actor_id);
+            query.push(" OR LOWER(COALESCE(actor_label, '')) LIKE '%' || LOWER(");
+            query.push_bind(actor_id);
+            query.push(") || '%')");
         }
     } else {
         query.push(" AND actor_id = ");
         query.push_bind(&actor.user_id);
+        if let Some(actor_id) = &filters.actor_id {
+            query.push(" AND (actor_id = ");
+            query.push_bind(actor_id);
+            query.push(" OR LOWER(COALESCE(actor_label, '')) LIKE '%' || LOWER(");
+            query.push_bind(actor_id);
+            query.push(") || '%')");
+        }
     }
     if let Some(action) = &filters.action {
         if !is_known_action(action)? {

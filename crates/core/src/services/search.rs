@@ -37,6 +37,8 @@ use crate::services::Actor;
 pub struct SearchHit {
     /// File id.
     pub id: String,
+    /// Parent folder id.
+    pub folder_id: String,
     /// File name as stored.
     pub name: String,
     /// File name with matched terms wrapped in the snippet markers
@@ -246,6 +248,7 @@ fn push_term(terms: &mut Vec<String>, current: &mut str) {
 #[derive(Debug, sqlx::FromRow)]
 struct SearchHitRow {
     id: String,
+    folder_id: String,
     name: String,
     name_highlight: Option<String>,
     excerpt: Option<String>,
@@ -333,7 +336,7 @@ pub async fn search_files_with_options(
     // `substr(..., 1, ?)` is SQLite's 1-based string position.
     builder.push(
         "ranked AS ( \
-         SELECT f.id AS id, f.name AS name, \
+         SELECT f.id AS id, f.folder_id AS folder_id, f.name AS name, \
          highlight(files_fts, 0, ",
     );
     builder.push_bind(SEARCH_SNIPPET_START_MARK);
@@ -384,7 +387,7 @@ pub async fn search_files_with_options(
         builder.push(" AND f.folder_id IN (SELECT id FROM subtree)");
     }
     builder.push(
-        ") SELECT id, name, name_highlight, excerpt, category, mime, \
+        ") SELECT id, folder_id, name, name_highlight, excerpt, category, mime, \
          updated_at_ms, created_at_ms, indexed, rank FROM ranked",
     );
     // Keyset predicate on the previous page's last sort key.
@@ -465,6 +468,7 @@ pub async fn search_files_with_options(
             indexed: row.indexed == SEARCH_INDEXED_TRUE,
             score: row.rank,
             id: row.id,
+            folder_id: row.folder_id,
             name: row.name,
             category: row.category,
             mime: row.mime,

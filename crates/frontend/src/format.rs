@@ -116,6 +116,56 @@ pub fn format_timestamp_ms(ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+/// Short month names (UTC) for compact metadata labels like `Dec 09, 2026`.
+const SHORT_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn civil_components_ms(ms: i64) -> (i64, i64, i64, i64, i64) {
+    let days = ms.div_euclid(MILLIS_PER_DAY);
+    let day_ms = ms.rem_euclid(MILLIS_PER_DAY);
+    let hour = day_ms / MILLIS_PER_HOUR;
+    let minute = (day_ms % MILLIS_PER_HOUR) / MILLIS_PER_MINUTE;
+
+    let z = days + EPOCH_SHIFT_DAYS;
+    let era = z.div_euclid(DAYS_PER_ERA);
+    let doe = z.rem_euclid(DAYS_PER_ERA);
+    let yoe = (doe - doe / DAYS_PER_QUADRENNIUM + doe / DAYS_PER_CENTURY
+        - doe / DAYS_PER_ERA_LEAP_ADJUST)
+        / DAYS_PER_YEAR;
+    let y = yoe + era * YEARS_PER_ERA;
+    let doy = doe - (DAYS_PER_YEAR * yoe + yoe / YEARS_PER_LEAP_CYCLE - yoe / YEARS_PER_CENTURY);
+    let mp = (MONTH_SCALE * doy + MONTH_ROUNDING) / DAYS_PER_MONTH_SCALE;
+    let day = doy - (DAYS_PER_MONTH_SCALE * mp + MONTH_ROUNDING) / MONTH_SCALE + 1;
+    let month = if mp < MARCH_MONTH_PRIME {
+        mp + MONTH_OFFSET_AFTER_FEB
+    } else {
+        mp - MONTH_OFFSET_BEFORE_MAR
+    };
+    let year = if month <= FEBRUARY { y + 1 } else { y };
+    (year, month, day, hour, minute)
+}
+
+/// Compact human-readable UTC date, e.g. `Dec 09, 2026`.
+pub fn format_short_date_ms(ms: i64) -> String {
+    let (year, month, day, _, _) = civil_components_ms(ms);
+    let m = SHORT_MONTHS
+        .get((month - 1).clamp(0, 11) as usize)
+        .copied()
+        .unwrap_or("Jan");
+    format!("{m} {day:02}, {year:04}")
+}
+
+/// Human-readable UTC date & time, e.g. `Dec 09, 2026, 11:35`.
+pub fn format_datetime_ms(ms: i64) -> String {
+    let (year, month, day, hour, minute) = civil_components_ms(ms);
+    let m = SHORT_MONTHS
+        .get((month - 1).clamp(0, 11) as usize)
+        .copied()
+        .unwrap_or("Jan");
+    format!("{m} {day:02}, {year:04}, {hour:02}:{minute:02}")
+}
+
 /// A `YYYY-MM-DD` date as epoch milliseconds at 00:00 UTC, or `None`
 /// when the text is not a valid calendar date. Pure Rust date math
 /// (the inverse of [`format_timestamp_ms`]); used to send date-picker

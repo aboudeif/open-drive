@@ -1,51 +1,56 @@
-//! Settings page: compression preset + per-format settings, language,
-//! storage usage, change password (doc 02 FR-C1/FR-C6, NFR-I2).
-//!
-//! Preset select values are the server preset names (`off`, `lossless`,
-//! `balanced`, `maximum`); the sliders mirror the server ranges
-//! (JPEG 60–95, PNG 0–6) and are clamped to them on save. Settings
-//! live on the typed endpoints (`GET/PATCH /api/v1/settings`,
-//! `GET/PUT /api/v1/settings/compression`, Phase 1 item 1.2); the
-//! storage section shows used-only usage (`GET /api/v1/storage/usage`,
-//! item 1.3) — there is no quota, no total, no plan.
+//! Settings page (`settings.png`, redesign §11):
+//! - Categorized navigation (`Compression`, `General`, `Storage`, `Security`, `API Keys`)
+//! - 2-column desktop layout:
+//!   - Left: File Compression card (preset + yellow hint box + JPEG/PNG sliders
+//!     with value badges + strip metadata + Save/Reset), Change Password card,
+//!     and API Keys management card
+//!   - Right: Factual Storage Usage card (total used + category breakdown, NO
+//!     Upgrade Plan / NO fake quota), Language card, Appearance card (Light/Dark/System)
 
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
+use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::{
-    ApiError, CompressionPatch, SettingsPatch, apply_server_preferences, change_password,
-    get_compression_settings, get_me, get_settings, get_storage_usage, persist_preferences,
+    ApiError, ApiKeyCreatedItem, ApiKeyItem, CompressionPatch, SettingsPatch, StorageUsage,
+    apply_server_preferences, change_password, create_api_key, get_compression_settings, get_me,
+    get_settings, get_storage_usage, list_api_keys, persist_preferences, revoke_api_key,
     update_compression_settings, update_settings, use_session,
 };
+use crate::components::icons::Icon;
 use crate::constants::{
     COMPRESSION_PRESET_DEFAULT, COMPRESSION_PRESETS, JPEG_QUALITY_DEFAULT, JPEG_QUALITY_MAX,
     JPEG_QUALITY_MAXIMUM_MAX, JPEG_QUALITY_MAXIMUM_MIN, JPEG_QUALITY_MIN, PASSWORD_MIN_CHARS,
     PNG_LEVEL_DEFAULT, PNG_LEVEL_MAX, PNG_LEVEL_MAXIMUM, PNG_LEVEL_MIN, STRIP_METADATA_DEFAULT,
 };
-use crate::format::format_size;
-use crate::i18n::{available_locales, set_locale, tr, tr_params, use_locale};
+use crate::format::{format_short_date_ms, format_size};
+use crate::i18n::{Locale, available_locales, set_locale, tr, tr_params, use_locale};
 use crate::theme::{Theme, set_theme, use_theme};
 
 /// Settings page.
 #[component]
-pub fn SettingsPage() -> impl IntoView {
+pub fn SettingsPage() -> AnyView {
     let locale = use_locale();
     let theme = use_theme();
     let session = use_session();
+
+    let active_tab: RwSignal<&'static str> = RwSignal::new("all");
     let preset: RwSignal<String> = RwSignal::new(COMPRESSION_PRESET_DEFAULT.to_string());
     let jpeg_quality: RwSignal<u8> = RwSignal::new(JPEG_QUALITY_DEFAULT);
     let png_level: RwSignal<u8> = RwSignal::new(PNG_LEVEL_DEFAULT);
     let strip_metadata: RwSignal<bool> = RwSignal::new(STRIP_METADATA_DEFAULT);
-    let storage_used: RwSignal<u64> = RwSignal::new(0);
-    let version_storage: RwSignal<u64> = RwSignal::new(0);
+    let storage_usage: RwSignal<StorageUsage> = RwSignal::new(StorageUsage::default());
     let saved: RwSignal<bool> = RwSignal::new(false);
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
+
     let current_password: RwSignal<String> = RwSignal::new(String::new());
     let new_password: RwSignal<String> = RwSignal::new(String::new());
     let password_changed: RwSignal<bool> = RwSignal::new(false);
 
-    // Load the current profile (session + server locale/theme) and the
-    // typed settings + storage usage once.
+    let api_keys: RwSignal<Vec<ApiKeyItem>> = RwSignal::new(Vec::new());
+    let new_key_name: RwSignal<String> = RwSignal::new(String::new());
+    let created_key: RwSignal<Option<ApiKeyCreatedItem>> = RwSignal::new(None);
+    let key_copied: RwSignal<bool> = RwSignal::new(false);
+
     {
         spawn_local(async move {
             if let Ok(me) = get_me().await {
@@ -61,16 +66,14 @@ pub fn SettingsPage() -> impl IntoView {
                 strip_metadata.set(compression.strip_metadata);
             }
             if let Ok(usage) = get_storage_usage().await {
-                storage_used.set(usage.used_bytes);
-                version_storage.set(usage.versions_bytes);
+                storage_usage.set(usage);
+            }
+            if let Ok(keys) = list_api_keys().await {
+                api_keys.set(keys.items);
             }
         });
     }
 
-    // Save: the preset goes to both typed endpoints (the account
-    // settings carry it, and the compression endpoint resolves the
-    // effective per-format values); locale/theme are re-sent too so a
-    // failed quick-toggle persist is healed here.
     let save = move |_| {
         let preset_value = preset.get();
         let settings_patch = SettingsPatch {
@@ -97,6 +100,14 @@ pub fn SettingsPage() -> impl IntoView {
         });
     };
 
+    let reset_defaults = move |_| {
+        preset.set(COMPRESSION_PRESET_DEFAULT.to_string());
+        jpeg_quality.set(JPEG_QUALITY_DEFAULT);
+        png_level.set(PNG_LEVEL_DEFAULT);
+        strip_metadata.set(STRIP_METADATA_DEFAULT);
+        saved.set(false);
+    };
+
     let change_password_submit = move |_| {
         let current = current_password.get();
         let new = new_password.get();
@@ -121,185 +132,471 @@ pub fn SettingsPage() -> impl IntoView {
         });
     };
 
-    // Language switching reads its locales from
-    // `available_locales()` (the one place that lists them), so a new
-    // locale file only needs one entry there — no second hardcoded
-    // list (doc 02 NFR-C4). `locale` is `Copy`, so each button's
-    // handler owns its own read.
+    let create_key_submit = move |_| {
+        let name_val = new_key_name.get();
+        let opt_name = if name_val.trim().is_empty() {
+            None
+        } else {
+            Some(name_val.trim().to_string())
+        };
+        spawn_local(async move {
+            match create_api_key(opt_name.as_deref()).await {
+                Ok(created) => {
+                    created_key.set(Some(created));
+                    key_copied.set(false);
+                    new_key_name.set(String::new());
+                    if let Ok(keys) = list_api_keys().await {
+                        api_keys.set(keys.items);
+                    }
+                }
+                Err(err) => error.set(Some(err)),
+            }
+        });
+    };
+
+    let revoke_key_click = Callback::new(move |id: String| {
+        spawn_local(async move {
+            if revoke_api_key(&id).await.is_ok()
+                && let Ok(keys) = list_api_keys().await
+            {
+                api_keys.set(keys.items);
+            }
+        });
+    });
+
+    let copy_created_key = move |raw: String| {
+        spawn_local(async move {
+            if let Some(window) = web_sys::window() {
+                let clipboard = window.navigator().clipboard();
+                let _ = JsFuture::from(clipboard.write_text(&raw)).await;
+                key_copied.set(true);
+            }
+        });
+    };
+
+    let show_compression = move || matches!(active_tab.get(), "all" | "compression");
+    let show_general = move || matches!(active_tab.get(), "all" | "general");
+    let show_storage = move || matches!(active_tab.get(), "all" | "storage");
+    let show_security = move || matches!(active_tab.get(), "all" | "security");
 
     view! {
         <section class="settings" data-testid="settings-page">
-            <h1>{move || tr("settings.title")}</h1>
+            <div class="page-header-row">
+                <div class="page-header-title">
+                    <span class="page-title-icon" aria-hidden="true">
+                        <Icon kind="gear" />
+                    </span>
+                    <div>
+                        <h1>{move || tr("settings.title")}</h1>
+                        <p class="page-subtitle">{move || tr("settings.subtitle")}</p>
+                    </div>
+                </div>
+            </div>
+
             <nav class="settings-section-nav" aria-label=move || tr("settings.title")>
-                <a href="#general">{move || tr("settings.general")}</a>
-                <a href="#compression">{move || tr("settings.compression")}</a>
-                <a href="#storage">{move || tr("settings.storage")}</a>
-                <a href="#security">{move || tr("settings.security")}</a>
+                <button type="button" class="chip" class:chip-active=move || active_tab.get() == "all" on:click=move |_| active_tab.set("all")>
+                    <span>{move || tr("files.filter_all")}</span>
+                </button>
+                <button type="button" class="chip" class:chip-active=move || active_tab.get() == "general" on:click=move |_| active_tab.set("general")>
+                    <Icon kind="sliders" />
+                    <span>{move || tr("settings.general")}</span>
+                </button>
+                <button type="button" class="chip" class:chip-active=move || active_tab.get() == "compression" on:click=move |_| active_tab.set("compression")>
+                    <Icon kind="image" />
+                    <span>{move || tr("settings.compression")}</span>
+                </button>
+                <button type="button" class="chip" class:chip-active=move || active_tab.get() == "storage" on:click=move |_| active_tab.set("storage")>
+                    <Icon kind="storage" />
+                    <span>{move || tr("settings.storage")}</span>
+                </button>
+                <button type="button" class="chip" class:chip-active=move || active_tab.get() == "security" on:click=move |_| active_tab.set("security")>
+                    <Icon kind="shield" />
+                    <span>{move || tr("settings.security")}</span>
+                </button>
             </nav>
 
-            <h2 id="compression">{move || tr("settings.compression")}</h2>
-            <label class="form-field">
-                <span>{move || tr("settings.compression_preset")}</span>
-                <select
-                    data-testid="compression-preset"
-                    prop:value=move || preset.get()
-                    on:change=move |ev| preset.set(event_target_value(&ev))
-                >
-                    <For each=move || COMPRESSION_PRESETS key=|name| *name let:preset_name>
-                        <option value=preset_name>{move || tr(&format!("settings.preset_{preset_name}"))}</option>
-                    </For>
-                </select>
-            </label>
-            <p class="hint">
-                {move || tr(&format!("settings.preset_{}_hint", preset.get()))}
-            </p>
-            <p class="hint">{move || tr("settings.compression_future_only")}</p>
-            <label class="form-field">
-                <span>
-                    {move || tr("settings.jpeg_quality")} " " {move || jpeg_quality.get().to_string()}
-                </span>
-                <input
-                    type="range"
-                    data-testid="jpeg-quality"
-                    min=JPEG_QUALITY_MIN.to_string()
-                    max=JPEG_QUALITY_MAX.to_string()
-                    prop:value=move || jpeg_quality.get().to_string()
-                    on:input=move |ev| {
-                        if let Ok(value) = event_target_value(&ev).parse::<u8>() {
-                            jpeg_quality.set(value);
-                        }
-                    }
-                />
-            </label>
-            <p class="hint">
-                {move || tr_params(
-                    "settings.jpeg_quality_maximum",
-                    &[
-                        ("min", &JPEG_QUALITY_MAXIMUM_MIN.to_string()),
-                        ("max", &JPEG_QUALITY_MAXIMUM_MAX.to_string()),
-                    ],
-                )}
-            </p>
-            <label class="form-field">
-                <span>
-                    {move || tr("settings.png_level")} " " {move || png_level.get().to_string()}
-                </span>
-                <input
-                    type="range"
-                    data-testid="png-level"
-                    min=PNG_LEVEL_MIN.to_string()
-                    max=PNG_LEVEL_MAX.to_string()
-                    prop:value=move || png_level.get().to_string()
-                    on:input=move |ev| {
-                        if let Ok(value) = event_target_value(&ev).parse::<u8>() {
-                            png_level.set(value);
-                        }
-                    }
-                />
-            </label>
-            <p class="hint">
-                {move || tr_params(
-                    "settings.png_level_maximum",
-                    &[("level", &PNG_LEVEL_MAXIMUM.to_string())],
-                )}
-            </p>
-            <label class="form-field checkbox-field">
-                <input
-                    type="checkbox"
-                    data-testid="strip-metadata"
-                    prop:checked=move || strip_metadata.get()
-                    on:change=move |ev| strip_metadata.set(event_target_checked(&ev))
-                />
-                <span>{move || tr("settings.strip_metadata")}</span>
-            </label>
-            <p class="hint">{move || tr("settings.original_always_kept")}</p>
-            <button type="button" class="btn btn-primary" data-testid="settings-save" on:click=save>
-                {move || tr("settings.save")}
-            </button>
-            <Show when=move || saved.get() fallback=|| view! { <></> }>
-                <p class="success" role="status">{move || tr("settings.saved")}</p>
-            </Show>
-
-            <h2 id="general">{move || tr("settings.language")}</h2>
-            <div class="locale-switcher" role="group" aria-label=move || tr("settings.language")>
-                <For
-                    each=move || available_locales().to_vec()
-                    key=|item| item.code()
-                    let:choice
-                >
-                    <button
-                        type="button"
-                        class:locale-active=move || locale.get() == choice
-                        aria-pressed=move || (locale.get() == choice).to_string()
-                        on:click=move |_| {
-                            // Apply locally and persist to the server
-                            // (decision D-05): a reload must not revert
-                            // the choice to the stored value. Failures
-                            // surface in the page error slot via the
-                            // save flow; the local choice still applies.
-                            set_locale(locale, choice);
-                            persist_preferences(Some(choice), None);
-                        }
-                    >{move || tr(&choice.label_key())}</button>
-                </For>
-            </div>
-
-            <h2>{move || tr("settings.theme")}</h2>
-            <div class="appearance-options settings-appearance" role="group" aria-label=move || tr("settings.theme")>
-                <button type="button" class:locale-active=move || theme.get() == Theme::Light on:click=move |_| { set_theme(theme, Theme::Light); persist_preferences(None, Some(Theme::Light)); }>{move || tr("settings.theme_light")}</button>
-                <button type="button" class:locale-active=move || theme.get() == Theme::Dark on:click=move |_| { set_theme(theme, Theme::Dark); persist_preferences(None, Some(Theme::Dark)); }>{move || tr("settings.theme_dark")}</button>
-                <button type="button" class:locale-active=move || theme.get() == Theme::System on:click=move |_| { set_theme(theme, Theme::System); persist_preferences(None, Some(Theme::System)); }>{move || tr("settings.theme_system")}</button>
-            </div>
-
-            <h2 id="storage">{move || tr("settings.quota")}</h2>
-            <p>
-                {move || tr_params(
-                    "settings.quota_used",
-                    &[
-                        ("used", &format_size(storage_used.get())),
-                        ("total", &tr("settings.quota_unlimited")),
-                    ],
-                )}
-            </p>
-            <p>
-                {move || tr_params(
-                    "settings.quota_versions",
-                    &[("size", &format_size(version_storage.get()))],
-                )}
-            </p>
-
-            <h2 id="security">{move || tr("auth.change_password.title")}</h2>
-            <label class="form-field">
-                <span>{move || tr("auth.change_password.current")}</span>
-                <input
-                    type="password"
-                    data-testid="current-password"
-                    autocomplete="current-password"
-                    prop:value=move || current_password.get()
-                    on:input=move |ev| current_password.set(event_target_value(&ev))
-                />
-            </label>
-            <label class="form-field">
-                <span>{move || tr("auth.change_password.new")}</span>
-                <input
-                    type="password"
-                    data-testid="new-password"
-                    autocomplete="new-password"
-                    prop:value=move || new_password.get()
-                    on:input=move |ev| new_password.set(event_target_value(&ev))
-                />
-            </label>
-            <button type="button" class="btn btn-primary" data-testid="change-password-submit" on:click=change_password_submit>
-                {move || tr("auth.change_password.submit")}
-            </button>
-            <Show when=move || password_changed.get() fallback=|| view! { <></> }>
-                <p class="success" role="status">{move || tr("auth.change_password.success")}</p>
-            </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
                     {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
+
+            <div class="settings-layout">
+                <div class="settings-main-col">
+                    // File Compression Card
+                    <Show when=show_compression fallback=|| view! { <></> }>
+                        {move || view! {
+                        <article class="settings-card" id="compression">
+                            <div class="settings-card-header">
+                                <span class="settings-card-icon"><Icon kind="image" /></span>
+                                <div>
+                                    <h2>{move || tr("settings.compression")}</h2>
+                                    <p class="hint">{move || tr("settings.compression_future_only")}</p>
+                                </div>
+                            </div>
+
+                            <div class="compression-preset-row">
+                                <label class="form-field">
+                                    <span>{move || tr("settings.compression_preset")}</span>
+                                    <select
+                                        data-testid="compression-preset"
+                                        prop:value=move || preset.get()
+                                        on:change=move |ev| preset.set(event_target_value(&ev))
+                                    >
+                                        <For each=move || COMPRESSION_PRESETS key=|name| *name let:preset_name>
+                                            <option value=preset_name>{move || tr(&format!("settings.preset_{preset_name}"))}</option>
+                                        </For>
+                                    </select>
+                                </label>
+                                <div class="settings-callout">
+                                    <Icon kind="info" />
+                                    <div>
+                                        <strong>{move || tr(&format!("settings.preset_{}", preset.get()))}</strong>
+                                        <p>{move || tr(&format!("settings.preset_{}_hint", preset.get()))}</p>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="slider-field">
+                                <div class="slider-header">
+                                    <label for="jpeg-quality-range">{move || tr("settings.jpeg_quality")}</label>
+                                    <span class="slider-value-badge">{move || jpeg_quality.get().to_string()}</span>
+                                </div>
+                                <input
+                                    id="jpeg-quality-range"
+                                    type="range"
+                                    data-testid="jpeg-quality"
+                                    min=JPEG_QUALITY_MIN.to_string()
+                                    max=JPEG_QUALITY_MAX.to_string()
+                                    prop:value=move || jpeg_quality.get().to_string()
+                                    on:input=move |ev| {
+                                        if let Ok(value) = event_target_value(&ev).parse::<u8>() {
+                                            jpeg_quality.set(value);
+                                        }
+                                    }
+                                />
+                                <p class="hint">
+                                    {move || tr_params(
+                                        "settings.jpeg_quality_maximum",
+                                        &[
+                                            ("min", &JPEG_QUALITY_MAXIMUM_MIN.to_string()),
+                                            ("max", &JPEG_QUALITY_MAXIMUM_MAX.to_string()),
+                                        ],
+                                    )}
+                                </p>
+                            </div>
+
+                            <div class="slider-field">
+                                <div class="slider-header">
+                                    <label for="png-level-range">{move || tr("settings.png_level")}</label>
+                                    <span class="slider-value-badge">{move || png_level.get().to_string()}</span>
+                                </div>
+                                <input
+                                    id="png-level-range"
+                                    type="range"
+                                    data-testid="png-level"
+                                    min=PNG_LEVEL_MIN.to_string()
+                                    max=PNG_LEVEL_MAX.to_string()
+                                    prop:value=move || png_level.get().to_string()
+                                    on:input=move |ev| {
+                                        if let Ok(value) = event_target_value(&ev).parse::<u8>() {
+                                            png_level.set(value);
+                                        }
+                                    }
+                                />
+                                <p class="hint">
+                                    {move || tr_params(
+                                        "settings.png_level_maximum",
+                                        &[("level", &PNG_LEVEL_MAXIMUM.to_string())],
+                                    )}
+                                </p>
+                            </div>
+
+                            <label class="form-field checkbox-field">
+                                <input
+                                    type="checkbox"
+                                    data-testid="strip-metadata"
+                                    prop:checked=move || strip_metadata.get()
+                                    on:change=move |ev| strip_metadata.set(event_target_checked(&ev))
+                                />
+                                <span>{move || tr("settings.strip_metadata")}</span>
+                            </label>
+                            <p class="hint">{move || tr("settings.original_always_kept")}</p>
+
+                            <div class="settings-card-actions">
+                                <button type="button" class="btn btn-primary" data-testid="settings-save" on:click=save>
+                                    {move || tr("settings.save")}
+                                </button>
+                                <button type="button" class="btn" on:click=reset_defaults>
+                                    {move || tr("settings.reset_default")}
+                                </button>
+                            </div>
+                            <Show when=move || saved.get() fallback=|| view! { <></> }>
+                                <p class="success" role="status">{move || tr("settings.saved")}</p>
+                            </Show>
+                        </article>
+                        }.into_any()}
+                    </Show>
+
+                    // Security + API Keys Cards
+                    <Show when=show_security fallback=|| view! { <></> }>
+                        {move || view! {
+                        <div class="settings-security-group">
+                        <article class="settings-card" id="security">
+                            <div class="settings-card-header">
+                                <span class="settings-card-icon"><Icon kind="shield" /></span>
+                                <div>
+                                    <h2>{move || tr("auth.change_password.title")}</h2>
+                                    <p class="hint">{move || tr("auth.password_hint")}</p>
+                                </div>
+                            </div>
+                            <label class="form-field">
+                                <span>{move || tr("auth.change_password.current")}</span>
+                                <input
+                                    type="password"
+                                    data-testid="current-password"
+                                    autocomplete="current-password"
+                                    prop:value=move || current_password.get()
+                                    on:input=move |ev| current_password.set(event_target_value(&ev))
+                                />
+                            </label>
+                            <label class="form-field">
+                                <span>{move || tr("auth.change_password.new")}</span>
+                                <input
+                                    type="password"
+                                    data-testid="new-password"
+                                    autocomplete="new-password"
+                                    prop:value=move || new_password.get()
+                                    on:input=move |ev| new_password.set(event_target_value(&ev))
+                                />
+                            </label>
+                            <div class="settings-card-actions">
+                                <button type="button" class="btn btn-primary" data-testid="change-password-submit" on:click=change_password_submit>
+                                    {move || tr("auth.change_password.submit")}
+                                </button>
+                            </div>
+                            <Show when=move || password_changed.get() fallback=|| view! { <></> }>
+                                <p class="success" role="status">{move || tr("auth.change_password.success")}</p>
+                            </Show>
+                        </article>
+
+                        <article class="settings-card" id="api-keys">
+                            <div class="settings-card-header">
+                                <span class="settings-card-icon"><Icon kind="key" /></span>
+                                <div>
+                                    <h2>{move || tr("settings.api_keys")}</h2>
+                                    <p class="hint">{move || tr("settings.api_keys_hint")}</p>
+                                </div>
+                            </div>
+                            <div class="api-key-create-row">
+                                <input
+                                    type="text"
+                                    placeholder=move || tr("settings.api_key_name")
+                                    prop:value=move || new_key_name.get()
+                                    on:input=move |ev| new_key_name.set(event_target_value(&ev))
+                                />
+                                <button type="button" class="btn btn-primary" on:click=create_key_submit>
+                                    {move || tr("settings.api_key_create")}
+                                </button>
+                            </div>
+                            <Show when=move || created_key.get().is_some() fallback=|| view! { <></> }>
+                                {move || created_key.get().map(|key| {
+                                    let raw = key.key.clone();
+                                    let raw_copy = raw.clone();
+                                    view! {
+                                        <div class="settings-callout">
+                                            <Icon kind="key" />
+                                            <div class="created-key-box">
+                                                <code dir="ltr">{raw}</code>
+                                                <button type="button" class="btn" on:click=move |_| copy_created_key(raw_copy.clone())>
+                                                    {move || tr(if key_copied.get() { "share.copied" } else { "share.copy_link" })}
+                                                </button>
+                                            </div>
+                                        </div>
+                                    }
+                                })}
+                            </Show>
+                            <ul class="api-keys-list">
+                                <For each=move || api_keys.get() key=|k| k.id.clone() let:k>
+                                    {move || {
+                                        let id_revoke = StoredValue::new(k.id.clone());
+                                        let revoked = k.revoked_at.is_some();
+                                        view! {
+                                            <li class="api-key-row">
+                                                <div>
+                                                    <strong dir="auto">{k.name.clone().unwrap_or_else(|| k.prefix.clone())}</strong>
+                                                    <span class="hint">{format!("{} · {}", k.prefix, format_short_date_ms(k.created_at))}</span>
+                                                </div>
+                                                <Show when=move || !revoked fallback=|| view! {
+                                                    <span class="hint">{move || tr("settings.api_key_revoked")}</span>
+                                                }>
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-danger"
+                                                        on:click=move |_| revoke_key_click.run(id_revoke.get_value())
+                                                    >
+                                                        {move || tr("share.revoke")}
+                                                    </button>
+                                                </Show>
+                                            </li>
+                                        }
+                                    }}
+                                </For>
+                            </ul>
+                        </article>
+                        </div>
+                        }.into_any()}
+                    </Show>
+                </div>
+
+                <div class="settings-side-col">
+                    // Factual Storage Usage Card (NO Upgrade Plan, NO fake quota)
+                    <Show when=show_storage fallback=|| view! { <></> }>
+                        {move || view! {
+                        <article class="settings-card" id="storage">
+                            <div class="settings-card-header">
+                                <span class="settings-card-icon"><Icon kind="storage" /></span>
+                                <h2>{move || tr("settings.storage")}</h2>
+                            </div>
+                            <p class="storage-total-line">
+                                <strong>
+                                    {move || {
+                                        let used = storage_usage.get().used_bytes;
+                                        match session.get().and_then(|u| u.quota_bytes) {
+                                            Some(total) if total > 0 => tr_params(
+                                                "settings.quota_used",
+                                                &[("used", &format_size(used)), ("total", &format_size(total))],
+                                            ),
+                                            _ => tr_params("storage.used_only", &[("used", &format_size(used))]),
+                                        }
+                                    }}
+                                </strong>
+                            </p>
+                            <dl class="storage-breakdown">
+                                <div>
+                                    <dt><Icon kind="image" /><span>{move || tr("nav.images")}</span></dt>
+                                    <dd>{move || format_size(storage_usage.get().by_category.image)}</dd>
+                                </div>
+                                <div>
+                                    <dt><Icon kind="video" /><span>{move || tr("nav.videos")}</span></dt>
+                                    <dd>{move || format_size(storage_usage.get().by_category.video)}</dd>
+                                </div>
+                                <div>
+                                    <dt><Icon kind="audio" /><span>{move || tr("nav.music")}</span></dt>
+                                    <dd>{move || format_size(storage_usage.get().by_category.audio)}</dd>
+                                </div>
+                                <div>
+                                    <dt><Icon kind="file" /><span>{move || tr("files.filter_documents")}</span></dt>
+                                    <dd>{move || format_size(storage_usage.get().by_category.other)}</dd>
+                                </div>
+                                <div>
+                                    <dt><Icon kind="versions" /><span>{move || tr("files.versions")}</span></dt>
+                                    <dd>{move || format_size(storage_usage.get().versions_bytes)}</dd>
+                                </div>
+                            </dl>
+                        </article>
+                        }.into_any()}
+                    </Show>
+
+                    // Language & Appearance Cards
+                    <Show when=show_general fallback=|| view! { <></> }>
+                        {move || view! {
+                        <div class="settings-general-group">
+                        <article class="settings-card" id="general">
+                            <div class="settings-card-header">
+                                <span class="settings-card-icon"><Icon kind="language" /></span>
+                                <div>
+                                    <h2>{move || tr("settings.language")}</h2>
+                                    <p class="hint">{move || tr("settings.language_hint")}</p>
+                                </div>
+                            </div>
+                            <label class="form-field">
+                                <span class="visually-hidden">{move || tr("settings.language")}</span>
+                                <select
+                                    prop:value=move || locale.get().code()
+                                    on:change=move |ev| {
+                                        let code = event_target_value(&ev);
+                                        let choice = Locale::from_code(&code);
+                                        set_locale(locale, choice);
+                                        persist_preferences(Some(choice), None);
+                                    }
+                                >
+                                    <For each=move || available_locales().to_vec() key=|item| item.code() let:choice>
+                                        <option value=choice.code()>{move || tr(&choice.label_key())}</option>
+                                    </For>
+                                </select>
+                            </label>
+                            <div class="locale-switcher" role="group" aria-label=move || tr("settings.language")>
+                                <For each=move || available_locales().to_vec() key=|item| item.code() let:choice>
+                                    <button
+                                        type="button"
+                                        class:locale-active=move || locale.get() == choice
+                                        aria-pressed=move || (locale.get() == choice).to_string()
+                                        on:click=move |_| {
+                                            set_locale(locale, choice);
+                                            persist_preferences(Some(choice), None);
+                                        }
+                                    >{move || tr(&choice.label_key())}</button>
+                                </For>
+                            </div>
+                        </article>
+
+                        <article class="settings-card">
+                            <div class="settings-card-header">
+                                <span class="settings-card-icon"><Icon kind="sun" /></span>
+                                <div>
+                                    <h2>{move || tr("settings.theme")}</h2>
+                                    <p class="hint">{move || tr("settings.theme_hint")}</p>
+                                </div>
+                            </div>
+                            <div class="appearance-cards" role="group" aria-label=move || tr("settings.theme")>
+                                <button
+                                    type="button"
+                                    class="appearance-card"
+                                    class:active=move || theme.get() == Theme::Light
+                                    aria-pressed=move || (theme.get() == Theme::Light).to_string()
+                                    on:click=move |_| {
+                                        set_theme(theme, Theme::Light);
+                                        persist_preferences(None, Some(Theme::Light));
+                                    }
+                                >
+                                    <Icon kind="sun" />
+                                    <span>{move || tr("settings.theme_light")}</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="appearance-card"
+                                    class:active=move || theme.get() == Theme::Dark
+                                    aria-pressed=move || (theme.get() == Theme::Dark).to_string()
+                                    on:click=move |_| {
+                                        set_theme(theme, Theme::Dark);
+                                        persist_preferences(None, Some(Theme::Dark));
+                                    }
+                                >
+                                    <Icon kind="moon" />
+                                    <span>{move || tr("settings.theme_dark")}</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="appearance-card"
+                                    class:active=move || theme.get() == Theme::System
+                                    aria-pressed=move || (theme.get() == Theme::System).to_string()
+                                    on:click=move |_| {
+                                        set_theme(theme, Theme::System);
+                                        persist_preferences(None, Some(Theme::System));
+                                    }
+                                >
+                                    <Icon kind="monitor" />
+                                    <span>{move || tr("settings.theme_system")}</span>
+                                </button>
+                            </div>
+                        </article>
+                        </div>
+                        }.into_any()}
+                    </Show>
+                </div>
+            </div>
         </section>
     }
+    .into_any()
 }

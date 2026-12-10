@@ -63,6 +63,7 @@ pub struct NotificationView {
     pub id: String,
     pub kind: String,
     pub file_id: String,
+    pub file_name: Option<String>,
     pub comment_id: Option<String>,
     pub is_read: bool,
     pub created_at: i64,
@@ -73,6 +74,7 @@ struct NotificationRow {
     id: String,
     kind: String,
     file_id: String,
+    file_name: Option<String>,
     comment_id: Option<String>,
     is_read: i64,
     created_at: i64,
@@ -84,6 +86,7 @@ impl NotificationRow {
             id: self.id,
             kind: self.kind,
             file_id: self.file_id,
+            file_name: self.file_name,
             comment_id: self.comment_id,
             is_read: self.is_read != 0,
             created_at: self.created_at,
@@ -131,27 +134,27 @@ pub async fn list_notifications(
     let page_size = params.page_size();
     let cursor = params.cursor()?;
     let mut query = sqlx::QueryBuilder::new(
-        "SELECT id, kind, file_id, comment_id, is_read, created_at \
-         FROM notifications WHERE user_id = ",
+        "SELECT n.id, n.kind, n.file_id, f.name AS file_name, n.comment_id, n.is_read, n.created_at \
+         FROM notifications n LEFT JOIN files f ON f.id = n.file_id WHERE n.user_id = ",
     );
     query.push_bind(user_id);
     if let Some(cursor) = &cursor {
         let op = order.keyset_op();
-        query.push(" AND (created_at ");
+        query.push(" AND (n.created_at ");
         query.push(op);
         query.push(" ");
         query.push_bind(cursor.created_at_ms);
-        query.push(" OR (created_at = ");
+        query.push(" OR (n.created_at = ");
         query.push_bind(cursor.created_at_ms);
-        query.push(" AND id ");
+        query.push(" AND n.id ");
         query.push(op);
         query.push(" ");
         query.push_bind(&cursor.id);
         query.push("))");
     }
-    query.push(" ORDER BY created_at ");
+    query.push(" ORDER BY n.created_at ");
     query.push(order.sql());
-    query.push(", id ");
+    query.push(", n.id ");
     query.push(order.sql());
     query.push(" LIMIT ");
     query.push_bind(i64::from(page_size) + 1);

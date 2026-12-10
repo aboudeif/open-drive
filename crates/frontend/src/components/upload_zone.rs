@@ -39,6 +39,8 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
 use crate::api::{ApiError, sleep_ms, upload_small};
+use crate::components::icons::Icon;
+use crate::components::nav::use_storage_refresh;
 use crate::constants::{PERCENT_SCALE, SMALL_UPLOAD_MAX_BYTES, UPLOAD_PROGRESS_POLL_INTERVAL_MS};
 use crate::format::format_size;
 use crate::i18n::{tr, tr_params};
@@ -130,6 +132,19 @@ pub fn provide_uploads() -> UploadStore {
     provide_context(store);
     recover_persisted_uploads(store);
     store
+}
+
+/// Enqueue a batch of browser-picked files into the global upload store.
+pub fn enqueue_files_to_store(
+    store: UploadStore,
+    files: Vec<web_sys::File>,
+    parent_id: Option<String>,
+    on_uploaded: Callback<()>,
+) {
+    store.on_uploaded.set(on_uploaded);
+    for file in files {
+        enqueue_upload(store, file, parent_id.clone(), on_uploaded);
+    }
 }
 
 /// Read the upload store from context.
@@ -377,6 +392,7 @@ fn start_transport(
 ) {
     let size = file.size() as u64;
     let entries = store.entries;
+    let storage_refresh = use_storage_refresh();
     // A tus upload gets a live driver; a multipart upload does not.
     let driver = if size > SMALL_UPLOAD_MAX_BYTES || resume.is_some() || force_tus {
         Some(TusDriver::new())
@@ -421,6 +437,9 @@ fn start_transport(
                         .find(|entry| entry.id == id)
                     {
                         entry.on_uploaded.run(());
+                    }
+                    if let Some(refresh) = storage_refresh {
+                        refresh.0.update(|n| *n += 1);
                     }
                 }
                 Err(err) if err.code == "payload_too_large" => {
@@ -500,6 +519,9 @@ fn start_transport(
                     .find(|entry| entry.id == id)
                 {
                     entry.on_uploaded.run(());
+                }
+                if let Some(refresh) = storage_refresh {
+                    refresh.0.update(|n| *n += 1);
                 }
             }
             Err(err) => {
@@ -755,8 +777,25 @@ pub fn UploadZone(
                     }
                 }
             >
-                <p>{move || tr("files.drop_hint")}</p>
-                <p class="hint">{move || tr("files.upload_hint")}</p>
+                <div class="dropzone-content">
+                    <span class="dropzone-icon" aria-hidden="true">
+                        <Icon kind="upload" />
+                    </span>
+                    <p class="dropzone-title">{move || tr("files.drop_hint")}</p>
+                    <p class="hint dropzone-subtitle">{move || tr("files.upload_hint")}</p>
+                    <span class="btn btn-primary dropzone-cta">
+                        <Icon kind="upload" />
+                        <span>{move || tr("files.choose_files")}</span>
+                    </span>
+                </div>
+                <svg class="dropzone-art" viewBox="0 0 180 120" aria-hidden="true">
+                    <path d="M142 54h-6a28 28 0 0 0-53-10A22 22 0 0 0 60 66v16h82a14 14 0 0 0 0-28z" fill="#fff8e1" stroke="#f5c954" stroke-width="2" />
+                    <rect x="28" y="38" width="38" height="48" rx="6" transform="rotate(-10 28 38)" fill="#ffffff" stroke="#e5e8ee" stroke-width="2" />
+                    <rect x="44" y="64" width="44" height="36" rx="6" fill="#ffffff" stroke="#e5e8ee" stroke-width="2" />
+                    <path d="M50 90l10-10 8 8 6-6 9 8H50z" fill="#ffb900" />
+                    <rect x="82" y="54" width="52" height="40" rx="8" fill="#ffffff" stroke="#e5e8ee" stroke-width="2" />
+                    <path d="M104 67v14l12-7-12-7z" fill="#202631" />
+                </svg>
                 <input
                     node_ref=input_ref
                     type="file"
@@ -914,26 +953,36 @@ pub fn UploadsPanel() -> impl IntoView {
         <Show when=move || !store.entries.get().is_empty() fallback=|| view! { <></> }>
             <aside class="uploads-panel" aria-label=move || tr("upload.panel_title") data-testid="uploads-panel">
                 <div class="uploads-panel-header">
+                    <span class="uploads-panel-icon" aria-hidden="true">
+                        <Icon kind="upload" />
+                    </span>
                     <span class="uploads-panel-title">
                         {move || tr("upload.panel_title")}
                         " — "
                         {move || {
-                            let any_active = store
-                                .entries
-                                .get()
+                            let entries = store.entries.get();
+                            let active_entries: Vec<&UploadEntry> = entries
                                 .iter()
-                                .any(|entry| entry.state.is_active());
-                            let has_failure = store
-                                .entries
-                                .get()
-                                .iter()
-                                .any(|entry| {
-                                    entry.error_message.is_some()
-                                        || entry.state == UploadState::Failed
-                                        || entry.state == UploadState::Expired
-                                });
-                            if any_active {
-                                tr("upload.uploading")
+                                .filter(|entry| entry.state.is_active())
+                                .collect();
+                            let has_failure = entries.iter().any(|entry| {
+                                entry.error_message.is_some()
+                                    || entry.state == UploadState::Failed
+                                    || entry.state == UploadState::Expired
+                            });
+                            if !active_entries.is_empty() {
+                                let total_bytes: u64 =
+                                    active_entries.iter().map(|e| e.size_bytes).sum();
+                                let uploaded_bytes: u64 =
+                                    active_entries.iter().map(|e| e.uploaded_bytes).sum();
+                                if total_bytes > 0 {
+                                    let pct = ((uploaded_bytes as f64 / total_bytes as f64)
+                                        * PERCENT_SCALE)
+                                        .min(100.0) as u64;
+                                    format!("{} ({pct}%)", tr("upload.uploading"))
+                                } else {
+                                    tr("upload.uploading")
+                                }
                             } else if has_failure {
                                 tr("upload.failed")
                             } else {

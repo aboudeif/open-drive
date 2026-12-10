@@ -15,6 +15,7 @@ pub mod envelope;
 pub mod favorites;
 pub mod files;
 pub mod media;
+pub mod notifications;
 pub mod rate_limit;
 pub mod search;
 pub mod shares;

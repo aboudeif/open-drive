@@ -54,8 +54,9 @@ use open_drive_core::services::Actor;
 use open_drive_core::services::files::{
     DownloadTarget, FileDto, ListChildrenParams, ListItem, NodeSortKey, RangeOutcome,
     collect_folder_zip_entries, create_folder, enrich_file_favorites, enrich_folder_aggregates,
-    finalize_upload, get_file, get_file_including_deleted, get_folder, get_item, list_children,
-    load_download_variant, parse_range, permanently_delete_file, permanently_delete_folder,
+    finalize_upload, get_file, get_file_including_deleted, get_folder, get_item, list_all_files,
+    list_children, load_download_variant, parse_range, permanently_delete_file,
+    permanently_delete_folder,
     rename_or_move_file, rename_or_move_folder, restore_file, restore_folder, trash_file,
     trash_folder, write_folder_zip,
 };
@@ -111,6 +112,7 @@ pub fn routes_api_v1(state: AppState) -> Router<AppState> {
 pub struct ListQuery {
     pub parent_id: Option<String>,
     pub category: Option<String>,
+    pub scope: Option<String>,
     pub trash: Option<bool>,
     /// Sort key: `created_at` (default) / `updated_at` / `name` / `size`.
     pub sort: Option<String>,
@@ -170,20 +172,24 @@ async fn list_page(
         Some(token) => Some(SortedCursor::decode(token)?),
         None => None,
     };
-    let page = list_children(
-        &state.db,
-        &user.as_actor(),
-        ListChildrenParams {
-            parent_id: query.parent_id.as_deref(),
-            category: query.category.as_deref(),
-            trash,
-            page_size,
-            sort,
-            order,
-            cursor,
-        },
-    )
-    .await?;
+    let params = ListChildrenParams {
+        parent_id: query.parent_id.as_deref(),
+        category: query.category.as_deref(),
+        trash,
+        page_size,
+        sort,
+        order,
+        cursor,
+    };
+    let page = match query.scope.as_deref() {
+        Some("all") if query.parent_id.is_none() => {
+            list_all_files(&state.db, &user.as_actor(), params).await?
+        }
+        None | Some("folder") | Some("all") => {
+            list_children(&state.db, &user.as_actor(), params).await?
+        }
+        Some(_) => return Err(AppError::validation_failed("list.invalid_scope")),
+    };
     Ok(Json(serde_json::to_value(page)?))
 }
 

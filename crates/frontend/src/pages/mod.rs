@@ -7,4 +7,5 @@ pub mod images;
 pub mod music;
 pub mod settings;
 pub mod share_preview;
+pub mod shares_page;
 pub mod videos;

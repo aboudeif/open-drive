@@ -27,17 +27,19 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{apply_server_preferences, load_session, provide_session};
 use crate::components::music_player::{PersistentMusicPlayer, provide_audio_player};
-use crate::components::nav::Nav;
+use crate::components::nav::{Nav, provide_storage_refresh};
+use crate::components::search::provide_current_folder;
 use crate::components::upload_zone::{UploadsPanel, provide_uploads};
 use crate::i18n::{provide_locale, tr, use_locale};
 use crate::theme::{provide_theme, use_theme};
 use pages::activity_page::ActivityPage;
 use pages::auth::{LoginPage, RegisterPage};
-use pages::files::{FavoritesPage, FilesPage, TrashPage};
+use pages::files::{FavoritesPage, FilesPage, FolderPage, RecentPage, TrashPage};
 use pages::images::ImagesPage;
 use pages::music::MusicPage;
 use pages::settings::SettingsPage;
 use pages::share_preview::SharePreviewPage;
+use pages::shares_page::SharesPage;
 use pages::videos::VideosPage;
 
 /// Authenticated shell: nav + outlet. Anonymous users are sent to
@@ -93,6 +95,8 @@ fn App() -> impl IntoView {
     provide_locale();
     provide_theme();
     provide_session();
+    provide_current_folder();
+    provide_storage_refresh();
     provide_uploads();
     provide_audio_player();
     view! {
@@ -101,6 +105,9 @@ fn App() -> impl IntoView {
                 <ParentRoute path=path!("/") view=Shell>
                     <Route path=path!("") view=FilesPage />
                     <Route path=path!("files") view=FilesPage />
+                    <Route path=path!("folders/:id") view=FolderPage />
+                    <Route path=path!("recent") view=RecentPage />
+                    <Route path=path!("shares") view=SharesPage />
                     <Route path=path!("trash") view=TrashPage />
                     <Route path=path!("favorites") view=FavoritesPage />
                     <Route path=path!("images") view=ImagesPage />

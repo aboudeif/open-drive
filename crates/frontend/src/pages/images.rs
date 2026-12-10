@@ -1,11 +1,660 @@
-//! Images page: thumbnail grid + lightbox (doc 02 FR-D3/FR-D4).
+//! Specialized Images view (`images.png`, redesign §7):
+//! - Header with Upload Images & + Add actions
+//! - Format/favorite filter chips + sort + grid/list toggle
+//! - Split layout: image gallery grid on the left, live preview &
+//!   Details / Activity / Comments inspector panel on the right
+//! - Full keyboard-accessible Lightbox + bulk selection toolbar.
+
+use std::collections::HashSet;
 
 use leptos::prelude::*;
+use leptos_router::hooks::use_location;
+use wasm_bindgen_futures::spawn_local;
+use web_sys::HtmlInputElement;
 
-use crate::components::file_browser::FileBrowser;
+use crate::api::{ApiError, FileItem, add_favorite, list_files_all, remove_favorite};
+use crate::components::dialogs::{
+    MediaSelectionBar, NodeDialogs, NodeInspectorTabs, NodeModalState,
+};
+use crate::components::file_browser::NodeContextMenu;
+use crate::components::icons::Icon;
+use crate::components::lightbox::Lightbox;
+use crate::components::nav::use_storage_refresh;
+use crate::components::upload_zone::{enqueue_files_to_store, use_uploads};
+use crate::constants::{THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX};
+use crate::format::{format_short_date_ms, format_size};
+use crate::i18n::tr;
 
-/// Image gallery (grid + lightbox).
+fn image_format_bucket(item: &FileItem) -> &'static str {
+    let mime = item.mime().to_ascii_lowercase();
+    if mime.contains("jpeg") || mime.contains("jpg") {
+        "jpeg"
+    } else if mime.contains("png") {
+        "png"
+    } else if mime.contains("webp") {
+        "webp"
+    } else if mime.contains("gif") {
+        "gif"
+    } else {
+        "other"
+    }
+}
+
 #[component]
-pub fn ImagesPage() -> impl IntoView {
-    view! { <FileBrowser category="image" trash=false gallery=true /> }
+pub fn ImagesPage() -> AnyView {
+    let location = use_location();
+    let upload_store = use_uploads();
+    let storage_refresh = use_storage_refresh();
+
+    let images: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
+    let display_images: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
+    let next_token: RwSignal<Option<String>> = RwSignal::new(None);
+    let loading: RwSignal<bool> = RwSignal::new(false);
+    let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
+
+    let filter: RwSignal<String> = RwSignal::new("all".to_string());
+    let sort: RwSignal<String> = RwSignal::new("modified".to_string());
+    let view_list: RwSignal<bool> = RwSignal::new(false);
+    let selected_ids: RwSignal<HashSet<String>> = RwSignal::new(HashSet::new());
+    let active_id: RwSignal<Option<String>> = RwSignal::new(None);
+    let open_context_id: RwSignal<Option<String>> = RwSignal::new(None);
+
+    let lightbox_index: RwSignal<Option<usize>> = RwSignal::new(None);
+    let modals = NodeModalState::new();
+    let preview_failed: RwSignal<bool> = RwSignal::new(false);
+    let preview_zoom: RwSignal<bool> = RwSignal::new(false);
+    let preview_retry: RwSignal<u32> = RwSignal::new(0);
+
+    let upload_input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
+
+    Effect::new(move |_| {
+        let f = filter.get();
+        let s = sort.get();
+        let mut list = images.get();
+        list.retain(|item| match f.as_str() {
+            "favorites" => item.is_favorite,
+            "jpeg" | "png" | "webp" | "gif" | "other" => image_format_bucket(item) == f.as_str(),
+            _ => true,
+        });
+        match s.as_str() {
+            "name" => list.sort_by_cached_key(|i| i.name.to_lowercase()),
+            "size" => list.sort_by_key(|i| std::cmp::Reverse(i.size_bytes)),
+            _ => list.sort_by_key(|i| std::cmp::Reverse(i.updated_at)),
+        }
+        if active_id
+            .get_untracked()
+            .as_deref()
+            .is_none_or(|id| !list.iter().any(|i| i.id == id))
+        {
+            active_id.set(list.first().map(|i| i.id.clone()));
+            preview_failed.set(false);
+            preview_retry.set(0);
+        }
+        display_images.set(list);
+    });
+
+    let load_page: Callback<(Option<String>, bool)> =
+        Callback::new(move |(token, reset): (Option<String>, bool)| {
+            let sort_key = match sort.get().as_str() {
+                "name" => Some("name"),
+                "size" => Some("size"),
+                _ => Some("updated_at"),
+            };
+            let sort_order = if sort.get() == "name" {
+                Some("asc")
+            } else {
+                Some("desc")
+            };
+            loading.set(true);
+            spawn_local(async move {
+                match list_files_all(Some("image"), token.as_deref(), sort_key, sort_order).await {
+                    Ok(list) => {
+                        error.set(None);
+                        next_token.set(list.next_page_token);
+                        if reset {
+                            images.set(list.items);
+                            selected_ids.set(HashSet::new());
+                        } else {
+                            images.update(|current| current.extend(list.items));
+                        }
+                    }
+                    Err(err) => error.set(Some(err)),
+                }
+                loading.set(false);
+            });
+        });
+
+    load_page.run((None, true));
+    let reload: Callback<()> = Callback::new(move |_| {
+        load_page.run((None, true));
+        if let Some(refresh) = storage_refresh {
+            refresh.0.update(|n| *n += 1);
+        }
+    });
+
+    // Respect `?select=<id>` from Search or Activity.
+    Effect::new(move |_| {
+        let search_str = location.search.get();
+        if let Some(id) = search_str
+            .trim_start_matches('?')
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("select="))
+            .filter(|v| !v.is_empty())
+        {
+            active_id.set(Some(id.to_string()));
+            preview_failed.set(false);
+            preview_retry.set(0);
+        }
+    });
+
+    let on_upload_pick = move |ev: leptos::ev::Event| {
+        let input = leptos::prelude::event_target::<HtmlInputElement>(&ev);
+        if let Some(list) = input.files() {
+            let mut files = Vec::new();
+            for i in 0..list.length() {
+                if let Some(file) = list.get(i) {
+                    files.push(file);
+                }
+            }
+            if !files.is_empty() {
+                enqueue_files_to_store(upload_store, files, None, reload);
+            }
+        }
+        input.set_value("");
+    };
+
+    let trigger_upload = Callback::new(move |_| {
+        if let Some(input) = upload_input_ref.get() {
+            input.click();
+        }
+    });
+
+    let open_cb: Callback<FileItem> = Callback::new(move |item: FileItem| {
+        let idx = display_images
+            .get()
+            .iter()
+            .position(|c| c.id == item.id)
+            .unwrap_or(0);
+        lightbox_index.set(Some(idx));
+    });
+    let rename_cb: Callback<FileItem> =
+        Callback::new(move |file: FileItem| modals.rename_target.set(Some(file)));
+    let move_cb: Callback<FileItem> =
+        Callback::new(move |file: FileItem| modals.move_target.set(Some(file)));
+    let delete_cb: Callback<FileItem> =
+        Callback::new(move |file: FileItem| modals.delete_target.set(Some(file)));
+    let versions_cb: Callback<FileItem> =
+        Callback::new(move |file: FileItem| modals.versions_target.set(Some(file)));
+    let share_cb: Callback<FileItem> =
+        Callback::new(move |file: FileItem| modals.share_target.set(Some(file)));
+    let comments_cb: Callback<FileItem> =
+        Callback::new(move |file: FileItem| modals.comments_target.set(Some(file)));
+    let details_cb: Callback<FileItem> =
+        Callback::new(move |file: FileItem| modals.details_target.set(Some(file)));
+
+    view! {
+        <section
+            class="images-page"
+            data-testid="file-browser"
+            on:click=move |_| {
+                open_context_id.set(None);
+            }
+        >
+            <div class="page-header-row">
+                <div class="page-header-title">
+                    <span class="page-title-icon" aria-hidden="true">
+                        <Icon kind="image" />
+                    </span>
+                    <div>
+                        <h1>{move || tr("images.title")}</h1>
+                        <p class="page-subtitle">{move || tr("images.subtitle")}</p>
+                    </div>
+                </div>
+                <div class="page-header-actions" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
+                    <button
+                        type="button"
+                        class="btn"
+                        data-testid="upload-images-button"
+                        on:click=move |_| trigger_upload.run(())
+                    >
+                        <Icon kind="upload" />
+                        <span>{move || tr("images.upload")}</span>
+                    </button>
+                    <button
+                        type="button"
+                        class="btn btn-primary"
+                        on:click=move |_| trigger_upload.run(())
+                    >
+                        <Icon kind="plus" />
+                        <span>{move || tr("files.add")}</span>
+                    </button>
+                    <input
+                        node_ref=upload_input_ref
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        class="visually-hidden"
+                        data-testid="file-input"
+                        on:change=on_upload_pick
+                    />
+                </div>
+            </div>
+
+            <div class="file-toolbar" role="toolbar" aria-label=move || tr("files.actions")>
+                <div class="filter-chips">
+                    <button type="button" class:chip-active=move || filter.get() == "all" on:click=move |_| filter.set("all".to_string())>
+                        <Icon kind="image" />
+                        <span>{move || format!("{} ({})", tr("files.filter_all"), images.get().len())}</span>
+                    </button>
+                    <button type="button" class:chip-active=move || filter.get() == "jpeg" on:click=move |_| filter.set("jpeg".to_string())>"JPEG"</button>
+                    <button type="button" class:chip-active=move || filter.get() == "png" on:click=move |_| filter.set("png".to_string())>"PNG"</button>
+                    <button type="button" class:chip-active=move || filter.get() == "webp" on:click=move |_| filter.set("webp".to_string())>"WebP"</button>
+                    <button type="button" class:chip-active=move || filter.get() == "gif" on:click=move |_| filter.set("gif".to_string())>"GIF"</button>
+                    <button type="button" class:chip-active=move || filter.get() == "favorites" on:click=move |_| filter.set("favorites".to_string())>
+                        <Icon kind="star" />
+                        <span>{move || tr("files.favorites_title")}</span>
+                    </button>
+                </div>
+                <div class="toolbar-controls">
+                    <div class="view-toggle">
+                        <button type="button" class:chip-active=move || !view_list.get() aria-label=move || tr("files.grid_view") on:click=move |_| view_list.set(false)><Icon kind="grid" /></button>
+                        <button type="button" class:chip-active=move || view_list.get() aria-label=move || tr("files.list_view") on:click=move |_| view_list.set(true)><Icon kind="list" /></button>
+                    </div>
+                    <label class="toolbar-sort">
+                        <span class="visually-hidden">{move || tr("files.sort_modified")}</span>
+                        <select prop:value=move || sort.get() on:change=move |ev| {
+                            sort.set(event_target_value(&ev));
+                            load_page.run((None, true));
+                        }>
+                            <option value="modified">{move || tr("files.sort_modified")}</option>
+                            <option value="name">{move || tr("files.sort_name")}</option>
+                            <option value="size">{move || tr("files.sort_size")}</option>
+                        </select>
+                    </label>
+                </div>
+            </div>
+
+            <Show when=move || loading.get() && images.get().is_empty() fallback=|| view! { <></> }>
+                <p class="hint">{move || tr("common.loading")}</p>
+            </Show>
+            <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
+                <p class="error" role="alert">
+                    {move || error.get().map(|err| err.message()).unwrap_or_default()}
+                </p>
+            </Show>
+            <Show when=move || !loading.get() && display_images.get().is_empty() fallback=|| view! { <></> }>
+                <div class="empty-state-card">
+                    <Icon kind="image" />
+                    <p>{move || tr("images.empty")}</p>
+                    <button type="button" class="btn btn-primary" on:click=move |_| trigger_upload.run(())>
+                        <Icon kind="upload" />
+                        <span>{move || tr("images.upload")}</span>
+                    </button>
+                </div>
+            </Show>
+
+            <Show when=move || !display_images.get().is_empty() fallback=|| view! { <></> }>
+                <div class="media-split">
+                    <div class="media-split-main">
+                        <Show
+                            when=move || !view_list.get()
+                            fallback=move || view! {
+                                <div class="table-scroll">
+                                    <table class="file-list" data-testid="file-list">
+                                        <thead>
+                                            <tr>
+                                                <th>{move || tr("files.name")}</th>
+                                                <th>{move || tr("inspector.dimensions")}</th>
+                                                <th>{move || tr("files.size")}</th>
+                                                <th>{move || tr("files.modified")}</th>
+                                                <th><span class="visually-hidden">{move || tr("files.actions")}</span></th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            <For each=move || display_images.get() key=|img| img.id.clone() let:img>
+                                                {move || {
+                                                    let id_sel = img.id.clone();
+                                                    let id_chk = img.id.clone();
+                                                    let id_chg = img.id.clone();
+                                                    let img_click = img.clone();
+                                                    let dims = match (img.width, img.height) {
+                                                        (Some(w), Some(h)) => format!("{w} × {h}"),
+                                                        _ => "—".to_string(),
+                                                    };
+                                                    let size_txt = format_size(img.size_bytes);
+                                                    let date_txt = format_short_date_ms(img.updated_at);
+                                                    let ctx_item = img.clone();
+                                                    view! {
+                                                        <tr class:selected=move || active_id.get().as_deref() == Some(id_sel.as_str())>
+                                                            <td>
+                                                                <div class="row-name-cell">
+                                                                    <label class="row-select-control">
+                                                                        <input
+                                                                            type="checkbox"
+                                                                            aria-label=move || tr("files.select_item")
+                                                                            prop:checked=move || selected_ids.get().contains(&id_chk)
+                                                                            on:change=move |_| selected_ids.update(|ids| {
+                                                                                if !ids.insert(id_chg.clone()) {
+                                                                                    ids.remove(&id_chg);
+                                                                                }
+                                                                            })
+                                                                        />
+                                                                    </label>
+                                                                    <button
+                                                                        type="button"
+                                                                        class="btn btn-link file-name"
+                                                                        dir="auto"
+                                                                        on:click=move |_| {
+                                                                            active_id.set(Some(img_click.id.clone()));
+                                                                            preview_failed.set(false);
+            preview_retry.set(0);
+                                                                        }
+                                                                    >{img.name.clone()}</button>
+                                                                </div>
+                                                            </td>
+                                                            <td>{dims}</td>
+                                                            <td>{size_txt}</td>
+                                                            <td>{date_txt}</td>
+                                                            <td class="row-actions" style="opacity:1">
+                                                                <NodeContextMenu
+                                                                    item=ctx_item
+                                                                    trash=false
+                                                                    open_context_id=open_context_id
+                                                                    on_open=open_cb
+                                                                    on_rename=rename_cb
+                                                                    on_move=move_cb
+                                                                    on_delete=delete_cb
+                                                                    on_versions=versions_cb
+                                                                    on_share=share_cb
+                                                                    on_comments=comments_cb
+                                                                    on_details=details_cb
+                                                                    on_reload=reload
+                                                                />
+                                                            </td>
+                                                        </tr>
+                                                    }
+                                                }}
+                                            </For>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            }
+                        >
+                            <div class="gallery-grid" data-testid="gallery-grid">
+                                <For each=move || display_images.get() key=|image| image.id.clone() let:image>
+                                    {move || {
+                                        let index = display_images
+                                            .get()
+                                            .iter()
+                                            .position(|candidate| candidate.id == image.id)
+                                            .unwrap_or(0);
+                                        let thumb_id = format!("thumb-{}", image.id);
+                                        let thumb_src = image.grid_thumbnail_url();
+                                        let alt = image.name.clone();
+                                        let card_id = image.id.clone();
+                                        let active_check = image.id.clone();
+                                        let selected_id_for_check = image.id.clone();
+                                        let selected_id_for_change = image.id.clone();
+                                        let selected_card_check = image.id.clone();
+                                        let dimensions = match (image.width, image.height) {
+                                            (Some(width), Some(height)) => format!("{width} × {height}"),
+                                            _ => String::new(),
+                                        };
+                                        let size = format_size(image.size_bytes);
+                                        let metadata = if dimensions.is_empty() {
+                                            size
+                                        } else {
+                                            format!("{dimensions} · {size}")
+                                        };
+                                        let ctx_item = image.clone();
+                                        view! {
+                                            <article
+                                                class="gallery-card"
+                                                class:active=move || active_id.get().as_deref() == Some(active_check.as_str())
+                                                class:selected=move || selected_ids.get().contains(&selected_card_check)
+                                            >
+                                                <label class="gallery-select-control">
+                                                    <span class="visually-hidden">{move || tr("files.select_item")}</span>
+                                                    <input
+                                                        type="checkbox"
+                                                        aria-label=move || tr("files.select_item")
+                                                        prop:checked=move || selected_ids.get().contains(&selected_id_for_check)
+                                                        on:change=move |_| selected_ids.update(|ids| {
+                                                            if !ids.insert(selected_id_for_change.clone()) {
+                                                                ids.remove(&selected_id_for_change);
+                                                            }
+                                                        })
+                                                    />
+                                                </label>
+                                                <div class="tile-top-right">
+                                                    <NodeContextMenu
+                                                        item=ctx_item
+                                                        trash=false
+                                                        open_context_id=open_context_id
+                                                        on_open=open_cb
+                                                        on_rename=rename_cb
+                                                        on_move=move_cb
+                                                        on_delete=delete_cb
+                                                        on_versions=versions_cb
+                                                        on_share=share_cb
+                                                        on_comments=comments_cb
+                                                        on_details=details_cb
+                                                        on_reload=reload
+                                                    />
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    class="thumb"
+                                                    id=thumb_id
+                                                    data-testid="gallery-thumb"
+                                                    aria-label=move || tr("images.open_lightbox")
+                                                    on:click=move |ev: leptos::ev::MouseEvent| {
+                                                        // Keyboard Enter/Space (`detail == 0`) or clicking an
+                                                        // already-active thumbnail opens the Lightbox immediately;
+                                                        // first mouse click previews it in the right panel.
+                                                        if ev.detail() == 0 || active_id.get_untracked().as_deref() == Some(card_id.as_str()) {
+                                                            lightbox_index.set(Some(index));
+                                                        } else {
+                                                            active_id.set(Some(card_id.clone()));
+                                                            preview_failed.set(false);
+            preview_retry.set(0);
+                                                        }
+                                                    }
+                                                >
+                                                    <img src=thumb_src alt=alt loading="lazy" width=THUMBNAIL_GRID_PX.to_string() height=THUMBNAIL_GRID_PX.to_string() />
+                                                    <span class="gallery-card-name" dir="auto">
+                                                        <Icon kind="image" />
+                                                        <span>{image.name.clone()}</span>
+                                                    </span>
+                                                    <small>{metadata}</small>
+                                                </button>
+                                            </article>
+                                        }
+                                    }}
+                                </For>
+                            </div>
+                        </Show>
+
+                        <Show when=move || next_token.get().is_some() fallback=|| view! { <></> }>
+                            <div class="load-more-wrap">
+                                <button type="button" class="btn" data-testid="load-more" on:click=move |_| {
+                                    if let Some(token) = next_token.get() {
+                                        load_page.run((Some(token), false));
+                                    }
+                                }>
+                                    {move || tr("files.load_more")}
+                                </button>
+                            </div>
+                        </Show>
+                    </div>
+
+                    // Right-side Preview & Inspector Panel (matches images.png)
+                    <Show when=move || active_id.get().is_some() fallback=|| view! { <></> }>
+                        {move || {
+                            let id = active_id.get()?;
+                            let item = display_images.get().into_iter().find(|i| i.id == id)?;
+                            let preview_url = StoredValue::new(item.lightbox_url());
+                            let idx = display_images.get().iter().position(|c| c.id == item.id).unwrap_or(0);
+                            let dims = match (item.width, item.height) {
+                                (Some(w), Some(h)) => format!(" · {w} × {h}"),
+                                _ => String::new(),
+                            };
+                            let sub = format!("{}{}", format_size(item.size_bytes), dims);
+                            let is_fav = item.is_favorite;
+                            let fav_id = item.id.clone();
+                            let ctx_item = item.clone();
+                            let inspector_item = item.clone();
+                            let name = item.name.clone();
+                            let alt = StoredValue::new(item.name.clone());
+
+                            Some(view! {
+                                <aside class="preview-panel" data-testid="image-preview-panel">
+                                    <div class="preview-stage" class:zoomed=move || preview_zoom.get()>
+                                        <Show
+                                            when=move || !preview_failed.get()
+                                            fallback=move || view! {
+                                                <div class="preview-error-box">
+                                                    <Icon kind="image" />
+                                                    <p class="hint">{move || tr("images.preview_unavailable")}</p>
+                                                    <button
+                                                        type="button"
+                                                        class="btn"
+                                                        on:click=move |_| {
+                                                            preview_failed.set(false);
+                                                            preview_retry.update(|n| *n += 1);
+                                                        }
+                                                    >
+                                                        <Icon kind="refresh" />
+                                                        <span>{move || tr("upload.retry")}</span>
+                                                    </button>
+                                                </div>
+                                            }
+                                        >
+                                            <img
+                                                src=move || {
+                                                    let retry = preview_retry.get();
+                                                    let base = preview_url.get_value();
+                                                    if retry == 0 {
+                                                        base
+                                                    } else {
+                                                        format!("{base}&retry={retry}")
+                                                    }
+                                                }
+                                                alt=move || alt.get_value()
+                                                width=THUMBNAIL_LIGHTBOX_PX.to_string()
+                                                on:error=move |_| preview_failed.set(true)
+                                            />
+                                        </Show>
+                                        <div class="preview-stage-actions">
+                                            <button
+                                                type="button"
+                                                class="btn btn-icon preview-expand-btn"
+                                                class:active-toggle=move || preview_zoom.get()
+                                                aria-label=move || tr("images.zoom")
+                                                aria-pressed=move || preview_zoom.get().to_string()
+                                                on:click=move |_| preview_zoom.update(|z| *z = !*z)
+                                            >
+                                                <Icon kind="zoom-in" />
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="btn btn-icon preview-expand-btn"
+                                                aria-label=move || tr("images.open_lightbox")
+                                                on:click=move |_| lightbox_index.set(Some(idx))
+                                            >
+                                                <Icon kind="maximize" />
+                                            </button>
+                                        </div>
+                                    </div>
+                                    <div class="preview-header-bar">
+                                        <div class="preview-title-block">
+                                            <span class="type-badge type-image" aria-hidden="true">
+                                                <Icon kind="image" />
+                                            </span>
+                                            <div>
+                                                <strong dir="auto">{name}</strong>
+                                                <span class="hint">{sub}</span>
+                                            </div>
+                                        </div>
+                                        <div class="preview-header-actions">
+                                            <button
+                                                type="button"
+                                                class="btn btn-icon"
+                                                class:fav-active=is_fav
+                                                aria-label=move || tr(if is_fav { "files.favorite_remove" } else { "files.favorite_add" })
+                                                on:click=move |_| {
+                                                    let id = fav_id.clone();
+                                                    spawn_local(async move {
+                                                        let res = if is_fav {
+                                                            remove_favorite(&id).await
+                                                        } else {
+                                                            add_favorite(&id).await
+                                                        };
+                                                        if res.is_ok() {
+                                                            reload.run(());
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                <Icon kind=if is_fav { "star-filled" } else { "star" } />
+                                            </button>
+                                            <NodeContextMenu
+                                                item=ctx_item
+                                                trash=false
+                                                open_context_id=open_context_id
+                                                on_open=open_cb
+                                                on_rename=rename_cb
+                                                on_move=move_cb
+                                                on_delete=delete_cb
+                                                on_versions=versions_cb
+                                                on_share=share_cb
+                                                on_comments=comments_cb
+                                                on_details=details_cb
+                                                on_reload=reload
+                                            />
+                                        </div>
+                                    </div>
+                                    <NodeInspectorTabs file=inspector_item />
+                                </aside>
+                            }.into_any())
+                        }}
+                    </Show>
+                </div>
+            </Show>
+
+            <MediaSelectionBar
+                selected_ids=selected_ids
+                items=display_images
+                share_target=modals.share_target
+                bulk_move_open=modals.bulk_move_open
+                bulk_delete_open=modals.bulk_delete_open
+                on_reload=reload
+            />
+
+            <Show when=move || lightbox_index.get().is_some() fallback=|| view! { <></> }>
+                {move || {
+                    let index = lightbox_index.get().unwrap_or(0);
+                    let list = display_images.get();
+                    let origin_id = list.get(index).map(|img| format!("thumb-{}", img.id)).unwrap_or_default();
+                    view! {
+                        <Lightbox
+                            images=list
+                            start_index=index
+                            origin_id=origin_id
+                            on_close=move || lightbox_index.set(None)
+                        />
+                    }.into_any()
+                }}
+            </Show>
+
+            <NodeDialogs
+                modals=modals
+                trash=false
+                selected_ids=selected_ids
+                items=display_images
+                on_reload=reload
+            />
+        </section>
+    }
+    .into_any()
 }

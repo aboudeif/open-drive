@@ -51,6 +51,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::routes::shares::routes(state.clone()))
         .merge(crate::routes::compression::routes(state.clone()))
         .merge(crate::routes::media::routes(state.clone()))
+        .merge(crate::routes::notifications::routes(state.clone()))
         .merge(crate::routes::search::routes(state.clone()))
         .merge(crate::routes::api_v1::routes(state.clone()))
         // CSRF protection (Phase 1, item 1.9) layers on the `/api/v1`

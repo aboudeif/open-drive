@@ -1,34 +1,47 @@
-//! Videos page: video list + player (doc 02 FR-D1, FR-D5 pattern).
-//!
-//! Fetches the video-filtered list with cursor pagination, then hands
-//! the videos to [`crate::components::video_player::VideoPlayer`].
-//! The backend `category=video` filter is added by the parallel
-//! backend round (see NEED N11 in `crates/frontend/README.md`);
-//! this page assumes the music-endpoint shape.
+//! Videos page (`videos.png`): video library across folders + upload +
+//! right-side player & metadata inspector.
 
 use leptos::prelude::*;
+use leptos_router::hooks::use_location;
 use wasm_bindgen_futures::spawn_local;
+use web_sys::HtmlInputElement;
 
-use crate::api::{ApiError, FileItem, list_files};
+use crate::api::{ApiError, FileItem, list_files_all};
+use crate::components::icons::Icon;
+use crate::components::nav::use_storage_refresh;
+use crate::components::upload_zone::{enqueue_files_to_store, use_uploads};
 use crate::components::video_player::VideoPlayer;
 use crate::i18n::tr;
 
 /// Videos view.
 #[component]
 pub fn VideosPage() -> impl IntoView {
+    let location = use_location();
+    let upload_store = use_uploads();
+    let storage_refresh = use_storage_refresh();
+
     let videos: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
     let next_token: RwSignal<Option<String>> = RwSignal::new(None);
     let loading: RwSignal<bool> = RwSignal::new(false);
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
+    let upload_input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
 
-    // `Callback` (Copy, `Send + Sync`) so the `Show` children closure
-    // that owns the load-more button stays `Fn`: the handler owns a
-    // `Copy` handle, not the loader itself.
+    let initial_selected = Signal::derive(move || {
+        location
+            .search
+            .get()
+            .trim_start_matches('?')
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("select="))
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    });
+
     let load_page: Callback<(Option<String>, bool)> =
         Callback::new(move |(token, reset): (Option<String>, bool)| {
             loading.set(true);
             spawn_local(async move {
-                match list_files(None, Some("video"), false, token.as_deref(), None, None).await {
+                match list_files_all(Some("video"), token.as_deref(), Some("updated_at"), Some("desc")).await {
                     Ok(list) => {
                         error.set(None);
                         next_token.set(list.next_page_token);
@@ -45,6 +58,35 @@ pub fn VideosPage() -> impl IntoView {
         });
     load_page.run((None, true));
 
+    let reload: Callback<()> = Callback::new(move |_| {
+        load_page.run((None, true));
+        if let Some(refresh) = storage_refresh {
+            refresh.0.update(|n| *n += 1);
+        }
+    });
+
+    let on_upload_pick = move |ev: leptos::ev::Event| {
+        let input = leptos::prelude::event_target::<HtmlInputElement>(&ev);
+        if let Some(list) = input.files() {
+            let mut files = Vec::new();
+            for i in 0..list.length() {
+                if let Some(file) = list.get(i) {
+                    files.push(file);
+                }
+            }
+            if !files.is_empty() {
+                enqueue_files_to_store(upload_store, files, None, reload);
+            }
+        }
+        input.set_value("");
+    };
+
+    let trigger_upload = move |_| {
+        if let Some(input) = upload_input_ref.get() {
+            input.click();
+        }
+    };
+
     let load_more = move |_| {
         if let Some(token) = next_token.get() {
             load_page.run((Some(token), false));
@@ -53,21 +95,52 @@ pub fn VideosPage() -> impl IntoView {
 
     view! {
         <section class="videos-page" data-testid="videos-page">
-            <h1>{move || tr("video.title")}</h1>
-            <p class="page-subtitle">{move || tr("video.subtitle")}</p>
-            <Show when=move || loading.get() fallback=|| view! { <></> }>
-                <p>{move || tr("common.loading")}</p>
+            <div class="page-header-row">
+                <div class="page-header-title">
+                    <span class="page-title-icon" aria-hidden="true">
+                        <Icon kind="video" />
+                    </span>
+                    <div>
+                        <h1>{move || tr("video.title")}</h1>
+                        <p class="page-subtitle">{move || tr("video.subtitle")}</p>
+                    </div>
+                </div>
+                <div class="page-header-actions">
+                    <button type="button" class="btn" on:click=trigger_upload>
+                        <Icon kind="upload" />
+                        <span>{move || tr("video.upload")}</span>
+                    </button>
+                    <button type="button" class="btn btn-primary" on:click=trigger_upload>
+                        <Icon kind="plus" />
+                        <span>{move || tr("files.add")}</span>
+                    </button>
+                    <input
+                        node_ref=upload_input_ref
+                        type="file"
+                        accept="video/*"
+                        multiple
+                        class="visually-hidden"
+                        data-testid="file-input"
+                        on:change=on_upload_pick
+                    />
+                </div>
+            </div>
+
+            <Show when=move || loading.get() && videos.get().is_empty() fallback=|| view! { <></> }>
+                <p class="hint">{move || tr("common.loading")}</p>
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
                     {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
-            <VideoPlayer videos=videos />
+            <VideoPlayer videos=videos initial_selected=initial_selected on_reload=reload />
             <Show when=move || next_token.get().is_some() fallback=|| view! { <></> }>
-                <button type="button" class="btn" data-testid="load-more" on:click=load_more>
-                    {move || tr("files.load_more")}
-                </button>
+                <div class="load-more-wrap">
+                    <button type="button" class="btn" data-testid="load-more" on:click=load_more>
+                        {move || tr("files.load_more")}
+                    </button>
+                </div>
             </Show>
         </section>
     }

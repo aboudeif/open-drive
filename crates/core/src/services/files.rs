@@ -1215,23 +1215,32 @@ async fn fetch_folders_by_size(
         .collect())
 }
 
-/// Fetch one page of files for [`list_children`], ordered by the sort
-/// key. A file with no current version sorts as size `0`.
-async fn fetch_files(
+struct FileScopeFetch<'a> {
+    parent_id: Option<&'a str>,
+    trash: bool,
+    sort: NodeSortKey,
+    order: SortOrder,
+    cursor: Option<&'a SortedCursor>,
+    fetch: i64,
+    category: Option<Category>,
+}
+
+/// Fetch one page of files for [`list_children`] or [`list_all_files`],
+/// ordered by the sort key. A file with no current version sorts as size `0`.
+async fn fetch_files_in_scope(
     db: &Db,
     actor: &Actor,
-    fetch: &ChildrenFetch<'_>,
-    category: Option<Category>,
+    query: &FileScopeFetch<'_>,
 ) -> AppResult<Vec<FileDto>> {
-    let sort = fetch.sort;
-    let order = fetch.order;
+    let sort = query.sort;
+    let order = query.order;
     let column = match sort {
         NodeSortKey::CreatedAt => "f.created_at",
         NodeSortKey::UpdatedAt => "f.updated_at",
         NodeSortKey::Name => "f.name",
         NodeSortKey::Size => "COALESCE(v.size_bytes, 0)",
     };
-    let file_deleted = if fetch.trash {
+    let file_deleted = if query.trash {
         "f.is_deleted != 0"
     } else {
         "f.is_deleted = 0"
@@ -1242,15 +1251,17 @@ async fn fetch_files(
     builder.push(FILE_VERSION_JOIN);
     builder.push(" WHERE f.owner_id = ");
     builder.push_bind(&actor.user_id);
-    builder.push(" AND f.folder_id = ");
-    builder.push_bind(fetch.parent_id);
+    if let Some(parent_id) = query.parent_id {
+        builder.push(" AND f.folder_id = ");
+        builder.push_bind(parent_id);
+    }
     builder.push(" AND ");
     builder.push(file_deleted);
-    if let Some(category) = category {
+    if let Some(category) = query.category {
         builder.push(" AND f.category = ");
         builder.push_bind(category.as_str());
     }
-    if let Some(cursor) = fetch.cursor {
+    if let Some(cursor) = query.cursor {
         let key = cursor_sort_key(sort, cursor)?;
         push_keyset_predicate(&mut builder, column, "f.id", order, &key, &cursor.id);
     }
@@ -1261,9 +1272,97 @@ async fn fetch_files(
     builder.push(", f.id ");
     builder.push(order.sql());
     builder.push(" LIMIT ");
-    builder.push_bind(fetch.fetch);
+    builder.push_bind(query.fetch);
     let rows: Vec<FileRow> = builder.build_query_as().fetch_all(db.pool()).await?;
     Ok(rows.into_iter().map(FileDto::from).collect())
+}
+
+/// Fetch one page of files inside a single parent folder for [`list_children`].
+async fn fetch_files(
+    db: &Db,
+    actor: &Actor,
+    fetch: &ChildrenFetch<'_>,
+    category: Option<Category>,
+) -> AppResult<Vec<FileDto>> {
+    fetch_files_in_scope(
+        db,
+        actor,
+        &FileScopeFetch {
+            parent_id: Some(fetch.parent_id),
+            trash: fetch.trash,
+            sort: fetch.sort,
+            order: fetch.order,
+            cursor: fetch.cursor,
+            fetch: fetch.fetch,
+            category,
+        },
+    )
+    .await
+}
+
+/// List all matching files across every folder owned by `actor` (for the
+/// library views — Images, Music, Videos, Recent — when `scope=all`).
+pub async fn list_all_files(
+    db: &Db,
+    actor: &Actor,
+    params: ListChildrenParams<'_>,
+) -> AppResult<Page<ListItem>> {
+    let ListChildrenParams {
+        parent_id: _,
+        category,
+        trash,
+        page_size,
+        sort,
+        order,
+        cursor,
+    } = params;
+    let category = match category {
+        Some(value) => Some(Category::from_db_value(value)?),
+        None => None,
+    };
+    let fetch_limit = i64::from(page_size) + PAGE_OVERFETCH_ROWS;
+    let mut files = fetch_files_in_scope(
+        db,
+        actor,
+        &FileScopeFetch {
+            parent_id: None,
+            trash,
+            sort,
+            order,
+            cursor: cursor.as_ref(),
+            fetch: fetch_limit,
+            category,
+        },
+    )
+    .await?;
+    let has_more = files.len() > page_size as usize;
+    files.truncate(page_size as usize);
+    let next_page_token = if has_more {
+        files.last().map(|file| {
+            let value = match sort {
+                NodeSortKey::CreatedAt => serde_json::json!(file.created_at),
+                NodeSortKey::UpdatedAt => serde_json::json!(file.updated_at),
+                NodeSortKey::Name => serde_json::json!(file.name),
+                NodeSortKey::Size => serde_json::json!(file.size_bytes.unwrap_or(0)),
+            };
+            SortedCursor {
+                key: value,
+                id: file.id.clone(),
+            }
+            .encode()
+        })
+    } else {
+        None
+    };
+    let mut items: Vec<ListItem> = files
+        .into_iter()
+        .map(|file| ListItem::File(Box::new(file)))
+        .collect();
+    enrich_list_items(db, actor, &mut items, trash).await?;
+    Ok(Page {
+        items,
+        next_page_token,
+    })
 }
 
 /// Unified cursor listing of one folder's children (FR-F8): subfolders

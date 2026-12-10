@@ -98,16 +98,17 @@ pub fn apply_theme_to_document(theme: Theme) {
             && let Some(element) = document.document_element()
         {
             let resolved = match theme {
-                Theme::System => web_sys::window()
-                    .and_then(|window| {
-                        window
-                            .match_media("(prefers-color-scheme: dark)")
-                            .ok()
-                            .flatten()
-                    })
-                    .is_some_and(|media| media.matches())
-                    .then_some("dark")
-                    .unwrap_or("light"),
+                Theme::System => {
+                    let prefers_dark = web_sys::window()
+                        .and_then(|window| {
+                            window
+                                .match_media("(prefers-color-scheme: dark)")
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some_and(|media| media.matches());
+                    if prefers_dark { "dark" } else { "light" }
+                }
                 _ => theme.as_str(),
             };
             let _ = element.set_attribute("data-theme", resolved);

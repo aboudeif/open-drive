@@ -1,31 +1,47 @@
-//! Music page: track list + player (doc 02 FR-D5).
-//!
-//! Fetches the audio-filtered list with cursor pagination, then hands
-//! the tracks to [`crate::components::music_player::MusicPlayer`].
+//! Music page (`music.png`): track library across folders + upload +
+//! persistent queue playback & Now Playing card.
 
 use leptos::prelude::*;
+use leptos_router::hooks::use_location;
 use wasm_bindgen_futures::spawn_local;
+use web_sys::HtmlInputElement;
 
-use crate::api::{ApiError, FileItem, list_files};
+use crate::api::{ApiError, FileItem, list_files_all};
+use crate::components::icons::Icon;
 use crate::components::music_player::MusicPlayer;
+use crate::components::nav::use_storage_refresh;
+use crate::components::upload_zone::{enqueue_files_to_store, use_uploads};
 use crate::i18n::tr;
 
 /// Music view.
 #[component]
 pub fn MusicPage() -> impl IntoView {
+    let location = use_location();
+    let upload_store = use_uploads();
+    let storage_refresh = use_storage_refresh();
+
     let tracks: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
     let next_token: RwSignal<Option<String>> = RwSignal::new(None);
     let loading: RwSignal<bool> = RwSignal::new(false);
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
+    let upload_input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
 
-    // `Callback` (Copy, `Send + Sync`) so the `Show` children closure
-    // that owns the load-more button stays `Fn`: the handler owns a
-    // `Copy` handle, not the loader itself.
+    let initial_selected = Signal::derive(move || {
+        location
+            .search
+            .get()
+            .trim_start_matches('?')
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("select="))
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    });
+
     let load_page: Callback<(Option<String>, bool)> =
         Callback::new(move |(token, reset): (Option<String>, bool)| {
             loading.set(true);
             spawn_local(async move {
-                match list_files(None, Some("audio"), false, token.as_deref(), None, None).await {
+                match list_files_all(Some("audio"), token.as_deref(), Some("updated_at"), Some("desc")).await {
                     Ok(list) => {
                         error.set(None);
                         next_token.set(list.next_page_token);
@@ -42,6 +58,35 @@ pub fn MusicPage() -> impl IntoView {
         });
     load_page.run((None, true));
 
+    let reload: Callback<()> = Callback::new(move |_| {
+        load_page.run((None, true));
+        if let Some(refresh) = storage_refresh {
+            refresh.0.update(|n| *n += 1);
+        }
+    });
+
+    let on_upload_pick = move |ev: leptos::ev::Event| {
+        let input = leptos::prelude::event_target::<HtmlInputElement>(&ev);
+        if let Some(list) = input.files() {
+            let mut files = Vec::new();
+            for i in 0..list.length() {
+                if let Some(file) = list.get(i) {
+                    files.push(file);
+                }
+            }
+            if !files.is_empty() {
+                enqueue_files_to_store(upload_store, files, None, reload);
+            }
+        }
+        input.set_value("");
+    };
+
+    let trigger_upload = move |_| {
+        if let Some(input) = upload_input_ref.get() {
+            input.click();
+        }
+    };
+
     let load_more = move |_| {
         if let Some(token) = next_token.get() {
             load_page.run((Some(token), false));
@@ -50,21 +95,52 @@ pub fn MusicPage() -> impl IntoView {
 
     view! {
         <section class="music-page" data-testid="music-page">
-            <h1>{move || tr("music.title")}</h1>
-            <p class="page-subtitle">{move || tr("music.subtitle")}</p>
-            <Show when=move || loading.get() fallback=|| view! { <></> }>
-                <p>{move || tr("common.loading")}</p>
+            <div class="page-header-row">
+                <div class="page-header-title">
+                    <span class="page-title-icon" aria-hidden="true">
+                        <Icon kind="audio" />
+                    </span>
+                    <div>
+                        <h1>{move || tr("music.title")}</h1>
+                        <p class="page-subtitle">{move || tr("music.subtitle")}</p>
+                    </div>
+                </div>
+                <div class="page-header-actions">
+                    <button type="button" class="btn" on:click=trigger_upload>
+                        <Icon kind="upload" />
+                        <span>{move || tr("music.upload")}</span>
+                    </button>
+                    <button type="button" class="btn btn-primary" on:click=trigger_upload>
+                        <Icon kind="plus" />
+                        <span>{move || tr("files.add")}</span>
+                    </button>
+                    <input
+                        node_ref=upload_input_ref
+                        type="file"
+                        accept="audio/*"
+                        multiple
+                        class="visually-hidden"
+                        data-testid="file-input"
+                        on:change=on_upload_pick
+                    />
+                </div>
+            </div>
+
+            <Show when=move || loading.get() && tracks.get().is_empty() fallback=|| view! { <></> }>
+                <p class="hint">{move || tr("common.loading")}</p>
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">
                     {move || error.get().map(|err| err.message()).unwrap_or_default()}
                 </p>
             </Show>
-            <MusicPlayer tracks=tracks />
+            <MusicPlayer tracks=tracks initial_selected=initial_selected on_reload=reload />
             <Show when=move || next_token.get().is_some() fallback=|| view! { <></> }>
-                <button type="button" class="btn" data-testid="load-more" on:click=load_more>
-                    {move || tr("files.load_more")}
-                </button>
+                <div class="load-more-wrap">
+                    <button type="button" class="btn" data-testid="load-more" on:click=load_more>
+                        {move || tr("files.load_more")}
+                    </button>
+                </div>
             </Show>
         </section>
     }
