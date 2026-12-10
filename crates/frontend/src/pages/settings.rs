@@ -33,7 +33,7 @@ pub fn SettingsPage() -> AnyView {
     let theme = use_theme();
     let session = use_session();
 
-    let active_tab: RwSignal<&'static str> = RwSignal::new("all");
+    let active_tab: RwSignal<&'static str> = RwSignal::new("compression");
     let preset: RwSignal<String> = RwSignal::new(COMPRESSION_PRESET_DEFAULT.to_string());
     let jpeg_quality: RwSignal<u8> = RwSignal::new(JPEG_QUALITY_DEFAULT);
     let png_level: RwSignal<u8> = RwSignal::new(PNG_LEVEL_DEFAULT);
@@ -526,19 +526,6 @@ pub fn SettingsPage() -> AnyView {
                                     </For>
                                 </select>
                             </label>
-                            <div class="locale-switcher" role="group" aria-label=move || tr("settings.language")>
-                                <For each=move || available_locales().to_vec() key=|item| item.code() let:choice>
-                                    <button
-                                        type="button"
-                                        class:locale-active=move || locale.get() == choice
-                                        aria-pressed=move || (locale.get() == choice).to_string()
-                                        on:click=move |_| {
-                                            set_locale(locale, choice);
-                                            persist_preferences(Some(choice), None);
-                                        }
-                                    >{move || tr(&choice.label_key())}</button>
-                                </For>
-                            </div>
                         </article>
 
                         <article class="settings-card">
@@ -560,6 +547,9 @@ pub fn SettingsPage() -> AnyView {
                                         persist_preferences(None, Some(Theme::Light));
                                     }
                                 >
+                                    <Show when=move || theme.get() == Theme::Light fallback=|| view! { <></> }>
+                                        <span class="appearance-check" aria-hidden="true"><Icon kind="check" /></span>
+                                    </Show>
                                     <Icon kind="sun" />
                                     <span>{move || tr("settings.theme_light")}</span>
                                 </button>
@@ -573,6 +563,9 @@ pub fn SettingsPage() -> AnyView {
                                         persist_preferences(None, Some(Theme::Dark));
                                     }
                                 >
+                                    <Show when=move || theme.get() == Theme::Dark fallback=|| view! { <></> }>
+                                        <span class="appearance-check" aria-hidden="true"><Icon kind="check" /></span>
+                                    </Show>
                                     <Icon kind="moon" />
                                     <span>{move || tr("settings.theme_dark")}</span>
                                 </button>
@@ -586,6 +579,9 @@ pub fn SettingsPage() -> AnyView {
                                         persist_preferences(None, Some(Theme::System));
                                     }
                                 >
+                                    <Show when=move || theme.get() == Theme::System fallback=|| view! { <></> }>
+                                        <span class="appearance-check" aria-hidden="true"><Icon kind="check" /></span>
+                                    </Show>
                                     <Icon kind="monitor" />
                                     <span>{move || tr("settings.theme_system")}</span>
                                 </button>

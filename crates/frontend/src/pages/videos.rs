@@ -25,6 +25,7 @@ pub fn VideosPage() -> impl IntoView {
     let loading: RwSignal<bool> = RwSignal::new(false);
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let upload_input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
+    let add_menu_open: RwSignal<bool> = RwSignal::new(false);
 
     let initial_selected = Signal::derive(move || {
         location
@@ -88,11 +89,12 @@ pub fn VideosPage() -> impl IntoView {
         input.set_value("");
     };
 
-    let trigger_upload = move |_| {
+    let trigger_upload = Callback::new(move |_| {
+        add_menu_open.set(false);
         if let Some(input) = upload_input_ref.get() {
             input.click();
         }
-    };
+    });
 
     let load_more = move |_| {
         if let Some(token) = next_token.get() {
@@ -101,7 +103,7 @@ pub fn VideosPage() -> impl IntoView {
     };
 
     view! {
-        <section class="videos-page" data-testid="videos-page">
+        <section class="videos-page" data-testid="videos-page" on:click=move |_| add_menu_open.set(false)>
             <div class="page-header-row">
                 <div class="page-header-title">
                     <span class="page-title-icon" aria-hidden="true">
@@ -112,15 +114,37 @@ pub fn VideosPage() -> impl IntoView {
                         <p class="page-subtitle">{move || tr("video.subtitle")}</p>
                     </div>
                 </div>
-                <div class="page-header-actions">
-                    <button type="button" class="btn" on:click=trigger_upload>
+                <div class="page-header-actions" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
+                    <button type="button" class="btn" on:click=move |_| trigger_upload.run(())>
                         <Icon kind="upload" />
                         <span>{move || tr("video.upload")}</span>
                     </button>
-                    <button type="button" class="btn btn-primary" on:click=trigger_upload>
-                        <Icon kind="plus" />
-                        <span>{move || tr("files.add")}</span>
-                    </button>
+                    <div class="add-dropdown-wrap">
+                        <button
+                            type="button"
+                            class="btn btn-primary"
+                            data-testid="add-menu-toggle"
+                            aria-haspopup="true"
+                            aria-expanded=move || add_menu_open.get().to_string()
+                            on:click=move |_| add_menu_open.update(|o| *o = !*o)
+                        >
+                            <Icon kind="plus" />
+                            <span>{move || tr("files.add")}</span>
+                            <Icon kind="chevron-down" />
+                        </button>
+                        <Show when=move || add_menu_open.get() fallback=|| view! { <></> }>
+                            <div class="dropdown-menu" role="menu">
+                                <button
+                                    type="button"
+                                    role="menuitem"
+                                    on:click=move |_| trigger_upload.run(())
+                                >
+                                    <Icon kind="upload" />
+                                    <span>{move || tr("video.upload")}</span>
+                                </button>
+                            </div>
+                        </Show>
+                    </div>
                     <input
                         node_ref=upload_input_ref
                         type="file"

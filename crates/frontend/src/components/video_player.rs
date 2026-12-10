@@ -484,22 +484,6 @@ fn VideoCard(
                     })
                 />
             </label>
-            <div class="tile-top-right">
-                <NodeContextMenu
-                    item=ctx_item
-                    trash=false
-                    open_context_id=open_context_id
-                    on_open=on_open
-                    on_rename=on_rename
-                    on_move=on_move
-                    on_delete=on_delete
-                    on_versions=on_versions
-                    on_share=on_share
-                    on_comments=on_comments
-                    on_details=on_details
-                    on_reload=on_reload
-                />
-            </div>
             <button
                 type="button"
                 class="video-card-preview"
@@ -520,6 +504,20 @@ fn VideoCard(
                 <div class="tile-name-row">
                     <span class="type-badge type-video" aria-hidden="true"><Icon kind="video" /></span>
                     <strong dir="auto">{title}</strong>
+                    <NodeContextMenu
+                        item=ctx_item
+                        trash=false
+                        open_context_id=open_context_id
+                        on_open=on_open
+                        on_rename=on_rename
+                        on_move=on_move
+                        on_delete=on_delete
+                        on_versions=on_versions
+                        on_share=on_share
+                        on_comments=on_comments
+                        on_details=on_details
+                        on_reload=on_reload
+                    />
                 </div>
                 <span>{size} " · " {date}</span>
             </div>

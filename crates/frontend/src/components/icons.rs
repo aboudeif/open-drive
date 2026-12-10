@@ -158,6 +158,10 @@ fn icon_paths(kind: &str) -> (&'static str, bool) {
             false,
         ),
         "plus" => ("M12 5v14M5 12h14", false),
+        "logout" => (
+            "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9",
+            false,
+        ),
         "folder-plus" => (
             "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7zM12 11v6M9 14h6",
             false,

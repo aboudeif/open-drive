@@ -272,6 +272,41 @@ pub fn set_locale(locale_signal: RwSignal<Locale>, locale: Locale) {
     }
 }
 
+/// The locale for plain (non-component) helpers such as the date
+/// formatters in `format.rs`, which cannot take a locale signal: the
+/// locale from context when one is provided (reads untracked, so the
+/// helper itself never subscribes), else the persisted/default locale.
+/// Host unit tests have no context and always get the default.
+pub fn locale_now() -> Locale {
+    // Host builds (unit tests) have no Leptos context and no browser
+    // storage: always the default. On wasm the context read covers
+    // in-render calls and the persisted value covers everything else
+    // (the app writes localStorage on every locale switch).
+    #[cfg(target_arch = "wasm32")]
+    {
+        use_context::<RwSignal<Locale>>()
+            .map(|signal| signal.get_untracked())
+            .unwrap_or_else(stored_locale)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Locale::default()
+    }
+}
+
+/// Translate `key` with the locale from [`locale_now`]. For plain
+/// helpers only; components use [`tr`] so the text re-renders on a
+/// locale switch.
+pub fn tr_now(key: &str) -> String {
+    t(key, locale_now())
+}
+
+/// Translate `key` with `{name}` params and the locale from
+/// [`locale_now`]. For plain helpers only; components use [`tr_params`].
+pub fn tr_params_now(key: &str, params: &[(&str, &str)]) -> String {
+    t_params(key, locale_now(), params)
+}
+
 /// Translate `key` with the current locale from context. Call inside a
 /// `view!` closure (`move || tr("…")`) so the text re-renders when the
 /// locale changes; a bare call outside a reactive closure reads once.

@@ -505,6 +505,51 @@ pub fn BulkDeleteDialog(
     }
 }
 
+/// Friendly media type label for the inspector ("WEBP Image",
+/// "MP4 Video") instead of the raw MIME type ("image/webp"). The
+/// format token comes from the file data — the extension when the name
+/// has one, else the MIME subtype — and the surrounding words from the
+/// `inspector.type_*` locale keys.
+pub fn friendly_type_label(file: &FileItem) -> String {
+    if file.is_folder() {
+        return tr("files.folder_kind");
+    }
+    let mime = file.mime();
+    if mime.is_empty() {
+        return tr("files.unknown_type");
+    }
+    let format = file_format_token(file, &mime);
+    let key = if file.is_image() {
+        "inspector.type_image"
+    } else if file.is_video() {
+        "inspector.type_video"
+    } else if file.is_audio() {
+        "inspector.type_audio"
+    } else {
+        "inspector.type_document"
+    };
+    tr_params(key, &[("format", &format)])
+}
+
+/// Uppercase format token for [`friendly_type_label`]: the file
+/// extension when present, else the MIME subtype before any `+` suffix
+/// (e.g. `svg+xml` → `SVG`).
+fn file_format_token(file: &FileItem, mime: &str) -> String {
+    if let Some((_, ext)) = file.name.rsplit_once('.')
+        && !ext.is_empty()
+        && !ext.contains('/')
+    {
+        return ext.to_ascii_uppercase();
+    }
+    mime.split('/')
+        .nth(1)
+        .unwrap_or_default()
+        .split('+')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase()
+}
+
 /// Reusable Details + Activity + Comments inspector for any node (used
 /// by the Details modal and the right-hand preview panels).
 #[component]
@@ -528,16 +573,7 @@ pub fn NodeInspectorTabs(file: FileItem) -> impl IntoView {
         });
     }
 
-    let type_label = if file.is_folder() {
-        tr("files.folder_kind")
-    } else {
-        let mime = file.mime();
-        if mime.is_empty() {
-            tr("files.unknown_type")
-        } else {
-            mime
-        }
-    };
+    let type_label = friendly_type_label(&file);
     let size_label = format_size(file.size_bytes);
     let modified_label = format_datetime_ms(file.updated_at);
     let created_label = format_datetime_ms(file.created_at);
@@ -602,20 +638,20 @@ pub fn NodeInspectorTabs(file: FileItem) -> impl IntoView {
                     <dt>{move || tr("files.modified")}</dt>
                     <dd>{modified_label.clone()}</dd>
                 </div>
-                <div>
-                    <dt>{move || tr("files.size")}</dt>
-                    <dd>{size_label.clone()}</dd>
-                </div>
-                <div>
-                    <dt>{move || tr("inspector.created")}</dt>
-                    <dd>{created_label.clone()}</dd>
-                </div>
                 {dimensions.clone().map(|dim| view! {
                     <div>
                         <dt>{move || tr("inspector.dimensions")}</dt>
                         <dd>{dim}</dd>
                     </div>
                 })}
+                <div>
+                    <dt>{move || tr("inspector.created")}</dt>
+                    <dd>{created_label.clone()}</dd>
+                </div>
+                <div>
+                    <dt>{move || tr("files.size")}</dt>
+                    <dd>{size_label.clone()}</dd>
+                </div>
                 {duration.clone().map(|dur| view! {
                     <div>
                         <dt>{move || tr("video.duration")}</dt>

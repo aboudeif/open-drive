@@ -18,7 +18,11 @@ use crate::components::dialogs::{
 };
 use crate::components::file_browser::NodeContextMenu;
 use crate::components::icons::Icon;
-use crate::constants::THUMBNAIL_GRID_PX;
+use crate::constants::{
+    PREV_TRACK_RESTART_THRESHOLD_SECS, THUMBNAIL_GRID_PX, VOLUME_MUTE_EPSILON,
+    VOLUME_UNMUTE_RESTORE, WAVEFORM_BAR_COUNT, WAVEFORM_BAR_HEIGHT_OFFSET,
+    WAVEFORM_BAR_HEIGHT_RANGE_PCT, WAVEFORM_BAR_HEIGHT_STEP, WAVEFORM_BAR_MIN_HEIGHT_PCT,
+};
 use crate::format::{format_duration, format_size};
 use crate::i18n::tr;
 
@@ -123,7 +127,7 @@ impl AudioPlayer {
     pub fn set_volume(&self, vol: f64) {
         let clamped = vol.clamp(0.0, 1.0);
         self.volume.set(clamped);
-        let is_muted = clamped <= 0.001;
+        let is_muted = clamped <= VOLUME_MUTE_EPSILON;
         self.muted.set(is_muted);
         if let Some(el) = self.audio_ref.get_untracked() {
             let media: &web_sys::HtmlMediaElement = el.as_ref();
@@ -138,9 +142,9 @@ impl AudioPlayer {
         if let Some(el) = self.audio_ref.get_untracked() {
             let media: &web_sys::HtmlMediaElement = el.as_ref();
             media.set_muted(next_muted);
-            if !next_muted && self.volume.get_untracked() <= 0.001 {
-                self.volume.set(0.75);
-                media.set_volume(0.75);
+            if !next_muted && self.volume.get_untracked() <= VOLUME_MUTE_EPSILON {
+                self.volume.set(VOLUME_UNMUTE_RESTORE);
+                media.set_volume(VOLUME_UNMUTE_RESTORE);
             }
         }
     }
@@ -173,7 +177,7 @@ impl AudioPlayer {
     pub fn prev_track(&self) {
         if let Some(el) = self.audio_ref.get_untracked() {
             let media: &web_sys::HtmlMediaElement = el.as_ref();
-            if media.current_time() > 3.0 {
+            if media.current_time() > PREV_TRACK_RESTART_THRESHOLD_SECS {
                 media.set_current_time(0.0);
                 self.current_time.set(0.0);
                 return;
@@ -504,22 +508,6 @@ pub fn MusicPlayer(
                                                     })
                                                 />
                                             </label>
-                                            <div class="tile-top-right">
-                                                <NodeContextMenu
-                                                    item=ctx_item
-                                                    trash=false
-                                                    open_context_id=open_context_id
-                                                    on_open=open_cb
-                                                    on_rename=rename_cb
-                                                    on_move=move_cb
-                                                    on_delete=delete_cb
-                                                    on_versions=versions_cb
-                                                    on_share=share_cb
-                                                    on_comments=comments_cb
-                                                    on_details=details_cb
-                                                    on_reload=reload_cb
-                                                />
-                                            </div>
                                             <button
                                                 type="button"
                                                 class="music-card-cover"
@@ -533,7 +521,23 @@ pub fn MusicPlayer(
                                                 <span class="tile-play"><Icon kind="play" /></span>
                                             </button>
                                             <div class="music-card-meta">
-                                                <strong dir="auto">{title}</strong>
+                                                <div class="tile-name-row">
+                                                    <strong dir="auto">{title}</strong>
+                                                    <NodeContextMenu
+                                                        item=ctx_item
+                                                        trash=false
+                                                        open_context_id=open_context_id
+                                                        on_open=open_cb
+                                                        on_rename=rename_cb
+                                                        on_move=move_cb
+                                                        on_delete=delete_cb
+                                                        on_versions=versions_cb
+                                                        on_share=share_cb
+                                                        on_comments=comments_cb
+                                                        on_details=details_cb
+                                                        on_reload=reload_cb
+                                                    />
+                                                </div>
                                                 <span dir="auto">{artist} {if dur.is_empty() { String::new() } else { format!(" · {dur}") }}</span>
                                             </div>
                                         </article>
@@ -547,7 +551,40 @@ pub fn MusicPlayer(
                         <table class="track-list">
                             <thead>
                                 <tr>
-                                    <th>{move || tr("music.title_col")}</th>
+                                    <th>
+                                        <div class="row-name-cell">
+                                            <label class="row-select-control">
+                                                <span class="visually-hidden">{move || tr("files.select_all")}</span>
+                                                <input
+                                                    type="checkbox"
+                                                    aria-label=move || tr("files.select_all")
+                                                    data-testid="track-select-all"
+                                                    prop:checked=move || {
+                                                        let tracks = display_tracks.get();
+                                                        !tracks.is_empty()
+                                                            && tracks.iter().all(|t| selected_ids.get().contains(&t.id))
+                                                    }
+                                                    on:change=move |_| {
+                                                        let tracks = display_tracks.get();
+                                                        let all_selected = !tracks.is_empty()
+                                                            && tracks.iter().all(|t| selected_ids.get().contains(&t.id));
+                                                        selected_ids.update(|ids| {
+                                                            if all_selected {
+                                                                for track in &tracks {
+                                                                    ids.remove(&track.id);
+                                                                }
+                                                            } else {
+                                                                for track in &tracks {
+                                                                    ids.insert(track.id.clone());
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                />
+                                            </label>
+                                            <span>{move || tr("music.title_col")}</span>
+                                        </div>
+                                    </th>
                                     <th>{move || tr("music.artist")}</th>
                                     <th>{move || tr("music.album")}</th>
                                     <th>{move || tr("music.duration")}</th>
@@ -689,9 +726,12 @@ pub fn MusicPlayer(
 
                             <div class="music-seek-wrap">
                                 <div class="music-progress-bars" aria-hidden="true">
-                                    {(0..36usize).map(|idx| {
+                                    {(0..WAVEFORM_BAR_COUNT).map(|idx| {
                                         let track_id_bar = track_id_wave.clone();
-                                        let height_pct = 28 + ((idx * 37 + 19) % 72);
+                                        let height_pct = WAVEFORM_BAR_MIN_HEIGHT_PCT
+                                            + ((idx * WAVEFORM_BAR_HEIGHT_STEP
+                                                + WAVEFORM_BAR_HEIGHT_OFFSET)
+                                                % WAVEFORM_BAR_HEIGHT_RANGE_PCT);
                                         let active_bar = move || {
                                             if player.current.get().as_ref().map(|c| c.id.as_str()) != Some(track_id_bar.as_str()) {
                                                 return false;
@@ -702,7 +742,7 @@ pub fn MusicPlayer(
                                                 return false;
                                             }
                                             let ratio = (player.current_time.get() / total).clamp(0.0, 1.0);
-                                            ((idx as f64) / 36.0) <= ratio
+                                            ((idx as f64) / WAVEFORM_BAR_COUNT as f64) <= ratio
                                         };
                                         view! {
                                             <span
@@ -837,7 +877,7 @@ pub fn MusicPlayer(
                                     aria-label=move || tr(if player.muted.get() { "music.unmute" } else { "music.mute" })
                                     on:click=move |_| player.toggle_mute()
                                 >
-                                    {move || if player.muted.get() || player.volume.get() <= 0.001 {
+                                    {move || if player.muted.get() || player.volume.get() <= VOLUME_MUTE_EPSILON {
                                         view! { <Icon kind="volume-mute" /> }.into_any()
                                     } else {
                                         view! { <Icon kind="volume" /> }.into_any()

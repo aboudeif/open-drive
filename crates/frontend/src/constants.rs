@@ -233,3 +233,35 @@ pub const SHARE_ROLE_DEFAULT: &str = "viewer";
 /// Whether to strip metadata on re-encode by default (MIRROR of core
 /// `STRIP_METADATA_DEFAULT`, doc 02 FR-C2).
 pub const STRIP_METADATA_DEFAULT: bool = true;
+
+/// Volume below which a track counts as muted (the HTML media element
+/// never reports exactly `0.0` while fading, so the player treats
+/// anything at or below this epsilon as silent).
+pub const VOLUME_MUTE_EPSILON: f64 = 0.001;
+
+/// Volume restored when unmuting a track that was muted at (near-)zero
+/// volume, so unmute is always audible.
+pub const VOLUME_UNMUTE_RESTORE: f64 = 0.75;
+
+/// Previous-track threshold in seconds: pressing Previous while more
+/// than this far into a track restarts it instead of going back.
+pub const PREV_TRACK_RESTART_THRESHOLD_SECS: f64 = 3.0;
+
+/// Number of bars in the Now Playing waveform (purely decorative
+/// pseudo-random heights, not audio data).
+pub const WAVEFORM_BAR_COUNT: usize = 36;
+
+/// Minimum waveform bar height in percent of the waveform row.
+pub const WAVEFORM_BAR_MIN_HEIGHT_PCT: usize = 28;
+
+/// Step in the pseudo-random waveform height sequence: bar `i` gets
+/// height `MIN + ((i * STEP + OFFSET) % RANGE)`.
+pub const WAVEFORM_BAR_HEIGHT_STEP: usize = 37;
+
+/// Offset in the pseudo-random waveform height sequence (see
+/// [`WAVEFORM_BAR_HEIGHT_STEP`]).
+pub const WAVEFORM_BAR_HEIGHT_OFFSET: usize = 19;
+
+/// Range in percent of the pseudo-random waveform height sequence:
+/// bar heights span `MIN .. MIN + RANGE` percent.
+pub const WAVEFORM_BAR_HEIGHT_RANGE_PCT: usize = 72;

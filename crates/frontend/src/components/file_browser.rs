@@ -27,7 +27,9 @@ use crate::components::nav::use_storage_refresh;
 use crate::components::search::use_current_folder;
 use crate::components::upload_zone::{UploadZone, enqueue_files_to_store, use_uploads};
 use crate::constants::THUMBNAIL_GRID_PX;
-use crate::format::{format_datetime_ms, format_duration, format_short_date_ms, format_size};
+use crate::format::{
+    format_datetime_ms, format_duration, format_item_count, format_short_date_ms, format_size,
+};
 use crate::i18n::{tr, tr_params};
 
 #[derive(Clone, Copy)]
@@ -607,7 +609,7 @@ pub fn FileBrowser(
                                     tr_params(
                                         "folder.summary",
                                         &[
-                                            ("count", &folder.child_count.to_string()),
+                                            ("items", &format_item_count(folder.child_count)),
                                             ("size", &format_size(folder.size_bytes)),
                                             ("modified", &format_datetime_ms(folder.updated_at)),
                                         ],
@@ -708,9 +710,14 @@ pub fn FileBrowser(
             <Show when=move || !folder_missing.get() fallback=|| view! { <></> }>
                 {move || view! {
                 <>
-                // Toolbar: filter pills + sort + grid/list toggle
+                // Toolbar: filter pills + grid/list toggle + sort
+                // (toggle first, then sort — matches the mockups and the
+                // Images/Music/Videos pages).
                 <Show when=move || !trash && !gallery fallback=|| view! { <></> }>
                     <div class="file-toolbar" role="toolbar" aria-label=move || tr("files.actions")>
+                        // Filter chips live at Files root only: inside a
+                        // folder the mockup shows no chip row.
+                        <Show when=move || parent_id.get().is_none() fallback=|| view! { <></> }>
                         <div class="filter-chips">
                             <button type="button" class:chip-active=move || filter.get() == "all" on:click=move |_| filter.set("all".to_string())>
                                 {move || tr("files.filter_all")}
@@ -738,7 +745,12 @@ pub fn FileBrowser(
                                 <span>{move || tr("files.filter_documents")}</span>
                             </button>
                         </div>
+                        </Show>
                         <div class="toolbar-controls">
+                            <div class="view-toggle">
+                                <button type="button" class:chip-active=move || !view_list.get() aria-label=move || tr("files.grid_view") on:click=move |_| { view_list.set(false); persist_list_view(false); }><Icon kind="grid" /></button>
+                                <button type="button" class:chip-active=move || view_list.get() aria-label=move || tr("files.list_view") on:click=move |_| { view_list.set(true); persist_list_view(true); }><Icon kind="list" /></button>
+                            </div>
                             <label class="toolbar-sort">
                                 <span class="visually-hidden">{move || tr("files.sort_modified")}</span>
                                 <select
@@ -765,10 +777,6 @@ pub fn FileBrowser(
                             >
                                 {move || if sort_asc.get() { "↑" } else { "↓" }}
                             </button>
-                            <div class="view-toggle">
-                                <button type="button" class:chip-active=move || !view_list.get() aria-label=move || tr("files.grid_view") on:click=move |_| { view_list.set(false); persist_list_view(false); }><Icon kind="grid" /></button>
-                                <button type="button" class:chip-active=move || view_list.get() aria-label=move || tr("files.list_view") on:click=move |_| { view_list.set(true); persist_list_view(true); }><Icon kind="list" /></button>
-                            </div>
                         </div>
                     </div>
                 </Show>
@@ -811,18 +819,12 @@ pub fn FileBrowser(
                         >
                             {move || tr("files.create")}
                         </button>
-                        <button
-                            type="button"
-                            class="btn"
-                            on:click=move |_| show_new_folder.set(false)
-                        >
-                            {move || tr("common.cancel")}
-                        </button>
                     </div>
                 </Show>
 
-                // Section count header
-                <Show when=move || !display_items.get().is_empty() fallback=|| view! { <></> }>
+                // Section count header (Files root only: inside a folder
+                // the mockup shows no "Files (n)" heading).
+                <Show when=move || !display_items.get().is_empty() && parent_id.get().is_none() fallback=|| view! { <></> }>
                     <div class="section-count-bar">
                         <h2>
                             {move || tr(title_key)}
@@ -1630,23 +1632,6 @@ fn FileTile(
                 />
             </label>
 
-            <div class="tile-top-right">
-                <NodeContextMenu
-                    item=context_item
-                    trash=trash
-                    open_context_id=open_context_id
-                    on_open=on_open
-                    on_rename=on_rename
-                    on_move=on_move
-                    on_delete=on_delete
-                    on_versions=on_versions
-                    on_share=on_share
-                    on_comments=on_comments
-                    on_details=on_details
-                    on_reload=on_reload
-                />
-            </div>
-
             {preview}
 
             <div class="tile-meta">
@@ -1673,6 +1658,20 @@ fn FileTile(
                             on:click=move |_| open_click.run(())
                         >{name_for_folder.clone()}</button>
                     </Show>
+                    <NodeContextMenu
+                        item=context_item
+                        trash=trash
+                        open_context_id=open_context_id
+                        on_open=on_open
+                        on_rename=on_rename
+                        on_move=on_move
+                        on_delete=on_delete
+                        on_versions=on_versions
+                        on_share=on_share
+                        on_comments=on_comments
+                        on_details=on_details
+                        on_reload=on_reload
+                    />
                 </div>
                 <span class="tile-sub">{size_text} " · " {updated_at}</span>
                 <Show when=move || mime_mismatch fallback=|| view! { <></> }>

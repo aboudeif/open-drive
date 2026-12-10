@@ -2,12 +2,19 @@
 //!
 //! These format *data* (bytes, seconds), not user-facing copy: the unit
 //! symbols (`KB`, `MB`, `GB`) are standard SI/binary symbols, and the
-//! numbers come from the server. No locale strings live here.
+//! numbers come from the server. Date labels are the exception: month
+//! names, the AM/PM markers and the date/time word order come from the
+//! locale files (`format.month_*`, `format.am`/`format.pm`,
+//! `format.short_date`/`format.datetime`) through [`tr_now`], so the
+//! same timestamp renders "Dec 09, 2026" in English and its own order
+//! and month names in every other locale. No locale strings live here
+//! as literals.
 
 use crate::constants::{
     BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB, MILLIS_PER_DAY, MILLIS_PER_HOUR,
     MILLIS_PER_MINUTE, MILLIS_PER_SECOND, SECONDS_PER_MINUTE,
 };
+use crate::i18n::{tr_now, tr_params_now};
 
 /// Human-readable byte size, e.g. `512 B`, `1.5 KB`, `3.8 MB`, `2.0 GB`.
 /// One decimal place for KB and above; whole bytes below one kibibyte.
@@ -116,10 +123,33 @@ pub fn format_timestamp_ms(ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// Short month names (UTC) for compact metadata labels like `Dec 09, 2026`.
-const SHORT_MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+/// Short month names live in the locale files (`format.month_jan` ..
+/// `format.month_dec`, one key per month in every locale), never in a
+/// hardcoded English list: the same date renders "Dec" in English and
+/// "ديسمبر" in Arabic.
+const MONTH_KEYS: [&str; 12] = [
+    "format.month_jan",
+    "format.month_feb",
+    "format.month_mar",
+    "format.month_apr",
+    "format.month_may",
+    "format.month_jun",
+    "format.month_jul",
+    "format.month_aug",
+    "format.month_sep",
+    "format.month_oct",
+    "format.month_nov",
+    "format.month_dec",
 ];
+
+/// Localised short month name for a 1-based month number.
+fn short_month(month: i64) -> String {
+    let key = MONTH_KEYS
+        .get((month - 1).clamp(0, 11) as usize)
+        .copied()
+        .unwrap_or("format.month_jan");
+    tr_now(key)
+}
 
 fn civil_components_ms(ms: i64) -> (i64, i64, i64, i64, i64) {
     let days = ms.div_euclid(MILLIS_PER_DAY);
@@ -146,24 +176,50 @@ fn civil_components_ms(ms: i64) -> (i64, i64, i64, i64, i64) {
     (year, month, day, hour, minute)
 }
 
-/// Compact human-readable UTC date, e.g. `Dec 09, 2026`.
+/// Compact human-readable UTC date, e.g. `Dec 09, 2026` in English.
+/// Word order and separators come from the `format.short_date` locale
+/// template, so other locales render their own order.
 pub fn format_short_date_ms(ms: i64) -> String {
     let (year, month, day, _, _) = civil_components_ms(ms);
-    let m = SHORT_MONTHS
-        .get((month - 1).clamp(0, 11) as usize)
-        .copied()
-        .unwrap_or("Jan");
-    format!("{m} {day:02}, {year:04}")
+    tr_params_now(
+        "format.short_date",
+        &[
+            ("month", &short_month(month)),
+            ("day", &format!("{day:02}")),
+            ("year", &format!("{year:04}")),
+        ],
+    )
 }
 
-/// Human-readable UTC date & time, e.g. `Dec 09, 2026, 11:35`.
+/// Human-readable UTC date & 12-hour time, e.g. `Dec 09, 2026 at 11:35 AM`.
+/// Word order, the "at" connector and the AM/PM markers come from the
+/// `format.datetime` / `format.am` / `format.pm` locale keys.
 pub fn format_datetime_ms(ms: i64) -> String {
     let (year, month, day, hour, minute) = civil_components_ms(ms);
-    let m = SHORT_MONTHS
-        .get((month - 1).clamp(0, 11) as usize)
-        .copied()
-        .unwrap_or("Jan");
-    format!("{m} {day:02}, {year:04}, {hour:02}:{minute:02}")
+    let meridiem_key = if hour < 12 { "format.am" } else { "format.pm" };
+    let hour_12 = hour % 12;
+    let hour_12 = if hour_12 == 0 { 12 } else { hour_12 };
+    tr_params_now(
+        "format.datetime",
+        &[
+            ("month", &short_month(month)),
+            ("day", &format!("{day:02}")),
+            ("year", &format!("{year:04}")),
+            ("hour", &hour_12.to_string()),
+            ("minute", &format!("{minute:02}")),
+            ("meridiem", &tr_now(meridiem_key)),
+        ],
+    )
+}
+
+/// Folder item count with proper singular/plural, e.g. `1 file` /
+/// `5 files` (locale keys `folder.items_one` / `folder.items_other`).
+pub fn format_item_count(count: u64) -> String {
+    if count == 1 {
+        tr_now("folder.items_one")
+    } else {
+        tr_params_now("folder.items_other", &[("count", &count.to_string())])
+    }
 }
 
 /// A `YYYY-MM-DD` date as epoch milliseconds at 00:00 UTC, or `None`
@@ -271,5 +327,44 @@ mod tests {
         assert_eq!(date_to_epoch_ms("2023-02-29"), None);
         assert_eq!(date_to_epoch_ms("not-a-date"), None);
         assert_eq!(date_to_epoch_ms(""), None);
+    }
+
+    #[test]
+    fn short_dates_use_localised_month_names() {
+        // Host tests run with the default (English) locale.
+        assert_eq!(format_short_date_ms(1_796_750_100_000), "Dec 08, 2026");
+        assert_eq!(format_short_date_ms(0), "Jan 01, 1970");
+        assert_eq!(format_short_date_ms(1_709_208_000_000), "Feb 29, 2024");
+        // The month abbreviations live in the locale files, one key
+        // per month per locale (UI-fix Batch 2, item 11).
+        assert_eq!(
+            crate::i18n::t("format.month_dec", crate::i18n::Locale::Ar),
+            "ديسمبر"
+        );
+        assert_eq!(
+            crate::i18n::t("format.month_jan", crate::i18n::Locale::Fr),
+            "janv."
+        );
+    }
+
+    #[test]
+    fn datetimes_use_twelve_hour_time_with_meridiem() {
+        assert_eq!(
+            format_datetime_ms(1_796_750_100_000),
+            "Dec 08, 2026 at 5:15 PM"
+        );
+        // Noon and midnight are 12, never 0.
+        assert_eq!(
+            format_datetime_ms(1_709_208_000_000),
+            "Feb 29, 2024 at 12:00 PM"
+        );
+        assert_eq!(format_datetime_ms(0), "Jan 01, 1970 at 12:00 AM");
+    }
+
+    #[test]
+    fn item_counts_use_singular_and_plural() {
+        assert_eq!(format_item_count(0), "0 files");
+        assert_eq!(format_item_count(1), "1 file");
+        assert_eq!(format_item_count(5), "5 files");
     }
 }

@@ -259,13 +259,12 @@ pub fn Nav() -> AnyView {
                             }
                         }}
                     </div>
+                    // No quota on the account: show the used-only text
+                    // with no bar at all — a fixed fill would imply a
+                    // quota that does not exist.
                     <Show
                         when=move || session.get().and_then(|u| u.quota_bytes).is_some_and(|q| q > 0)
-                        fallback=|| view! {
-                            <div class="storage-bar-track" aria-hidden="true">
-                                <div class="storage-bar-fill storage-bar-indeterminate"></div>
-                            </div>
-                        }
+                        fallback=|| view! { <></> }
                     >
                         {move || {
                             let used = storage.get().map(|s| s.used_bytes).unwrap_or(0);
@@ -507,6 +506,9 @@ pub fn Nav() -> AnyView {
                                                 persist_preferences(None, Some(Theme::Light));
                                             }
                                         >
+                                            <Show when=move || theme.get() == Theme::Light fallback=|| view! { <></> }>
+                                                <span class="appearance-check" aria-hidden="true"><Icon kind="check" /></span>
+                                            </Show>
                                             <Icon kind="sun" />
                                             <span>{move || tr("settings.theme_light")}</span>
                                         </button>
@@ -521,6 +523,9 @@ pub fn Nav() -> AnyView {
                                                 persist_preferences(None, Some(Theme::Dark));
                                             }
                                         >
+                                            <Show when=move || theme.get() == Theme::Dark fallback=|| view! { <></> }>
+                                                <span class="appearance-check" aria-hidden="true"><Icon kind="check" /></span>
+                                            </Show>
                                             <Icon kind="moon" />
                                             <span>{move || tr("settings.theme_dark")}</span>
                                         </button>
@@ -534,6 +539,9 @@ pub fn Nav() -> AnyView {
                                                 persist_preferences(None, Some(Theme::System));
                                             }
                                         >
+                                            <Show when=move || theme.get() == Theme::System fallback=|| view! { <></> }>
+                                                <span class="appearance-check" aria-hidden="true"><Icon kind="check" /></span>
+                                            </Show>
                                             <Icon kind="monitor" />
                                             <span>{move || tr("settings.theme_system")}</span>
                                         </button>
@@ -567,7 +575,8 @@ pub fn Nav() -> AnyView {
                                             data-testid="settings-menu-logout"
                                             on:click=do_logout
                                         >
-                                            {move || tr("nav.logout")}
+                                            <Icon kind="logout" />
+                                            <span>{move || tr("nav.logout")}</span>
                                         </button>
                                     </div>
                                 </Show>

@@ -14,6 +14,7 @@ use crate::api::{
     ActivityEvent, ApiError, FileItem, get_activity_event, get_file, list_activity,
     list_file_activity, render_activity_event,
 };
+use crate::components::dialogs::friendly_type_label;
 use crate::components::icons::Icon;
 use crate::constants::ACTIVITY_CATEGORIES;
 use crate::format::{format_datetime_ms, format_short_date_ms, format_size, format_time_hhmm_ms};
@@ -259,7 +260,7 @@ pub fn ActivityTimeline(file_id: Option<String>) -> AnyView {
                                 fallback=|| view! { <></> }
                             >
                                 <button type="button" class="btn" on:click=clear_filters>
-                                    {move || tr("files.clear_selection")}
+                                    {move || tr("activity.clear_filters")}
                                 </button>
                             </Show>
                         </div>
@@ -329,12 +330,12 @@ pub fn ActivityTimeline(file_id: Option<String>) -> AnyView {
                                         </div>
                                         <Show when=move || selected_file.get().is_some() fallback=|| view! { <></> }>
                                             {move || selected_file.get().map(|file| {
-                                                let mime = file.mime();
                                                 let size = format_size(file.size_bytes);
+                                                let type_label = friendly_type_label(&file);
                                                 view! {
                                                     <div>
                                                         <dt>{move || tr("inspector.type")}</dt>
-                                                        <dd>{if mime.is_empty() { tr("files.unknown_type") } else { mime }}</dd>
+                                                        <dd>{type_label}</dd>
                                                     </div>
                                                     <div>
                                                         <dt>{move || tr("files.size")}</dt>

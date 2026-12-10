@@ -58,6 +58,7 @@ pub fn ImagesPage() -> AnyView {
     let selected_ids: RwSignal<HashSet<String>> = RwSignal::new(HashSet::new());
     let active_id: RwSignal<Option<String>> = RwSignal::new(None);
     let open_context_id: RwSignal<Option<String>> = RwSignal::new(None);
+    let add_menu_open: RwSignal<bool> = RwSignal::new(false);
 
     let lightbox_index: RwSignal<Option<usize>> = RwSignal::new(None);
     let modals = NodeModalState::new();
@@ -164,6 +165,7 @@ pub fn ImagesPage() -> AnyView {
     };
 
     let trigger_upload = Callback::new(move |_| {
+        add_menu_open.set(false);
         if let Some(input) = upload_input_ref.get() {
             input.click();
         }
@@ -197,6 +199,7 @@ pub fn ImagesPage() -> AnyView {
             class="images-page"
             data-testid="file-browser"
             on:click=move |_| {
+                add_menu_open.set(false);
                 open_context_id.set(None);
             }
         >
@@ -220,14 +223,32 @@ pub fn ImagesPage() -> AnyView {
                         <Icon kind="upload" />
                         <span>{move || tr("images.upload")}</span>
                     </button>
-                    <button
-                        type="button"
-                        class="btn btn-primary"
-                        on:click=move |_| trigger_upload.run(())
-                    >
-                        <Icon kind="plus" />
-                        <span>{move || tr("files.add")}</span>
-                    </button>
+                    <div class="add-dropdown-wrap">
+                        <button
+                            type="button"
+                            class="btn btn-primary"
+                            data-testid="add-menu-toggle"
+                            aria-haspopup="true"
+                            aria-expanded=move || add_menu_open.get().to_string()
+                            on:click=move |_| add_menu_open.update(|o| *o = !*o)
+                        >
+                            <Icon kind="plus" />
+                            <span>{move || tr("files.add")}</span>
+                            <Icon kind="chevron-down" />
+                        </button>
+                        <Show when=move || add_menu_open.get() fallback=|| view! { <></> }>
+                            <div class="dropdown-menu" role="menu">
+                                <button
+                                    type="button"
+                                    role="menuitem"
+                                    on:click=move |_| trigger_upload.run(())
+                                >
+                                    <Icon kind="upload" />
+                                    <span>{move || tr("images.upload")}</span>
+                                </button>
+                            </div>
+                        </Show>
+                    </div>
                     <input
                         node_ref=upload_input_ref
                         type="file"
@@ -426,7 +447,12 @@ pub fn ImagesPage() -> AnyView {
                                                         })
                                                     />
                                                 </label>
-                                                <div class="tile-top-right">
+                                                // The ⋮ trigger sits at the right end of the
+                                                // bottom name/metadata row (mockup): the
+                                                // filename must stay inside the thumb button
+                                                // (e2e asserts it there), so the trigger is
+                                                // positioned there by CSS, not moved in the DOM.
+                                                <div class="tile-top-right tile-context-bottom">
                                                     <NodeContextMenu
                                                         item=ctx_item
                                                         trash=false
