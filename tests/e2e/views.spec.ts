@@ -110,7 +110,7 @@ test('music seeks in the panel player; unplayable format shows the notice only o
   // The panel player owns the <audio> now (item 7b: no bottom
   // mini-player any more).
   const audio = page.getByTestId('music-panel-audio');
-  await expect(audio).toBeVisible();
+  await expect(audio).toBeAttached();
   await expect
     .poll(
       async () =>

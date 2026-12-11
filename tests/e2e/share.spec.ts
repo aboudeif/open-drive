@@ -101,9 +101,13 @@ test('password-protected link asks for the password first', async ({ page, brows
 
 test('share by email: lookup matches a user; unknown email shows not-found', async ({
   page,
+  request,
 }) => {
   await loginAsNewUser(page);
-  const other = await registerViaApi(page.request, 'e2e-grantee');
+  // Isolated request context: registering the grantee via page.request
+  // would overwrite the page session with the grantee, and the grant
+  // would 422 as share.grant_self (the caller cannot share with self).
+  const other = await registerViaApi(request, 'e2e-grantee');
   const file = await uploadViaApi(page.request, 'email-shared.txt', Buffer.from('x'));
   await page.goto('/files');
   const row = page.getByTestId('file-tile').filter({ hasText: file.name });
@@ -121,7 +125,7 @@ test('share by email: lookup matches a user; unknown email shows not-found', asy
   await expect(page.getByText(`E2E User (${other.email})`)).toBeVisible();
   await expect(page.getByTestId('share-grant-create')).toBeEnabled();
   await page.getByTestId('share-grant-create').click();
-  await expect(page.getByText('Shared.')).toBeVisible();
+  await expect(page.getByText('Shared.', { exact: true })).toBeVisible();
   const grant = page.getByTestId('share-grant-row').filter({ hasText: other.email });
   await expect(grant).toBeVisible();
   await expect(grant).toContainText('E2E User');

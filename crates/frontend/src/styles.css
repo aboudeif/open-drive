@@ -2552,6 +2552,7 @@ tr.select-highlight td { background: var(--accent-soft); }
 .custom-video-element { width: 100%; max-height: 360px; background: #000; display: block; }
 .custom-player-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 6px 10px;
@@ -2562,7 +2563,7 @@ tr.select-highlight td { background: var(--accent-soft); }
 .custom-player-time { font-size: var(--text-xs); color: #d1d5db; white-space: nowrap; }
 .custom-player-seek {
   flex: 1;
-  min-width: 0;
+  min-width: 120px;
   height: 6px;
   border-radius: 999px;
   appearance: none;
