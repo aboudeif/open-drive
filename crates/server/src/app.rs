@@ -54,6 +54,10 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::routes::notifications::routes(state.clone()))
         .merge(crate::routes::search::routes(state.clone()))
         .merge(crate::routes::api_v1::routes(state.clone()))
+        .merge(crate::routes::classifications::routes(state.clone()))
+        .merge(crate::routes::playlists::routes(state.clone()))
+        .merge(crate::routes::account::routes(state.clone()))
+        .merge(crate::routes::system::routes(state.clone()))
         // CSRF protection (Phase 1, item 1.9) layers on the `/api/v1`
         // mount. It runs after the outer auth middleware (which
         // inserts `CurrentUser`) and before the handlers.

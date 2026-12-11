@@ -4,17 +4,20 @@
 //! Automatically scopes queries when inside a folder or a media library
 //! view (Images, Videos, Music), supports `Ctrl+K` / `Cmd+K` focus
 //! shortcut, Escape to dismiss results, and navigates directly to the
-//! selected file's location or media view.
+//! selected file's location or media view. When the box is activated
+//! with an EMPTY query it shows the Recent list (max 20, most recent
+//! first — review-fix round item 14; Recent moved here from the
+//! header grid icon, which now opens the apps launcher).
 
 use leptos::prelude::*;
 use leptos_router::hooks::{use_location, use_navigate};
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{ApiError, SearchResult, search_scoped, sleep_ms};
+use crate::api::{ApiError, FileItem, SearchResult, list_files_all, search_scoped, sleep_ms};
 use crate::click_outside::use_click_outside;
 use crate::components::file_name::FileName;
 use crate::components::icons::Icon;
-use crate::constants::{SEARCH_DEBOUNCE_MS, SEARCH_MIN_CHARS};
+use crate::constants::{SEARCH_DEBOUNCE_MS, SEARCH_MIN_CHARS, SEARCH_RECENT_MAX_ITEMS};
 use crate::i18n::{tr, tr_params};
 
 /// Active folder context published by `FileBrowser` so the global
@@ -49,8 +52,8 @@ fn result_icon(category: &str) -> &'static str {
     }
 }
 
-/// Destination for an item (FL-03, shared with the Recent menu in
-/// FL-50): media goes to its library view with `?select=`; a folder
+/// Destination for an item (FL-03, shared with empty-search
+/// Recent): media goes to its library view with `?select=`; a folder
 /// to its folder view; a file to its parent folder view with
 /// `?select=` (root files to `/files?select=`). The target view
 /// flashes the item (FL-03 highlight) on arrival.
@@ -104,6 +107,9 @@ pub fn SearchBox() -> impl IntoView {
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let generation: RwSignal<u64> = RwSignal::new(0);
     let input_ref: NodeRef<leptos::html::Input> = NodeRef::new();
+    // Review-fix round item 14: Recent files (max 20) shown when
+    // the box is activated empty.
+    let recent: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
 
     // Clicking anywhere outside the search box closes the dropdown
     // (FL-51). Clicks inside `.search-box` match the selector and
@@ -113,6 +119,16 @@ pub fn SearchBox() -> impl IntoView {
         &[".search-box"],
         Callback::new(move |_| open.set(false)),
     );
+
+    let load_recent = Callback::new(move |_| {
+        spawn_local(async move {
+            if let Ok(list) = list_files_all(None, None, Some("updated_at"), Some("desc")).await {
+                let mut items = list.items;
+                items.truncate(SEARCH_RECENT_MAX_ITEMS);
+                recent.set(items);
+            }
+        });
+    });
 
     // Register global Ctrl+K / Cmd+K shortcut to focus search.
     #[cfg(target_arch = "wasm32")]
@@ -128,6 +144,9 @@ pub fn SearchBox() -> impl IntoView {
                         if let Some(input) = input_ref.get() {
                             let _ = input.focus();
                             input.select();
+                            if query.get_untracked().trim().is_empty() {
+                                load_recent.run(());
+                            }
                             open.set(true);
                         }
                     }
@@ -226,8 +245,10 @@ pub fn SearchBox() -> impl IntoView {
             results.set(Vec::new());
             next_token.set(None);
             searched.set(false);
-            open.set(false);
             error.set(None);
+            // Empty box = Recent list (review-fix round item 14).
+            load_recent.run(());
+            open.set(true);
             return;
         }
         spawn_local(async move {
@@ -255,10 +276,12 @@ pub fn SearchBox() -> impl IntoView {
         results.set(Vec::new());
         next_token.set(None);
         searched.set(false);
-        open.set(false);
         active_index.set(None);
         error.set(None);
         generation.update(|g| *g += 1);
+        // Clearing the box shows Recent (review-fix round item 14).
+        load_recent.run(());
+        open.set(true);
     };
 
     let load_more = move |_| {
@@ -267,13 +290,18 @@ pub fn SearchBox() -> impl IntoView {
         }
     };
 
+    let navigate_for_result = navigate.clone();
     let navigate_result = Callback::new(move |hit: SearchResult| {
         open.set(false);
         active_index.set(None);
-        navigate(
+        navigate_for_result(
             &item_destination(&hit.kind, hit.category.as_deref(), &hit.id, &hit.folder_id),
             Default::default(),
         );
+    });
+
+    let navigate_to = Callback::new(move |dest: String| {
+        navigate(&dest, Default::default());
     });
 
     view! {
@@ -340,7 +368,10 @@ pub fn SearchBox() -> impl IntoView {
                     placeholder=move || tr(placeholder_key())
                     prop:value=move || query.get()
                     on:focus=move |_| {
-                        if searched.get() || !results.get().is_empty() {
+                        if query.get().trim().is_empty() {
+                            load_recent.run(());
+                            open.set(true);
+                        } else if searched.get() || !results.get().is_empty() {
                             open.set(true);
                         }
                     }
@@ -361,10 +392,56 @@ pub fn SearchBox() -> impl IntoView {
             </label>
 
             <Show
-                when=move || open.get() && (searching.get() || error.get().is_some() || searched.get() || !results.get().is_empty())
+                when=move || open.get() && (searching.get() || error.get().is_some() || searched.get() || !results.get().is_empty() || (query.get().trim().is_empty() && !recent.get().is_empty()))
                 fallback=|| view! { <></> }
             >
                 <div class="search-results" role="region" aria-label=move || tr("search.title")>
+                    <Show when=move || query.get().trim().is_empty() && !recent.get().is_empty() fallback=|| view! { <></> }>
+                        <div class="search-recent">
+                            <div class="search-results-header">
+                                <span>{move || tr("search.recent")}</span>
+                                <button type="button" class="btn-link" on:click=move |_| open.set(false)>
+                                    {move || tr("common.close")}
+                                </button>
+                            </div>
+                            <ul class="search-results-list" role="listbox">
+                                <For each=move || recent.get() key=|item| item.id.clone() let:item>
+                                    {move || {
+                                        let hit_item = item.clone();
+                                        let icon_kind = result_icon(item.category.as_deref().unwrap_or("other"));
+                                        let name = item.name.clone();
+                                        view! {
+                                            <li class="search-result" data-testid="search-recent-item">
+                                                <button
+                                                    type="button"
+                                                    class="search-result-btn"
+                                                    on:click=move |_| {
+                                                        open.set(false);
+                                                        let dest = item_destination(
+                                                            if hit_item.is_folder() { "folder" } else { "file" },
+                                                            hit_item.category.as_deref(),
+                                                            &hit_item.id,
+                                                            hit_item.folder_id.as_deref().unwrap_or(""),
+                                                        );
+                                                        navigate_to.run(dest);
+                                                    }
+                                                >
+                                                    <span class="search-result-icon" aria-hidden="true">
+                                                        <Icon kind=icon_kind />
+                                                    </span>
+                                                    <span class="search-result-body">
+                                                        <span class="search-result-top">
+                                                            <strong dir="auto"><FileName name=name /></strong>
+                                                        </span>
+                                                    </span>
+                                                </button>
+                                            </li>
+                                        }
+                                    }}
+                                </For>
+                            </ul>
+                        </div>
+                    </Show>
                     <Show when=move || searching.get() fallback=|| view! { <></> }>
                         <p class="search-status">{move || tr("search.searching")}</p>
                     </Show>

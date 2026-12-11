@@ -33,9 +33,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::calendar::days_from_civil;
 use crate::config::{
-    AUDIO_ARTWORK_MAX_BYTES, IMAGE_BYTES_PER_PIXEL_RGBA, MAX_DECODED_BYTES, MAX_IMAGE_PIXELS,
-    MEDIA_SNIFF_BYTES, MILLIS_PER_SECOND, MIME_ALIASES, SECS_PER_DAY, SECS_PER_HOUR,
-    SECS_PER_MINUTE, THUMBNAIL_DIR_NAME, THUMBNAIL_SIZES_PX,
+    AUDIO_ARTWORK_MAX_BYTES, AUDIO_MP4_EXTENSIONS, IMAGE_BYTES_PER_PIXEL_RGBA, MAX_DECODED_BYTES,
+    MAX_IMAGE_PIXELS, MEDIA_SNIFF_BYTES, MILLIS_PER_SECOND, MIME_ALIASES, SECS_PER_DAY,
+    SECS_PER_HOUR, SECS_PER_MINUTE, THUMBNAIL_DIR_NAME, THUMBNAIL_SIZES_PX,
 };
 use crate::error::{AppError, AppResult};
 
@@ -109,6 +109,13 @@ pub fn mime_from_extension(filename: &str) -> Option<String> {
         .map(|mime| mime.essence_str().to_string())
 }
 
+/// The canonical MIME type for audio in an MP4 container
+/// (`audio/m4a` is not a type browsers recognise; see
+/// [`disambiguate_mp4_container`]).
+const AUDIO_MP4_MIME: &str = "audio/mp4";
+/// The canonical MIME type for video in an MP4 container.
+const VIDEO_MP4_MIME: &str = "video/mp4";
+
 /// Classify bytes + filename: magic-first via `infer`, extension
 /// fallback via `mime_guess`. Only the first [`MEDIA_SNIFF_BYTES`]
 /// are sniffed; the whole file is never read for classification.
@@ -143,6 +150,9 @@ pub fn detect(bytes: &[u8], filename: &str) -> Detection {
         },
         None => category_from_mime(extension_mime.as_deref()),
     };
+    // MP4-family containers need track-based disambiguation (item 7a).
+    let (category, detected_mime) =
+        disambiguate_mp4_container(sniffed, filename, category, detected_mime);
     let mime_mismatch = match (&detected_mime, &extension_mime) {
         (Some(detected), Some(claimed)) => !mime_equivalent(detected, claimed),
         _ => false,
@@ -152,6 +162,51 @@ pub fn detect(bytes: &[u8], filename: &str) -> Detection {
         extension_mime,
         category,
         mime_mismatch,
+    }
+}
+
+/// MP4-container disambiguation (review-fix item 7a): `infer`
+/// matches major brands `isom` / `mp42` as video before it ever
+/// tries the audio matchers, so an `.m4a` whose encoder wrote one of
+/// those brands is misread as `video/mp4`. Decide by TRACK content
+/// instead (pure-Rust container walk, decision D-07): a video track
+/// present means video; audio-only tracks mean audio. When the sniff
+/// window holds no track information (the `moov` box usually sits
+/// past the 8 KiB sniff), the filename extension decides: `.m4a` /
+/// `.m4b` / `.m4p` are audio-only containers, anything else keeps
+/// `infer`'s answer. An audio verdict also rewrites the detected
+/// MIME to the canonical `audio/mp4` (browsers do not recognise
+/// `audio/m4a`, and `video/mp4` on an audio file lies to every
+/// probe); a video verdict likewise normalises to `video/mp4`.
+fn disambiguate_mp4_container(
+    sniffed: &[u8],
+    filename: &str,
+    category: FileCategory,
+    detected_mime: Option<String>,
+) -> (FileCategory, Option<String>) {
+    let is_mp4_container = matches!(
+        detected_mime.as_deref(),
+        Some("video/mp4") | Some("audio/m4a")
+    );
+    if !is_mp4_container {
+        return (category, detected_mime);
+    }
+    let tracks = super::video::container_tracks(sniffed);
+    if tracks.has_video {
+        return (FileCategory::Video, Some(VIDEO_MP4_MIME.to_string()));
+    }
+    if tracks.has_audio {
+        return (FileCategory::Audio, Some(AUDIO_MP4_MIME.to_string()));
+    }
+    // No track information in the sniff window: the extension is the
+    // only signal left.
+    if file_extension(filename)
+        .as_deref()
+        .is_some_and(|ext| AUDIO_MP4_EXTENSIONS.contains(&ext))
+    {
+        (FileCategory::Audio, Some(AUDIO_MP4_MIME.to_string()))
+    } else {
+        (category, detected_mime)
     }
 }
 
@@ -194,6 +249,10 @@ pub struct FileMetadata {
     pub duration_secs: Option<f64>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    /// Audio genre tag (review-fix item 7e: the Music Genres
+    /// grouping derives from this, like Albums/Artists derive from
+    /// `album` / `artist`).
+    pub genre: Option<String>,
     pub title: Option<String>,
     pub track_no: Option<u32>,
     /// Capture date/time as UTC epoch milliseconds, if EXIF carried one.
@@ -240,6 +299,9 @@ impl FileMetadata {
         }
         if full.album.is_some() {
             self.album = full.album;
+        }
+        if full.genre.is_some() {
+            self.genre = full.genre;
         }
         if full.track_no.is_some() {
             self.track_no = full.track_no;
@@ -544,22 +606,24 @@ fn audio_metadata_from_tagged(tagged: &lofty::file::TaggedFile) -> FileMetadata 
     // for tags at end-of-file — has no primary tag, so fall back to
     // the first tag present rather than reading no tags at all.
     // When both exist the primary tag still wins.
-    let (title, artist, album, track_no, artwork) =
+    let (title, artist, album, genre, track_no, artwork) =
         match tagged.primary_tag().or_else(|| tagged.first_tag()) {
             Some(tag) => (
                 tag.title().map(|value| value.to_string()),
                 tag.artist().map(|value| value.to_string()),
                 tag.album().map(|value| value.to_string()),
+                tag.genre().map(|value| value.to_string()),
                 tag.track(),
                 pick_audio_artwork(tag),
             ),
-            None => (None, None, None, None, None),
+            None => (None, None, None, None, None, None),
         };
     FileMetadata {
         duration_secs: Some(tagged.properties().duration().as_secs_f64()),
         title,
         artist,
         album,
+        genre,
         track_no,
         artwork,
         ..FileMetadata::default()
@@ -613,6 +677,7 @@ pub fn to_classification(
         duration_secs: metadata.duration_secs,
         artist: metadata.artist.clone(),
         album: metadata.album.clone(),
+        genre: metadata.genre.clone(),
         title: metadata.title.clone(),
         track_no: metadata.track_no.map(i64::from),
         date_taken: metadata.date_taken_ms,
@@ -1156,6 +1221,82 @@ mod tests {
         assert_eq!(metadata.width, Some(640));
         assert_eq!(metadata.height, Some(360));
         assert_eq!(metadata.codec.as_deref(), Some("avc1"));
+    }
+
+    /// A minimal audio-only MP4: `ftyp` with the given major brand +
+    /// `moov` with one `trak` (`mdia/hdlr` = `soun`). The item 7a
+    /// regression fixture: the same audio container with the three
+    /// major brands an `.m4a` encoder may write (`M4A`, `isom`,
+    /// `mp42`).
+    fn test_m4a_bytes(major_brand: &[u8; 4]) -> Vec<u8> {
+        fn push_box(out: &mut Vec<u8>, fourcc: &[u8; 4], body: &[u8]) {
+            let size = u32::try_from(8 + body.len()).expect("fixture box fits in u32");
+            out.extend_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(body);
+        }
+        let mut hdlr = Vec::new();
+        hdlr.extend_from_slice(&[0, 0, 0, 0]); // version/flags
+        hdlr.extend_from_slice(&[0, 0, 0, 0]); // pre_defined
+        hdlr.extend_from_slice(b"soun");
+        let mut mdia_body = Vec::new();
+        push_box(&mut mdia_body, b"hdlr", &hdlr);
+        let mut trak_body = Vec::new();
+        push_box(&mut trak_body, b"mdia", &mdia_body);
+        let mut moov_body = Vec::new();
+        push_box(&mut moov_body, b"trak", &trak_body);
+        let mut out = Vec::new();
+        let mut ftyp_body = Vec::new();
+        ftyp_body.extend_from_slice(major_brand);
+        ftyp_body.extend_from_slice(&0x200u32.to_be_bytes());
+        ftyp_body.extend_from_slice(major_brand);
+        push_box(&mut out, b"ftyp", &ftyp_body);
+        push_box(&mut out, b"moov", &moov_body);
+        out
+    }
+
+    #[test]
+    fn m4a_with_any_major_brand_classifies_as_audio() {
+        // Item 7a regression: `infer` matches `isom` / `mp42` as
+        // video before the audio matchers, so without the
+        // track-content fix two of the three files land in Video.
+        for brand in [b"M4A ", b"isom", b"mp42"] {
+            let detection = detect(&test_m4a_bytes(brand), "song.m4a");
+            assert_eq!(
+                detection.category,
+                FileCategory::Audio,
+                "audio-only container with major brand {brand:?} must be audio"
+            );
+            assert_eq!(
+                detection.detected_mime.as_deref(),
+                Some("audio/mp4"),
+                "detected MIME must be the canonical audio/mp4, not video/mp4 or audio/m4a"
+            );
+        }
+        // Track content beats the extension: the same bytes with a
+        // video track are video even when named `.m4a`.
+        let mut video_m4a = test_m4a_bytes(b"isom");
+        // The fixture has exactly one `soun` handler fourcc; a video
+        // track is the same shape with `vide`.
+        let soun = video_m4a
+            .windows(4)
+            .position(|window| window == b"soun")
+            .expect("fixture must contain soun");
+        video_m4a[soun..soun + 4].copy_from_slice(b"vide");
+        let detection = detect(&video_m4a, "song.m4a");
+        assert_eq!(detection.category, FileCategory::Video);
+        assert_eq!(detection.detected_mime.as_deref(), Some("video/mp4"));
+        // No track information (ftyp only — the `moov` sits past the
+        // sniff window): the extension decides — `.m4a` is audio,
+        // `.mp4` keeps `infer`'s video answer.
+        let mut ftyp_only = test_m4a_bytes(b"isom");
+        // The `ftyp` box is exactly 20 bytes (8 header + 12 body);
+        // truncating there drops the whole `moov`.
+        ftyp_only.truncate(20);
+        let detection = detect(&ftyp_only, "song.m4a");
+        assert_eq!(detection.category, FileCategory::Audio);
+        let detection = detect(&ftyp_only, "clip.mp4");
+        assert_eq!(detection.category, FileCategory::Video);
     }
 
     #[test]

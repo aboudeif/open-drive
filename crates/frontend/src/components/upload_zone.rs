@@ -38,11 +38,12 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
-use crate::api::{ApiError, StorageUsage, get_storage_usage, sleep_ms, upload_small};
+use crate::api::{ApiError, StorageUsage, get_file, get_storage_usage, sleep_ms, upload_small};
 use crate::components::icons::Icon;
 use crate::components::nav::use_storage_refresh;
 use crate::constants::{
-    PERCENT_SCALE, SMALL_UPLOAD_MAX_BYTES, UPLOAD_PROGRESS_POLL_INTERVAL_MS,
+    PERCENT_SCALE, SMALL_UPLOAD_MAX_BYTES, THUMBNAIL_POLL_INTERVAL_MS, THUMBNAIL_POLL_MAX_ATTEMPTS,
+    UPLOAD_COMPLETED_AUTO_CLEAR_MS, UPLOAD_PROGRESS_POLL_INTERVAL_MS,
     UPLOAD_SWIPE_CANCEL_THRESHOLD_PX,
 };
 use crate::format::format_size;
@@ -97,6 +98,11 @@ pub struct UploadEntry {
     /// The tus upload id, once the session exists (persisted for
     /// refresh recovery).
     pub upload_id: Option<String>,
+    /// The promoted file's id, once the server confirmed the upload
+    /// (review-fix round item 1): the row polls `get_file` on it
+    /// while an image thumbnail is pending, so the "preparing
+    /// image" line shows until the thumbnail is ready.
+    pub file_id: Option<String>,
     /// The tus upload URL, once the session exists (persisted for
     /// refresh recovery).
     pub upload_url: Option<String>,
@@ -289,6 +295,7 @@ fn recover_persisted_uploads(store: UploadStore) {
                 // `UploadZone` (see `UploadStore::on_uploaded`).
                 on_uploaded: Callback::new(|_| {}),
                 upload_id: Some(record.upload_id.clone()),
+                file_id: None,
                 upload_url: Some(record.upload_url.clone()),
                 driver: None,
                 last_modified_ms: record.last_modified_ms,
@@ -319,7 +326,7 @@ fn recover_persisted_uploads(store: UploadStore) {
                         }
                     });
                 }
-                ReconcileOutcome::AlreadyCompleted { .. } => {
+                ReconcileOutcome::AlreadyCompleted { file_id } => {
                     entries.update(|list| {
                         if let Some(entry) = list
                             .iter_mut()
@@ -328,6 +335,7 @@ fn recover_persisted_uploads(store: UploadStore) {
                             entry.state = UploadState::Completed;
                             entry.progress = Some(1.0);
                             entry.uploaded_bytes = entry.size_bytes;
+                            entry.file_id = Some(file_id);
                         }
                     });
                     forget_persisted(&upload_id);
@@ -395,6 +403,7 @@ fn enqueue_upload(
             relative_path: relative_path.clone(),
             on_uploaded,
             upload_id: None,
+            file_id: None,
             upload_url: None,
             driver: None,
             last_modified_ms,
@@ -452,13 +461,15 @@ fn start_transport(
         spawn_local(async move {
             let result = upload_small(parent_id.as_deref(), &file, relative_path.as_deref()).await;
             match result {
-                Ok(_) => {
+                Ok(created) => {
+                    let created_id = created.id.clone();
                     entries_for_upload.update(|list| {
                         if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
                             entry.progress = Some(1.0);
                             entry.uploaded_bytes = entry.size_bytes;
                             entry.state = UploadState::Completed;
                             entry.error_message = None;
+                            entry.file_id = Some(created_id);
                         }
                     });
                     if let Some(entry) = entries_for_upload
@@ -536,14 +547,16 @@ fn start_transport(
         .await;
         finished.set(true);
         match result {
-            Ok(_) => {
+            Ok(item) => {
                 let mut completed_id: Option<String> = None;
+                let promoted_id = item.id.clone();
                 entries_for_upload.update(|list| {
                     if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
                         entry.progress = Some(1.0);
                         entry.uploaded_bytes = entry.size_bytes;
                         entry.state = UploadState::Completed;
                         entry.error_message = None;
+                        entry.file_id = Some(promoted_id);
                         completed_id = entry.upload_id.clone();
                     }
                 });
@@ -862,10 +875,13 @@ pub fn UploadZone(
 
 /// Floating, minimizable uploads panel (bottom corner, rendered in the
 /// app shell). Hidden while no upload has ever started; the header
-/// shows the overall state (uploading vs finished) and a
-/// collapse/expand toggle, and each row shows one upload's real
-/// progress. Finished rows can be dismissed (dismissing never deletes
-/// the uploaded file).
+/// shows the overall state (uploading vs finished, with the active
+/// count and percent) and a collapse/expand toggle, and each row
+/// shows one upload's real progress. Finished rows can be dismissed
+/// (dismissing never deletes the uploaded file) and auto-clear a few
+/// seconds after finishing — so the panel hides itself once nothing
+/// is pending — unless the row is still preparing an image thumbnail
+/// (review-fix round item 1).
 #[component]
 pub fn UploadsPanel() -> impl IntoView {
     let store = use_uploads();
@@ -1048,7 +1064,13 @@ pub fn UploadsPanel() -> impl IntoView {
                                     let pct = ((uploaded_bytes as f64 / total_bytes as f64)
                                         * PERCENT_SCALE)
                                         .min(100.0) as u64;
-                                    format!("{} ({pct}%)", tr("upload.uploading"))
+                                    tr_params(
+                                        "upload.uploading_count",
+                                        &[
+                                            ("count", &active_entries.len().to_string()),
+                                            ("pct", &pct.to_string()),
+                                        ],
+                                    )
                                 } else {
                                     tr("upload.uploading")
                                 }
@@ -1205,6 +1227,84 @@ fn UploadRow(
             .map(|entry| entry.state == UploadState::Interrupted)
             .unwrap_or(false)
     };
+    // Review-fix round item 1: while a completed image upload's
+    // thumbnail is still pending, the row shows an animated
+    // dashed-green "preparing image" line instead of vanishing, and
+    // the row must not auto-clear until the thumbnail is ready.
+    let preparing_image: RwSignal<bool> = RwSignal::new(false);
+    // One poll per promoted file id (the Effect re-runs when the
+    // store changes; without this guard it would spawn a poll loop
+    // on every render pass).
+    let preparing_poll_started: RwSignal<Option<String>> = RwSignal::new(None);
+    // One delayed dismiss per terminal row (guard against stacking
+    // when the Effect re-runs).
+    let dismiss_scheduled: RwSignal<bool> = RwSignal::new(false);
+    Effect::new(move |_| {
+        let Some(current) = entry() else {
+            return;
+        };
+        let is_terminal_row = matches!(
+            current.state,
+            UploadState::Completed | UploadState::Canceled
+        );
+        if !is_terminal_row {
+            // Leaving a terminal state (e.g. a retry) resets the
+            // guard so a later completion schedules a dismiss again.
+            dismiss_scheduled.set(false);
+            return;
+        }
+        // Auto-clear: schedule one delayed dismiss once the row is
+        // terminal and no thumbnail is being prepared. The fire-time
+        // re-check keeps a row that was retried or is still
+        // preparing its thumbnail.
+        if !preparing_image.get() && !dismiss_scheduled.get() {
+            dismiss_scheduled.set(true);
+            spawn_local(async move {
+                sleep_ms(UPLOAD_COMPLETED_AUTO_CLEAR_MS).await;
+                let still_terminal = store
+                    .entries
+                    .get_untracked()
+                    .into_iter()
+                    .find(|entry| entry.id == id)
+                    .map(|entry| {
+                        matches!(entry.state, UploadState::Completed | UploadState::Canceled)
+                    })
+                    .unwrap_or(false);
+                if still_terminal && !preparing_image.get_untracked() {
+                    on_dismiss.run(id);
+                } else {
+                    dismiss_scheduled.set(false);
+                }
+            });
+        }
+        // Thumbnail poll: only for a completed upload with a known
+        // promoted file id. One `get_file` fetch decides the first
+        // frame: non-images and already-ready thumbnails stop the
+        // loop at once; a pending image thumbnail keeps the line
+        // visible until it is ready/failed, or the attempt cap.
+        if current.state != UploadState::Completed {
+            return;
+        }
+        let Some(file_id) = current.file_id.clone() else {
+            return;
+        };
+        if preparing_poll_started.get() == Some(file_id.clone()) {
+            return;
+        }
+        preparing_poll_started.set(Some(file_id.clone()));
+        spawn_local(async move {
+            for _ in 0..THUMBNAIL_POLL_MAX_ATTEMPTS {
+                match get_file(&file_id).await {
+                    Ok(item) if item.is_image() && item.thumbnail_pending() => {
+                        preparing_image.set(true);
+                        sleep_ms(THUMBNAIL_POLL_INTERVAL_MS).await;
+                    }
+                    _ => break,
+                }
+            }
+            preparing_image.set(false);
+        });
+    });
     let pause = move |_| on_pause.run(id);
     let resume = move |_| on_resume.run(id);
     let cancel = move |_| on_cancel.run(id);
@@ -1274,6 +1374,11 @@ fn UploadRow(
             <span class="upload-status">
                 {status_text} " " {move || percent().map(|value| format!("{value}%")).unwrap_or_default()}
             </span>
+            <Show when=move || preparing_image.get() fallback=|| view! { <></> }>
+                <span class="upload-preparing" data-testid="upload-preparing-image">
+                    {move || tr("upload.preparing_image")}
+                </span>
+            </Show>
             <Show when=has_transferred fallback=|| view! { <></> }>
                 <span class="upload-transferred">{transferred}</span>
             </Show>

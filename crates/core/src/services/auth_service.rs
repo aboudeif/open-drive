@@ -48,7 +48,8 @@ use crate::config::{
 };
 use crate::db::{Db, SQLITE_UNIQUE_CONSTRAINT_CODE, now_epoch_ms};
 use crate::error::{AppError, AppResult};
-use crate::hash::sha256_hex;
+use crate::hash::{hash_bytes, sha256_hex};
+use crate::storage::BlobStore;
 use crate::types::{Cursor, Id, Page, PageParams, SortOrder};
 
 use super::compression::resolve_preset;
@@ -56,6 +57,12 @@ use super::versions::effective_quota_bytes;
 
 /// The `kind` claim of an API (login) JWT.
 pub const TOKEN_KIND_API: &str = "api";
+
+/// The avatar endpoint (review-fix item 10): the same URL is the
+/// `avatar_url` in profile responses and the `GET`/`PUT`/`DELETE`
+/// target. One constant, used by the service and the route, so the
+/// two can never drift apart.
+pub const AVATAR_URL: &str = "/api/v1/account/avatar";
 
 /// The `kind` claim of a minted upload JWT.
 pub const TOKEN_KIND_UPLOAD: &str = "upload";
@@ -245,6 +252,13 @@ pub fn search_rate_limit_key(user_id: &str) -> String {
     format!("search:{user_id}")
 }
 
+/// Rate-limit key for classification-list writes by one user
+/// (review-fix item 1): the caller's own budget, so one user's edits
+/// never starve another user's search.
+pub fn classifications_rate_limit_key(user_id: &str) -> String {
+    format!("classifications:{user_id}")
+}
+
 /// Rate-limit key for login attempts from one client address.
 pub fn login_rate_limit_key(client_ip: &str) -> String {
     format!("login:{client_ip}")
@@ -320,6 +334,9 @@ pub struct UserProfile {
     pub quota_bytes: Option<u64>,
     pub compression_preset: String,
     pub settings: Value,
+    /// The avatar URL (`/api/v1/account/avatar`) when the user has
+    /// set an avatar, else `None`.
+    pub avatar_url: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -349,8 +366,8 @@ pub struct QuotaInfo {
 /// A user profile as returned by the typed `/api/v1` endpoints (Phase
 /// 1, item 1.2): the same identity fields as [`UserProfile`], with
 /// `locale`/`theme` as typed fields — and no opaque `settings` blob.
-/// No avatar field: no avatar data exists anywhere in the user model,
-/// so none is invented.
+/// `avatar_url` is the avatar endpoint when the user has set an
+/// avatar, else `None`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TypedUserProfile {
     pub id: String,
@@ -361,8 +378,19 @@ pub struct TypedUserProfile {
     pub locale: String,
     pub theme: String,
     pub compression_preset: String,
+    pub avatar_url: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// A user found by email lookup (`GET /api/v1/users/lookup`,
+/// review-fix item 13): id, email and display name — and nothing
+/// else, so the endpoint cannot enumerate any other user data.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserLookup {
+    pub id: String,
+    pub email: String,
+    pub name: String,
 }
 
 /// Typed account settings for `GET/PATCH /api/v1/settings` (Phase 1,
@@ -393,13 +421,18 @@ fn default_quota_user_editable() -> bool {
 /// (preset row + the user's overrides, resolved and clamped by
 /// [`resolve_preset`]). `future_uploads_only` is always `true`:
 /// compression settings apply to future uploads only — saving settings
-/// never re-encodes existing files (decision D-11).
+/// never re-encodes existing files (decision D-11). `keep_original`
+/// is the resolved value (stored override, else the preset row):
+/// `false` does not delete or replace the original yet — the original
+/// is always kept and downloads return it by default (the pre-existing
+/// engine state, recorded in settings for a later replacement flow).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompressionSettings {
     pub preset: String,
     pub jpeg_quality: u8,
     pub png_level: u8,
     pub strip_metadata: bool,
+    pub keep_original: bool,
     pub future_uploads_only: bool,
 }
 
@@ -538,6 +571,9 @@ struct UserRow {
     locale: String,
     theme: String,
     settings: String,
+    /// BLAKE3 hash of the avatar bytes in the blob store
+    /// (`users.avatar_blob_hash`, migration 0033), or `None`.
+    avatar_blob_hash: Option<String>,
     created_at: i64,
     updated_at: i64,
 }
@@ -555,6 +591,7 @@ impl UserRow {
                 .map(|quota| u64::try_from(quota).unwrap_or(0)),
             compression_preset: self.compression_preset,
             settings,
+            avatar_url: self.avatar_blob_hash.map(|_| AVATAR_URL.to_string()),
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
@@ -574,6 +611,7 @@ impl UserRow {
             locale: self.locale,
             theme: self.theme,
             compression_preset: self.compression_preset,
+            avatar_url: self.avatar_blob_hash.map(|_| AVATAR_URL.to_string()),
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -638,6 +676,26 @@ fn jwt_secret(config: &Config) -> AppResult<&str> {
         return Err(AppError::Internal);
     }
     Ok(config.secret_key.as_str())
+}
+
+/// Decrement one user's refcount on one blob row (avatar replace /
+/// delete), inside the caller's transaction. The row stays for the
+/// blob GC job, which removes `ref_count = 0` blobs — the same rule
+/// as file deletion.
+async fn release_avatar_blob(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: &str,
+    hash: &str,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE blobs SET ref_count = ref_count - 1 \
+         WHERE owner_id = ? AND hash = ? AND ref_count > 0",
+    )
+    .bind(user_id)
+    .bind(hash)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Validate an email address (shape only: one `@`, non-empty local and
@@ -802,7 +860,7 @@ impl AuthService {
     pub async fn get_profile(&self, user_id: &str) -> AppResult<UserProfile> {
         let row: Option<UserRow> = sqlx::query_as(
             "SELECT id, email, password_hash, display_name, role, quota_bytes, \
-             compression_preset, locale, theme, settings, created_at, updated_at \
+             compression_preset, locale, theme, settings, avatar_blob_hash, created_at, updated_at \
              FROM users WHERE id = ?",
         )
         .bind(user_id)
@@ -928,7 +986,7 @@ impl AuthService {
         let email = validate_email(email)?;
         let row: Option<UserRow> = sqlx::query_as(
             "SELECT id, email, password_hash, display_name, role, quota_bytes, \
-             compression_preset, locale, theme, settings, created_at, updated_at \
+             compression_preset, locale, theme, settings, avatar_blob_hash, created_at, updated_at \
              FROM users WHERE email = ?",
         )
         .bind(&email)
@@ -1054,7 +1112,7 @@ impl AuthService {
         validate_password(new_password)?;
         let row: Option<UserRow> = sqlx::query_as(
             "SELECT id, email, password_hash, display_name, role, quota_bytes, \
-             compression_preset, locale, theme, settings, created_at, updated_at \
+             compression_preset, locale, theme, settings, avatar_blob_hash, created_at, updated_at \
              FROM users WHERE id = ?",
         )
         .bind(user_id)
@@ -1226,7 +1284,7 @@ impl AuthService {
     pub async fn get_typed_profile(&self, user_id: &str) -> AppResult<TypedUserProfile> {
         let row: Option<UserRow> = sqlx::query_as(
             "SELECT id, email, password_hash, display_name, role, quota_bytes, \
-             compression_preset, locale, theme, settings, created_at, updated_at \
+             compression_preset, locale, theme, settings, avatar_blob_hash, created_at, updated_at \
              FROM users WHERE id = ?",
         )
         .bind(user_id)
@@ -1286,6 +1344,150 @@ impl AuthService {
         .execute(self.db.pool())
         .await?;
         self.get_typed_profile(user_id).await
+    }
+
+    /// Look a user up by exact email (case-insensitive), for share
+    /// grants (review-fix item 13). Returns only id, email and
+    /// display name — no other user data — and `user.not_found` (404)
+    /// when no account matches. The route rate-limits this like
+    /// search (120/min per user). A malformed email is a 422
+    /// (`auth.invalid_email`), not a 404.
+    pub async fn lookup_user_by_email(&self, email: &str) -> AppResult<UserLookup> {
+        let normalised = validate_email(email)?;
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT id, email, display_name FROM users WHERE email = ? COLLATE NOCASE",
+        )
+        .bind(&normalised)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let (id, email, name) = row.ok_or_else(|| AppError::not_found_detail("user.not_found"))?;
+        Ok(UserLookup { id, email, name })
+    }
+
+    /// Store a new avatar for the user (review-fix item 10): `bytes`
+    /// must be an image (sniffed by magic, not by filename) and no
+    /// larger than the configured avatar cap. The bytes live in the
+    /// content-addressed blob store (with a `blobs` row + refcount,
+    /// like derived blobs); `users.avatar_blob_hash` holds only the
+    /// hash. Avatar bytes never count toward the storage quota (quota
+    /// sums file versions only). Replacing an avatar releases the old
+    /// blob's refcount (the GC job removes `ref_count = 0` blobs, the
+    /// same rule as file deletion). Returns the avatar URL.
+    pub async fn set_avatar(
+        &self,
+        blobs: &impl BlobStore,
+        user_id: &str,
+        bytes: &[u8],
+    ) -> AppResult<String> {
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.config.avatar_max_bytes {
+            return Err(AppError::PayloadTooLarge);
+        }
+        let is_image = infer::get(bytes).is_some_and(|kind| kind.mime_type().starts_with("image/"));
+        if !is_image {
+            return Err(AppError::validation_failed("account.avatar_not_image"));
+        }
+        let hash = hash_bytes(bytes);
+        let sha256 = sha256_hex(bytes);
+        // Bytes first (a content-addressed put is idempotent), then
+        // the metadata transaction — the same order as file finalize.
+        // A failed transaction leaves an unreferenced store file,
+        // which the blob GC removes; a failed put leaves no row.
+        blobs
+            .put(&hash, Box::pin(std::io::Cursor::new(bytes.to_vec())))
+            .await?;
+        let mut tx = self.db.pool().begin().await?;
+        sqlx::query(
+            "INSERT INTO blobs (owner_id, hash, size_bytes, ref_count, sha256, created_at) \
+             VALUES (?, ?, ?, 1, ?, ?) \
+             ON CONFLICT(owner_id, hash) DO UPDATE SET ref_count = ref_count + 1",
+        )
+        .bind(user_id)
+        .bind(&hash)
+        .bind(i64::try_from(bytes.len()).unwrap_or(i64::MAX))
+        .bind(&sha256)
+        .bind(now_epoch_ms())
+        .execute(&mut *tx)
+        .await?;
+        let old: Option<Option<String>> =
+            sqlx::query_scalar("SELECT avatar_blob_hash FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let old_hash = match old {
+            // Unknown user: the transaction rolls back on drop.
+            None => return Err(AppError::NotFound),
+            // The user exists; `None` just means no avatar yet.
+            Some(hash) => hash,
+        };
+        sqlx::query("UPDATE users SET avatar_blob_hash = ?, updated_at = ? WHERE id = ?")
+            .bind(&hash)
+            .bind(now_epoch_ms())
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        // Always release the old reference when there was one, even
+        // when the new avatar has the same bytes (the upsert above
+        // bumped the refcount, so the net effect is exactly one
+        // reference).
+        if let Some(old_hash) = old_hash {
+            release_avatar_blob(&mut tx, user_id, &old_hash).await?;
+        }
+        tx.commit().await?;
+        Ok(AVATAR_URL.to_string())
+    }
+
+    /// Read a user's avatar bytes (`None` when no avatar is set, or
+    /// when the stored blob is missing). The MIME type is sniffed
+    /// from the bytes at serve time, never trusted from the upload.
+    pub async fn avatar_bytes(
+        &self,
+        blobs: &impl BlobStore,
+        user_id: &str,
+    ) -> AppResult<Option<(Vec<u8>, String)>> {
+        let hash: Option<Option<String>> =
+            sqlx::query_scalar("SELECT avatar_blob_hash FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(self.db.pool())
+                .await?;
+        let Some(Some(hash)) = hash else {
+            return Ok(None);
+        };
+        let Some(stream) = blobs.get(&hash).await? else {
+            return Ok(None);
+        };
+        use futures::StreamExt;
+        let mut bytes = Vec::new();
+        let mut stream = stream;
+        while let Some(chunk) = stream.next().await {
+            bytes.extend_from_slice(&chunk?);
+        }
+        let mime = infer::get(&bytes)
+            .map(|kind| kind.mime_type().to_string())
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        Ok(Some((bytes, mime)))
+    }
+
+    /// Clear a user's avatar: the hash column is nulled and the old
+    /// blob's refcount released (the GC job removes `ref_count = 0`
+    /// blobs). Clearing an unset avatar is a no-op success.
+    pub async fn delete_avatar(&self, user_id: &str) -> AppResult<()> {
+        let mut tx = self.db.pool().begin().await?;
+        let old: Option<Option<String>> =
+            sqlx::query_scalar("SELECT avatar_blob_hash FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(Some(old_hash)) = old else {
+            return Ok(());
+        };
+        sqlx::query("UPDATE users SET avatar_blob_hash = NULL, updated_at = ? WHERE id = ?")
+            .bind(now_epoch_ms())
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        release_avatar_blob(&mut tx, user_id, &old_hash).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Typed settings for `GET /api/v1/settings`.
@@ -1396,6 +1598,7 @@ impl AuthService {
             jpeg_quality: resolved.jpeg_quality,
             png_level: resolved.png_level,
             strip_metadata: resolved.strip_metadata,
+            keep_original: resolved.keep_original,
             future_uploads_only: true,
         })
     }
@@ -1406,9 +1609,10 @@ impl AuthService {
     /// the full resolved settings. Overrides are stored as top-level
     /// keys in `users.settings` JSON (the storage
     /// [`resolve_preset`] already reads); a preset change updates the
-    /// `users.compression_preset` column. Any stored `keep_original`
-    /// key is dropped on write — the setting was removed in Phase 1
-    /// (item 1.15) and the original is always kept.
+    /// `users.compression_preset` column. `keep_original` is stored
+    /// the same way (review-fix item 11 reverses the Phase 1 removal):
+    /// the engine still models it, and the resolved value is what
+    /// `get_compression_settings` returns.
     pub async fn update_compression_settings(
         &self,
         user_id: &str,
@@ -1416,6 +1620,7 @@ impl AuthService {
         jpeg_quality: Option<u8>,
         png_level: Option<u8>,
         strip_metadata: Option<bool>,
+        keep_original: Option<bool>,
     ) -> AppResult<CompressionSettings> {
         if let Some(preset) = &preset {
             validate_compression_preset_name(preset)?;
@@ -1450,9 +1655,8 @@ impl AuthService {
         if let Some(strip) = strip_metadata {
             merged.insert("strip_metadata".to_string(), Value::from(strip));
         }
-        merged.remove("keep_original");
-        if let Some(nested) = merged.get_mut("compression").and_then(Value::as_object_mut) {
-            nested.remove("keep_original");
+        if let Some(keep) = keep_original {
+            merged.insert("keep_original".to_string(), Value::from(keep));
         }
         let new_preset = preset.unwrap_or(current_preset);
         let settings_json = serde_json::to_string(&settings)?;
@@ -2548,6 +2752,166 @@ mod tests {
         assert_eq!(usage.used_bytes, 0);
         assert_eq!(usage.total_bytes, DEFAULT_QUOTA_BYTES);
         assert!(usage.quota_user_editable);
+    }
+
+    #[tokio::test]
+    async fn keep_original_round_trips_through_compression_settings() {
+        // Review-fix item 11: the setting returns (the Phase 1
+        // removal is reversed). The default is the preset row's value
+        // (`true` for every preset in the data file); an explicit
+        // `false` is stored and resolved.
+        let service = test_service().await;
+        let profile = registered_user(&service).await;
+        let settings = service
+            .get_compression_settings(&profile.id)
+            .await
+            .expect("get must work");
+        assert!(settings.keep_original);
+        let updated = service
+            .update_compression_settings(&profile.id, None, None, None, None, Some(false))
+            .await
+            .expect("update must work");
+        assert!(!updated.keep_original);
+        let again = service
+            .get_compression_settings(&profile.id)
+            .await
+            .expect("get must work");
+        assert!(!again.keep_original);
+    }
+
+    #[tokio::test]
+    async fn email_lookup_returns_only_id_email_and_name() {
+        let service = test_service().await;
+        let profile = registered_user(&service).await;
+        let found = service
+            .lookup_user_by_email("ADA@example.com")
+            .await
+            .expect("lookup must work");
+        assert_eq!(found.id, profile.id);
+        assert_eq!(found.email, "ada@example.com");
+        assert_eq!(found.name, "Ada");
+        // No match: 404 with the `user.not_found` code.
+        let missing = service
+            .lookup_user_by_email("nobody@example.com")
+            .await
+            .expect_err("unknown email must miss");
+        assert_eq!(missing.code(), "user.not_found");
+        assert_eq!(missing.status_code(), axum::http::StatusCode::NOT_FOUND);
+        // A malformed email is a 422, not a 404.
+        assert!(matches!(
+            service.lookup_user_by_email("not-an-email").await,
+            Err(AppError::ValidationFailed { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn avatar_set_get_replace_delete() {
+        // A 1x1 transparent PNG (magic bytes `infer` recognises).
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let service = test_service().await;
+        let profile = registered_user(&service).await;
+        let dir = std::env::temp_dir().join(format!("od-avatar-test-{}", Id::new()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let blobs = crate::storage::LocalBlobStore::new(dir.join("blobs"));
+        // No avatar yet: no bytes, no URL in the profile.
+        assert!(
+            service
+                .avatar_bytes(&blobs, &profile.id)
+                .await
+                .expect("read must work")
+                .is_none()
+        );
+        assert!(
+            service
+                .get_typed_profile(&profile.id)
+                .await
+                .expect("profile must work")
+                .avatar_url
+                .is_none()
+        );
+        // A non-image is refused; an oversize image is refused.
+        assert!(matches!(
+            service
+                .set_avatar(&blobs, &profile.id, b"not an image")
+                .await,
+            Err(AppError::ValidationFailed { .. })
+        ));
+        let oversize = vec![0x89u8; (service.config.avatar_max_bytes + 1) as usize];
+        assert!(matches!(
+            service.set_avatar(&blobs, &profile.id, &oversize).await,
+            Err(AppError::PayloadTooLarge)
+        ));
+        // Set: bytes round-trip with the sniffed MIME, profile gains
+        // the URL, and the avatar bytes do not count toward quota.
+        let url = service
+            .set_avatar(&blobs, &profile.id, PNG_1X1)
+            .await
+            .expect("set must work");
+        assert_eq!(url, "/api/v1/account/avatar");
+        let (bytes, mime) = service
+            .avatar_bytes(&blobs, &profile.id)
+            .await
+            .expect("read must work")
+            .expect("avatar must exist");
+        assert_eq!(bytes, PNG_1X1);
+        assert_eq!(mime, "image/png");
+        assert_eq!(
+            service
+                .get_typed_profile(&profile.id)
+                .await
+                .expect("profile must work")
+                .avatar_url
+                .as_deref(),
+            Some("/api/v1/account/avatar")
+        );
+        let usage = service
+            .storage_usage(&profile.id)
+            .await
+            .expect("usage must work");
+        assert_eq!(usage.used_bytes, 0);
+        // Replace with the same bytes: still one avatar, one blob.
+        service
+            .set_avatar(&blobs, &profile.id, PNG_1X1)
+            .await
+            .expect("replace must work");
+        let refcount: i64 = sqlx::query_scalar("SELECT ref_count FROM blobs WHERE owner_id = ?")
+            .bind(&profile.id)
+            .fetch_one(service.db().pool())
+            .await
+            .expect("blob row must exist");
+        assert_eq!(refcount, 1);
+        // Delete: bytes gone, URL gone, refcount released.
+        service
+            .delete_avatar(&profile.id)
+            .await
+            .expect("delete must work");
+        assert!(
+            service
+                .avatar_bytes(&blobs, &profile.id)
+                .await
+                .expect("read must work")
+                .is_none()
+        );
+        assert!(
+            service
+                .get_typed_profile(&profile.id)
+                .await
+                .expect("profile must work")
+                .avatar_url
+                .is_none()
+        );
+        // Deleting again is a no-op success.
+        service
+            .delete_avatar(&profile.id)
+            .await
+            .expect("second delete must work");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

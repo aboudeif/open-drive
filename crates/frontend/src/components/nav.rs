@@ -13,15 +13,14 @@ use leptos_router::hooks::use_navigate;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    FileItem, NotificationItem, StorageUsage, get_storage_usage, get_unread_notification_count,
-    list_files_all, list_notifications, logout, mark_all_notifications_read,
-    mark_notification_read, persist_preferences, use_session,
+    NotificationItem, StorageUsage, get_storage_usage, get_unread_notification_count,
+    list_notifications, logout, mark_all_notifications_read, mark_notification_read,
+    persist_preferences, use_session,
 };
 use crate::click_outside::use_click_outside;
-use crate::components::file_name::FileName;
 use crate::components::icons::{Icon, Logo};
-use crate::components::search::{SearchBox, item_destination};
-use crate::constants::RECENT_MENU_MAX_ITEMS;
+use crate::components::search::SearchBox;
+use crate::constants::PERCENT_SCALE;
 use crate::format::{format_short_date_ms, format_size};
 use crate::i18n::{available_locales, set_locale, tr, tr_params, use_locale};
 use crate::theme::{Theme, set_theme, use_theme};
@@ -51,6 +50,46 @@ fn initials_for(email: &str, display_name: Option<&str>) -> String {
     first.to_uppercase().to_string()
 }
 
+/// Account avatar (review-fix round item 10): the uploaded
+/// photo when the user has one, else the initial-letter fallback.
+/// The image hides itself on a load error (e.g. the avatar was
+/// deleted) so a broken image never shows.
+#[component]
+pub fn UserAvatar(
+    avatar_url: Option<String>,
+    display_name: Option<String>,
+    email: String,
+    #[prop(optional)] size: &'static str,
+) -> impl IntoView {
+    let broken: RwSignal<bool> = RwSignal::new(false);
+    let size = if size.is_empty() { "medium" } else { size };
+    let initials = initials_for(&email, display_name.as_deref());
+    let has_avatar = avatar_url.is_some();
+    let url = avatar_url.unwrap_or_default();
+    view! {
+        <span class=format!("account-avatar account-avatar-{size}")>
+            <Show when=move || has_avatar && !broken.get() fallback=move || view! { <span class="account-avatar-initials">{initials.clone()}</span> }>
+                <img class="account-avatar-img" src=url.clone() alt="" on:error=move |_| broken.set(true) />
+            </Show>
+        </span>
+    }
+}
+
+/// Launcher grid items (review-fix round item 14): the 3×3 apps
+/// grid from the reference — label key, icon, destination. No
+/// Recent tile (Recent lives in empty search now).
+const LAUNCHER_ITEMS: [(&str, &str, &str); 9] = [
+    ("nav.files", "folder", "/files"),
+    ("nav.images", "image", "/images"),
+    ("nav.music", "audio", "/music"),
+    ("nav.videos", "video", "/videos"),
+    ("nav.activity", "activity", "/activity"),
+    ("files.favorites_title", "star", "/favorites"),
+    ("nav.settings", "gear", "/settings"),
+    ("settings.storage", "storage", "/settings?tab=storage"),
+    ("nav.shared_with_me", "share", "/shared-with-me"),
+];
+
 fn notification_text(item: &NotificationItem) -> String {
     let file = item.file_name.as_deref().unwrap_or("");
     match item.kind.as_str() {
@@ -71,15 +110,20 @@ pub fn Nav() -> AnyView {
     let theme = use_theme();
     let session = use_session();
     let navigate = use_navigate();
+    let navigate_for_launcher = navigate.clone();
+    let navigate_to = Callback::new(move |dest: String| {
+        navigate_for_launcher(&dest, Default::default());
+    });
     let storage_refresh = use_storage_refresh();
 
     let menu_open: RwSignal<bool> = RwSignal::new(false);
     let notif_open: RwSignal<bool> = RwSignal::new(false);
     let help_open: RwSignal<bool> = RwSignal::new(false);
     let mobile_nav_open: RwSignal<bool> = RwSignal::new(false);
-    // FL-50: the Recent menu behind the header grid icon.
-    let recent_open: RwSignal<bool> = RwSignal::new(false);
-    let recent_items: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
+    // Review-fix round item 14: the header grid icon opens
+    // the apps launcher (3×3 grid) — the FL-50 Recent menu is
+    // gone; Recent lives in empty search now.
+    let launcher_open: RwSignal<bool> = RwSignal::new(false);
 
     let storage: RwSignal<Option<StorageUsage>> = RwSignal::new(None);
     let unread_count: RwSignal<u64> = RwSignal::new(0);
@@ -100,9 +144,9 @@ pub fn Nav() -> AnyView {
         Callback::new(move |_| notif_open.set(false)),
     );
     use_click_outside(
-        recent_open.into(),
-        &[".recent-menu-wrap"],
-        Callback::new(move |_| recent_open.set(false)),
+        launcher_open.into(),
+        &[".launcher-menu-wrap"],
+        Callback::new(move |_| launcher_open.set(false)),
     );
 
     // Load factual storage usage and unread notifications whenever session
@@ -124,20 +168,20 @@ pub fn Nav() -> AnyView {
     let close_all = move |_| {
         menu_open.set(false);
         notif_open.set(false);
-        recent_open.set(false);
+        launcher_open.set(false);
     };
 
     let toggle_menu = move |ev: leptos::ev::MouseEvent| {
         ev.stop_propagation();
         notif_open.set(false);
-        recent_open.set(false);
+        launcher_open.set(false);
         menu_open.update(|open| *open = !*open);
     };
 
     let toggle_notif = move |ev: leptos::ev::MouseEvent| {
         ev.stop_propagation();
         menu_open.set(false);
-        recent_open.set(false);
+        launcher_open.set(false);
         let will_open = !notif_open.get();
         notif_open.set(will_open);
         if will_open {
@@ -152,41 +196,6 @@ pub fn Nav() -> AnyView {
                 notif_loading.set(false);
             });
         }
-    };
-
-    // FL-50: the header grid icon opens a Recent menu (max 20
-    // entries, most recent first); clicking an entry navigates to
-    // the item with the FL-03 highlight.
-    let toggle_recent = move |ev: leptos::ev::MouseEvent| {
-        ev.stop_propagation();
-        menu_open.set(false);
-        notif_open.set(false);
-        let will_open = !recent_open.get();
-        recent_open.set(will_open);
-        if will_open {
-            spawn_local(async move {
-                if let Ok(list) = list_files_all(None, None, Some("updated_at"), Some("desc")).await
-                {
-                    let mut items = list.items;
-                    items.truncate(RECENT_MENU_MAX_ITEMS);
-                    recent_items.set(items);
-                }
-            });
-        }
-    };
-
-    let open_recent_item = {
-        let navigate = navigate.clone();
-        Callback::new(move |item: FileItem| {
-            recent_open.set(false);
-            let dest = item_destination(
-                if item.is_folder() { "folder" } else { "file" },
-                item.category.as_deref(),
-                &item.id,
-                item.folder_id.as_deref().unwrap_or(""),
-            );
-            navigate(&dest, Default::default());
-        })
     };
 
     let mark_all_read = move |_| {
@@ -329,7 +338,7 @@ pub fn Nav() -> AnyView {
             </nav>
 
             <div class="sidebar-footer">
-                <A href="/settings#storage" attr:class="storage-card" on:click=move |_| mobile_nav_open.set(false)>
+                <A href="/settings?tab=storage" attr:class="storage-card" on:click=move |_| mobile_nav_open.set(false)>
                     <div class="storage-card-header">
                         <Icon kind="storage" />
                         <span>{move || tr("settings.storage")}</span>
@@ -361,7 +370,7 @@ pub fn Nav() -> AnyView {
                             let usage = storage.get();
                             let used = usage.as_ref().map(|s| s.used_bytes).unwrap_or(0);
                             let total = usage.as_ref().map(|s| s.total_bytes).unwrap_or(1).max(1);
-                            let pct = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                            let pct = ((used as f64 / total as f64) * PERCENT_SCALE).clamp(0.0, PERCENT_SCALE);
                             view! {
                                 <div class="storage-bar-track" aria-hidden="true">
                                     <div class="storage-bar-fill" style=format!("width: {pct:.1}%")></div>
@@ -401,7 +410,7 @@ pub fn Nav() -> AnyView {
                             ev.stop_propagation();
                             menu_open.set(false);
                             notif_open.set(false);
-                            recent_open.set(false);
+                            launcher_open.set(false);
                             help_open.set(true);
                         }
                     >
@@ -476,47 +485,70 @@ pub fn Nav() -> AnyView {
                         </Show>
                     </div>
 
-                    // FL-50: the header grid icon (the mockups' right-cluster
-                    // apps icon) opens the Recent menu — max 20, most
-                    // recent first; a click navigates with the FL-03 highlight.
-                    <div class="recent-menu-wrap" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
+                    // Review-fix round item 14: the header grid
+                    // icon opens the apps launcher — the reference's
+                    // 3×3 grid (Files, Images, Music, Videos,
+                    // Activity, Favorites, Settings, Storage,
+                    // Shared with me) + "Open in new tab" at the
+                    // bottom. NO Recent tile (Recent lives in
+                    // empty search now).
+                    <div class="launcher-menu-wrap" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
                         <button
                             type="button"
                             class="btn btn-icon header-circle-btn"
-                            data-testid="recent-menu-toggle"
-                            aria-label=move || tr("nav.recent")
-                            title=move || tr("nav.recent")
+                            data-testid="launcher-toggle"
+                            aria-label=move || tr("launcher.title")
+                            title=move || tr("launcher.title")
                             aria-haspopup="true"
-                            aria-expanded=move || recent_open.get().to_string()
-                            on:click=toggle_recent
+                            aria-expanded=move || launcher_open.get().to_string()
+                            on:click=move |ev| {
+                                ev.stop_propagation();
+                                menu_open.set(false);
+                                notif_open.set(false);
+                                launcher_open.update(|o| *o = !*o);
+                            }
                         >
                             <Icon kind="grid" />
                         </button>
-                        <Show when=move || recent_open.get() fallback=|| view! { <></> }>
-                            <div class="dropdown-menu recent-menu" role="menu" data-testid="recent-menu">
-                                <Show
-                                    when=move || !recent_items.get().is_empty()
-                                    fallback=|| view! {
-                                        <p class="hint recent-menu-empty">{move || tr("files.recent_empty")}</p>
-                                    }
-                                >
-                                    <For each=move || recent_items.get() key=|item| item.id.clone() let:item>
+                        <Show when=move || launcher_open.get() fallback=|| view! { <></> }>
+                            <div class="dropdown-menu launcher-menu" role="menu" data-testid="launcher-menu">
+                                <div class="launcher-grid">
+                                    <For each=move || LAUNCHER_ITEMS key=|(_, _, href)| *href let:item>
                                         {move || {
-                                            let click_item = item.clone();
-                                            let name = item.name.clone();
+                                            let (label_key, icon_kind, href) = item;
+                                            let destination = href.to_string();
                                             view! {
                                                 <button
                                                     type="button"
                                                     role="menuitem"
-                                                    title=name.clone()
-                                                    on:click=move |_| open_recent_item.run(click_item.clone())
+                                                    class="launcher-item"
+                                                    on:click=move |_| {
+                                                        launcher_open.set(false);
+                                                        navigate_to.run(destination.clone());
+                                                    }
                                                 >
-                                                    <span class="recent-menu-name" dir="auto"><FileName name=name.clone() /></span>
+                                                    <Icon kind=icon_kind />
+                                                    <span>{move || tr(label_key)}</span>
                                                 </button>
                                             }
                                         }}
                                     </For>
-                                </Show>
+                                </div>
+                                <button
+                                    type="button"
+                                    class="launcher-open-new-tab"
+                                    data-testid="launcher-open-new-tab"
+                                    on:click=move |_| {
+                                        launcher_open.set(false);
+                                        if let Some(window) = web_sys::window() {
+                                            let href = window.location().href().unwrap_or_default();
+                                            let _ = window.open_with_url_and_target(&href, "_blank");
+                                        }
+                                    }
+                                >
+                                    <Icon kind="external-link" />
+                                    <span>{move || tr("launcher.open_in_new_tab")}</span>
+                                </button>
                             </div>
                         </Show>
                     </div>
@@ -537,9 +569,12 @@ pub fn Nav() -> AnyView {
                                 aria-expanded=move || menu_open.get().to_string()
                                 on:click=toggle_menu
                             >
-                                <span class="account-avatar">
-                                    {move || session.get().map(|u| initials_for(&u.email, u.display_name.as_deref())).unwrap_or_else(|| "?".to_string())}
-                                </span>
+                                <UserAvatar
+                                    avatar_url=session.get().and_then(|u| u.avatar_url)
+                                    display_name=session.get().and_then(|u| u.display_name)
+                                    email=session.get().map(|u| u.email).unwrap_or_default()
+                                    size="small"
+                                />
                                 <span class="session-email" dir="ltr">
                                     {move || session.get().map(|u| u.email).unwrap_or_default()}
                                 </span>
@@ -562,9 +597,12 @@ pub fn Nav() -> AnyView {
                                 }
                             >
                                 <div class="account-menu-identity">
-                                    <span class="account-avatar account-avatar-lg">
-                                        {move || session.get().map(|u| initials_for(&u.email, u.display_name.as_deref())).unwrap_or_else(|| "?".to_string())}
-                                    </span>
+                                    <UserAvatar
+                                        avatar_url=session.get().and_then(|u| u.avatar_url)
+                                        display_name=session.get().and_then(|u| u.display_name)
+                                        email=session.get().map(|u| u.email).unwrap_or_default()
+                                        size="large"
+                                    />
                                     <div class="account-identity-text">
                                         <strong dir="ltr">
                                             {move || session.get().map(|u| u.email).unwrap_or_default()}
@@ -664,21 +702,40 @@ pub fn Nav() -> AnyView {
                                 </div>
 
                                 <div class="settings-menu-section">
-                                    // FL-40: Settings opens via router
-                                    // navigation, not an `<A>` href. The
-                                    // menu wrap stops click propagation,
-                                    // and leptos_router intercepts
-                                    // anchor clicks only through a
-                                    // window-level listener — so an
-                                    // `<A>` inside this wrap never
-                                    // reached the router and the browser
-                                    // did a full-document navigation.
-                                    // FL-52: Activity and Storage live
-                                    // in the sidebar already; they do
-                                    // not repeat here.
+                                    // Review-fix round item 10: the
+                                    // menu rows are Dashboard,
+                                    // Settings (a plain menu row, not
+                                    // a bordered box), and Storage
+                                    // (usage text + yellow progress
+                                    // bar + chevron, labeled
+                                    // "Storage" — no Free Plan label).
+                                    // Dashboard replaces the Activity
+                                    // row (it is the new statistics
+                                    // page); Settings opens via router
+                                    // navigation, not an `<A>` href
+                                    // (FL-40: the menu wrap stops
+                                    // click propagation, so an `<A>`
+                                    // inside it never reaches the
+                                    // router).
                                     <button
                                         type="button"
                                         class="settings-menu-link"
+                                        data-testid="account-menu-dashboard"
+                                        on:click={
+                                            let navigate = navigate.clone();
+                                            move |_| {
+                                                menu_open.set(false);
+                                                navigate("/dashboard", Default::default());
+                                            }
+                                        }
+                                    >
+                                        <Icon kind="dashboard" />
+                                        <span>{move || tr("dashboard.title")}</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="settings-menu-link"
+                                        data-testid="account-menu-settings"
                                         on:click={
                                             let navigate = navigate.clone();
                                             move |_| {
@@ -689,6 +746,55 @@ pub fn Nav() -> AnyView {
                                     >
                                         <Icon kind="gear" />
                                         <span>{move || tr("nav.settings")}</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="settings-menu-link account-menu-storage"
+                                        data-testid="account-menu-storage"
+                                        on:click={
+                                            let navigate = navigate.clone();
+                                            move |_| {
+                                                menu_open.set(false);
+                                                navigate("/settings?tab=storage", Default::default());
+                                            }
+                                        }
+                                    >
+                                        <Icon kind="storage" />
+                                        <span class="account-menu-storage-text">
+                                            <span>{move || tr("settings.storage")}</span>
+                                            <span class="hint">
+                                                {move || {
+                                                    let usage = storage.get();
+                                                    let used = usage.as_ref().map(|s| s.used_bytes).unwrap_or(0);
+                                                    let total = usage.as_ref().map(|s| s.total_bytes).unwrap_or(0);
+                                                    if total > 0 {
+                                                        tr_params(
+                                                            "settings.quota_used",
+                                                            &[("used", &format_size(used)), ("total", &format_size(total))],
+                                                        )
+                                                    } else {
+                                                        tr_params("storage.used_only", &[("used", &format_size(used))])
+                                                    }
+                                                }}
+                                            </span>
+                                            <Show
+                                                when=move || storage.get().map(|s| s.total_bytes).unwrap_or(0) != 0
+                                                fallback=|| view! { <></> }
+                                            >
+                                                {move || {
+                                                    let usage = storage.get();
+                                                    let used = usage.as_ref().map(|s| s.used_bytes).unwrap_or(0);
+                                                    let total = usage.as_ref().map(|s| s.total_bytes).unwrap_or(1).max(1);
+                                                    let pct = ((used as f64 / total as f64) * PERCENT_SCALE).clamp(0.0, PERCENT_SCALE);
+                                                    view! {
+                                                        <span class="storage-bar-track" aria-hidden="true">
+                                                            <span class="storage-bar-fill" style=format!("width: {pct:.1}%")></span>
+                                                        </span>
+                                                    }
+                                                }}
+                                            </Show>
+                                        </span>
+                                        <Icon kind="chevron-right" />
                                     </button>
                                 </div>
 

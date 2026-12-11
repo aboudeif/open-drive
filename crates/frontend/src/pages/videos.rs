@@ -116,9 +116,19 @@ pub fn VideosPage() -> impl IntoView {
                         <p class="page-subtitle">{move || tr("video.subtitle")}</p>
                     </div>
                 </div>
-                // FL-55: no standalone Upload button next to the Add
-                // menu — Upload lives inside Add only.
+                // Review-fix round item 5: the reference has an
+                // "Upload Video" button next to Add — it returns
+                // (the FL-55 removal is reversed for Videos).
                 <div class="page-header-actions" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
+                    <button
+                        type="button"
+                        class="btn btn-secondary"
+                        data-testid="header-upload-video-button"
+                        on:click=move |_| trigger_upload.run(())
+                    >
+                        <Icon kind="upload" />
+                        <span>{move || tr("video.upload")}</span>
+                    </button>
                     <div class="add-dropdown-wrap">
                         <button
                             type="button"

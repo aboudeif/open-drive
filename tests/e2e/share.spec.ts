@@ -7,7 +7,7 @@
 // - A password-protected link asks for the password first.
 import { expect, test } from '@playwright/test';
 import { loginAsNewUser } from './helpers/auth';
-import { createShareViaApi, uploadViaApi } from './helpers/api';
+import { createShareViaApi, registerViaApi, uploadViaApi } from './helpers/api';
 
 // Manually created browser contexts do not inherit the config baseURL,
 // so anonymous visits use an absolute URL built from the same env var.
@@ -22,8 +22,13 @@ test('viewer link: anonymous visitor sees and can download the file', async ({
   await page.goto('/files');
   const row = page.getByTestId('file-tile').filter({ hasText: file.name });
   await row.getByTestId('file-share').click();
+  // Link options (role, password, expiry, limit, label, hide-download)
+  // live under the dialog's Advanced tab (review-fix round item 13);
+  // the created link itself is shown back on the Share tab.
+  await page.getByRole('tab', { name: 'Advanced' }).click();
   await page.getByTestId('share-role').selectOption('viewer');
   await page.getByTestId('share-create').click();
+  await page.getByRole('tab', { name: 'Share' }).click();
   const linkInput = page.getByTestId('share-link');
   await expect(linkInput).toBeVisible();
   const link = await linkInput.inputValue();
@@ -57,7 +62,9 @@ test('revoked link denies the anonymous visitor', async ({ page, browser }) => {
   await page.goto('/files');
   const row = page.getByTestId('file-tile').filter({ hasText: file.name });
   await row.getByTestId('file-share').click();
+  await page.getByRole('tab', { name: 'Advanced' }).click();
   await page.getByTestId('share-create').click();
+  await page.getByRole('tab', { name: 'Share' }).click();
   const link = await page.getByTestId('share-link').inputValue();
 
   const anon = await browser.newContext();
@@ -90,6 +97,34 @@ test('password-protected link asks for the password first', async ({ page, brows
   await anonPage.getByTestId('share-unlock').click();
   await expect(anonPage.getByTestId('share-download')).toBeVisible();
   await anon.close();
+});
+
+test('share by email: lookup matches a user; unknown email shows not-found', async ({
+  page,
+}) => {
+  await loginAsNewUser(page);
+  const other = await registerViaApi(page.request, 'e2e-grantee');
+  const file = await uploadViaApi(page.request, 'email-shared.txt', Buffer.from('x'));
+  await page.goto('/files');
+  const row = page.getByTestId('file-tile').filter({ hasText: file.name });
+  await row.getByTestId('file-share').click();
+
+  // Unknown email: not-found state, and Share stays disabled.
+  await page.getByTestId('share-grantee-email').fill('nobody@example.invalid');
+  await expect(page.getByText('No user with this email.')).toBeVisible();
+  await expect(page.getByTestId('share-grant-create')).toBeDisabled();
+
+  // Known email: the matched user is shown by name + email, and the
+  // grant can be created; the grant row shows the resolved name, never
+  // a raw user id.
+  await page.getByTestId('share-grantee-email').fill(other.email);
+  await expect(page.getByText(`E2E User (${other.email})`)).toBeVisible();
+  await expect(page.getByTestId('share-grant-create')).toBeEnabled();
+  await page.getByTestId('share-grant-create').click();
+  await expect(page.getByText('Shared.')).toBeVisible();
+  const grant = page.getByTestId('share-grant-row').filter({ hasText: other.email });
+  await expect(grant).toBeVisible();
+  await expect(grant).toContainText('E2E User');
 });
 
 test('uploader (file-drop) link shows an upload box and no listing', async ({

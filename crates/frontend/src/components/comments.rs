@@ -12,10 +12,11 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
-    ApiError, Comment, delete_comment, edit_comment, list_comments, mark_comments_read,
-    post_comment, post_reply, use_session,
+    ApiError, Comment, delete_comment, edit_comment, list_comments, post_comment, post_reply,
+    use_session,
 };
 use crate::constants::COMMENT_MAX_CHARS;
+use crate::format::format_datetime_ms;
 use crate::i18n::tr;
 
 /// Comments panel for one file.
@@ -23,10 +24,6 @@ use crate::i18n::tr;
 pub fn CommentsPanel(file_id: String) -> impl IntoView {
     let session = use_session();
     let comments: RwSignal<Vec<Comment>> = RwSignal::new(Vec::new());
-    // Ids newer than the read marker, in list order (FR-M5). Computed
-    // at load: everything after `last_read_comment_id`, or everything
-    // when no marker exists yet.
-    let unread_ids: RwSignal<Vec<String>> = RwSignal::new(Vec::new());
     let new_body: RwSignal<String> = RwSignal::new(String::new());
     let error: RwSignal<Option<ApiError>> = RwSignal::new(None);
     let file_id_for_load = file_id.clone();
@@ -40,28 +37,12 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
         spawn_local(async move {
             match list_comments(&file_id).await {
                 Ok(response) => {
-                    // Advance the read marker to the newest comment
-                    // (best effort; FR-M5).
-                    if let Some(newest) = response.comments.last() {
-                        let newest_id = newest.id.clone();
-                        let file_id = file_id.clone();
-                        spawn_local(async move {
-                            let _ = mark_comments_read(&file_id, &newest_id).await;
-                        });
-                    }
-                    let ids: Vec<String> = response
-                        .comments
-                        .iter()
-                        .map(|comment| comment.id.clone())
-                        .collect();
-                    let unread: Vec<String> = match &response.last_read_comment_id {
-                        None => ids,
-                        Some(last) => match ids.iter().position(|id| id == last) {
-                            Some(position) => ids.into_iter().skip(position + 1).collect(),
-                            None => ids,
-                        },
-                    };
-                    unread_ids.set(unread);
+                    // B1b: listing advances the read marker
+                    // (forward-only), so opening the Comments tab is
+                    // already marking read — no explicit mark-read
+                    // call here. Unread state comes from each
+                    // comment's server `is_unread` flag (see
+                    // CommentRow), not from the pre-read marker.
                     comments.set(response.comments);
                 }
                 Err(err) => error.set(Some(err)),
@@ -124,7 +105,6 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
                         <CommentThread
                             thread=thread
                             comments=comments
-                            unread_ids=unread_ids
                             my_id=my_id()
                             file_id=file_id_for_list.get_untracked()
                             on_changed=load
@@ -163,7 +143,6 @@ pub fn CommentsPanel(file_id: String) -> impl IntoView {
 fn CommentThread(
     thread: Comment,
     comments: RwSignal<Vec<Comment>>,
-    unread_ids: RwSignal<Vec<String>>,
     my_id: Option<String>,
     file_id: String,
     #[prop(into)] on_changed: Callback<()>,
@@ -255,7 +234,6 @@ fn CommentThread(
                 comments=comments
                 my_id=my_id.clone()
                 file_id=file_id.clone()
-                unread_ids=unread_ids
                 on_changed=on_changed
             />
             <ul class="comment-replies">
@@ -266,33 +244,36 @@ fn CommentThread(
                             comments=comments
                             my_id=my_id.clone()
                             file_id=file_id.clone()
-                            unread_ids=unread_ids
                             on_changed=on_changed
                         />
                     </li>
                 </For>
             </ul>
             <Show when=move || !is_resolved() fallback=|| view! { <p class="hint">{move || tr("comments.resolved")}</p> }>
-                <button
-                    type="button"
-                    class="btn"
-                    data-testid="comment-reply-toggle"
-                    on:click=move |_| replying.set(true)
-                >{move || tr("comments.reply")}</button>
-                <button
-                    type="button"
-                    class="btn"
-                    data-testid="comment-resolve"
-                    on:click=move |_| resolve_action.run("resolve")
-                >{move || tr("comments.resolve")}</button>
+                <div class="comment-actions">
+                    <button
+                        type="button"
+                        class="btn"
+                        data-testid="comment-reply-toggle"
+                        on:click=move |_| replying.set(true)
+                    >{move || tr("comments.reply")}</button>
+                    <button
+                        type="button"
+                        class="btn"
+                        data-testid="comment-resolve"
+                        on:click=move |_| resolve_action.run("resolve")
+                    >{move || tr("comments.resolve")}</button>
+                </div>
             </Show>
             <Show when=move || is_resolved() fallback=|| view! { <></> }>
-                <button
-                    type="button"
-                    class="btn"
-                    data-testid="comment-reopen"
-                    on:click=move |_| reopen_action.run("reopen")
-                >{move || tr("comments.reopen")}</button>
+                <div class="comment-actions">
+                    <button
+                        type="button"
+                        class="btn"
+                        data-testid="comment-reopen"
+                        on:click=move |_| reopen_action.run("reopen")
+                    >{move || tr("comments.reopen")}</button>
+                </div>
             </Show>
             <Show when=move || replying.get() fallback=|| view! { <></> }>
                 <div class="comment-form">
@@ -318,14 +299,16 @@ fn CommentThread(
 }
 
 /// One comment row: body or tombstone, edit/delete for the author,
-/// unread marker when newer than the read marker (FR-M5).
+/// unread marker from the server `is_unread` flag (FR-M5).
+/// B1b: `is_unread` is true for the caller's own just-posted comment
+/// until the next listing, so the badge is suppressed on the
+/// author's own comments.
 #[component]
 fn CommentRow(
     comment: Comment,
     comments: RwSignal<Vec<Comment>>,
     my_id: Option<String>,
     file_id: String,
-    unread_ids: RwSignal<Vec<String>>,
     #[prop(into)] on_changed: Callback<()>,
 ) -> impl IntoView {
     let editing: RwSignal<bool> = RwSignal::new(false);
@@ -368,16 +351,42 @@ fn CommentRow(
             .map(|item| item.edited_at.is_some())
             .unwrap_or(was_edited_initial)
     };
-    // Read once at render: `unread_ids` is set just before the comments
-    // that render this row, and a reload re-creates the row.
-    let is_unread = unread_ids.get().contains(&comment.id);
-    let author = comment
-        .author_label
-        .clone()
-        .unwrap_or_else(|| comment.author_id.clone());
+    // Live reads from the shared `comments` signal (same pattern as
+    // body/deleted/edited above): the row re-renders from the latest
+    // listing, so unread/author/avatar never go stale.
+    let is_unread = move || {
+        let id = comment_id_for_current.get();
+        let flagged = comments
+            .get()
+            .into_iter()
+            .find(|item| item.id == id)
+            .map(|item| item.is_unread)
+            .unwrap_or(comment.is_unread);
+        // B1b: suppress the badge on the author's own comments.
+        flagged && !is_author
+    };
+    let author_name = move || {
+        let id = comment_id_for_current.get();
+        comments
+            .get()
+            .into_iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.author_label.clone())
+            .unwrap_or_else(|| tr("comments.unknown_user"))
+    };
+    let avatar_broken: RwSignal<bool> = RwSignal::new(false);
+    let avatar_url = move || {
+        let id = comment_id_for_current.get();
+        comments
+            .get()
+            .into_iter()
+            .find(|item| item.id == id)
+            .and_then(|item| item.author_avatar_url.clone())
+    };
     // Precomputed display values: the view's `move` closures each take
     // their own copy, so none of them moves the `comment` itself.
-    let created_at = crate::format::format_timestamp_ms(comment.created_at);
+    // The timestamp uses the locale date formatting — never raw ISO.
+    let created_at = format_datetime_ms(comment.created_at);
     let comment_id_for_edit = comment.id.clone();
     let comment_id_for_delete = comment.id.clone();
     let file_id_for_edit = file_id.clone();
@@ -419,12 +428,20 @@ fn CommentRow(
     view! {
         <div class="comment" class:unread=is_unread data-testid="comment">
             <p class="comment-meta">
-                <span>{author}</span>
+                <Show when=move || avatar_url().is_some() && !avatar_broken.get() fallback=|| view! { <></> }>
+                    <img
+                        class="comment-avatar"
+                        src=move || avatar_url().unwrap_or_default()
+                        alt=""
+                        on:error=move |_| avatar_broken.set(true)
+                    />
+                </Show>
+                <span>{author_name}</span>
                 <span>{created_at}</span>
                 <Show when=move || current_edited() fallback=|| view! { <></> }>
                     <span>{move || tr("comments.edited")}</span>
                 </Show>
-                <Show when=move || is_unread fallback=|| view! { <></> }>
+                <Show when=is_unread fallback=|| view! { <></> }>
                     <span class="badge">{move || tr("comments.unread")}</span>
                 </Show>
             </p>
@@ -462,12 +479,14 @@ fn CommentRow(
                 <p class="comment-deleted" data-testid="comment-deleted">{move || tr("comments.deleted")}</p>
             </Show>
             <Show when=move || is_author && !current_deleted() fallback=|| view! { <></> }>
-                <button type="button" class="btn" data-testid="comment-edit" on:click=move |_| { edit_body.set(current_body()); editing.set(true); }>
-                    {move || tr("comments.edit")}
-                </button>
-                <button type="button" class="btn btn-danger" data-testid="comment-delete" on:click=move |_| delete.run(())>
-                    {move || tr("comments.delete")}
-                </button>
+                <div class="comment-actions">
+                    <button type="button" class="btn" data-testid="comment-edit" on:click=move |_| { edit_body.set(current_body()); editing.set(true); }>
+                        {move || tr("comments.edit")}
+                    </button>
+                    <button type="button" class="btn btn-danger" data-testid="comment-delete" on:click=move |_| delete.run(())>
+                        {move || tr("comments.delete")}
+                    </button>
+                </div>
             </Show>
             <Show when=move || error.get().is_some() fallback=|| view! { <></> }>
                 <p class="error" role="alert">

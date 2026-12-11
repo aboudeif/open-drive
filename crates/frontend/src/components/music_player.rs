@@ -1,18 +1,25 @@
 //! Music view (`music.png`, redesign §9):
-//! - Global route-persistent `AudioPlayer` with queue, shuffle, repeat,
-//!   previous/next, seek, and volume controls
+//! - `AudioPlayer` with queue, shuffle, repeat, previous/next,
+//!   seek, and volume controls; the `<audio>` element lives in the
+//!   Now Playing panel (review-fix round item 7 — the duplicate
+//!   bottom mini-player is gone, only the panel player remains)
 //! - Track table (or grid) with artwork thumbnails, bidi title/artist/album,
-//!   duration, size, selection checkboxes, context menus, and `canPlayType()`
-//!   download fallback
+//!   duration, size, selection checkboxes, and context menus
 //! - Right-side Now Playing card with artwork, waveform scrubber, queue
-//!   controls, favorite button, and expandable Track Info.
+//!   controls, favorite button (a heart, per the reference), and
+//!   expandable Track Info.
+//! - Content chips: Songs, Albums, Artists, Playlists, Genres
+//!   (Playlists from the API; Genres/Albums/Artists from metadata).
 
 use std::collections::HashSet;
 
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{FileItem, add_favorite, remove_favorite};
+use crate::api::{
+    FileItem, Playlist, add_favorite, add_playlist_file, create_playlist, delete_playlist,
+    get_playlist, list_playlists, remove_favorite, remove_playlist_file,
+};
 use crate::click_outside::use_click_outside;
 use crate::components::dialogs::{
     MediaSelectionBar, NodeDialogs, NodeInspectorTabs, NodeModalState,
@@ -20,7 +27,10 @@ use crate::components::dialogs::{
 use crate::components::file_browser::NodeContextMenu;
 use crate::components::file_name::FileName;
 use crate::components::icons::Icon;
+use crate::components::select_all::SelectAllCheckbox;
+use crate::components::sort_pill::SortPill;
 use crate::constants::{
+    MEDIA_VOLUME_STEP, MUSIC_SEEK_STEP_SECS, PLAYLIST_NAME_MAX_CHARS,
     PREV_TRACK_RESTART_THRESHOLD_SECS, THUMBNAIL_REFERENCE_PX, VOLUME_MUTE_EPSILON,
     VOLUME_UNMUTE_RESTORE, WAVEFORM_BAR_COUNT, WAVEFORM_BAR_HEIGHT_OFFSET,
     WAVEFORM_BAR_HEIGHT_RANGE_PCT, WAVEFORM_BAR_HEIGHT_STEP, WAVEFORM_BAR_MIN_HEIGHT_PCT,
@@ -34,20 +44,23 @@ use crate::i18n::tr;
 pub enum GroupBy {
     Album,
     Artist,
+    Genre,
 }
 
-/// Group tracks by album or artist (FL-28, pure, client-side only —
-/// no Playlists/Genres data exists). Groups sort alphabetically by
-/// the group name; tracks without the grouping tag go in the
-/// `None` (unknown) group, which sorts LAST. The view renders the
-/// unknown label from the locale (`music.unknown_album` /
-/// `music.unknown_artist`).
+/// Group tracks by album, artist, or genre (FL-28 + review-fix
+/// round item 7, pure, client-side only — the genre comes from the
+/// file's `genre` metadata). Groups sort alphabetically by the
+/// group name; tracks without the grouping tag go in the `None`
+/// (unknown) group, which sorts LAST. The view renders the unknown
+/// label from the locale (`music.unknown_album` /
+/// `music.unknown_artist` / `music.unknown_genre`).
 pub fn group_tracks(tracks: &[FileItem], by: GroupBy) -> Vec<(Option<String>, Vec<FileItem>)> {
     let mut groups: Vec<(Option<String>, Vec<FileItem>)> = Vec::new();
     for track in tracks {
         let key = match by {
             GroupBy::Album => track.album.clone(),
             GroupBy::Artist => track.artist.clone(),
+            GroupBy::Genre => track.genre.clone(),
         }
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -80,9 +93,11 @@ pub fn track_display_title(track: &FileItem) -> AnyView {
     }
 }
 
-/// Global audio selection & queue state. The `<audio>` element lives once
-/// in the app shell (`PersistentMusicPlayer`), so playback survives
-/// route navigation while the app remains open.
+/// Audio selection & queue state. The `<audio>` element lives in
+/// the Now Playing panel (review-fix round item 7: the duplicate
+/// bottom mini-player was removed — only the panel player
+/// remains), so playback is bound to the Music view; the queue
+/// state itself is still provided at the app root.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioPlayer {
     pub current: RwSignal<Option<FileItem>>,
@@ -96,6 +111,10 @@ pub struct AudioPlayer {
     pub shuffle: RwSignal<bool>,
     pub repeat: RwSignal<bool>,
     pub pending_seek: RwSignal<Option<f64>>,
+    /// True only when the current track's `<audio>` element fired
+    /// a real error (review-fix round item 7): the "cannot play"
+    /// notice shows only then — never on a `canPlayType` guess.
+    pub playback_failed: RwSignal<bool>,
     pub audio_ref: NodeRef<leptos::html::Audio>,
 }
 
@@ -112,6 +131,7 @@ pub fn provide_audio_player() -> AudioPlayer {
         shuffle: RwSignal::new(false),
         repeat: RwSignal::new(false),
         pending_seek: RwSignal::new(None),
+        playback_failed: RwSignal::new(false),
         audio_ref: NodeRef::new(),
     };
     provide_context(player);
@@ -261,119 +281,6 @@ impl AudioPlayer {
     }
 }
 
-/// Global persistent audio mini-player rendered once in the app shell.
-#[component]
-pub fn PersistentMusicPlayer() -> impl IntoView {
-    let player = use_audio_player();
-
-    view! {
-        <Show when=move || player.current.get().is_some() fallback=|| view! { <></> }>
-            <aside class="persistent-audio-player" data-testid="persistent-music-player">
-                <div class="persistent-track-art">
-                    {move || match player.current.get() {
-                        Some(track) if track.has_artwork => {
-                            let thumb = track.small_thumbnail_url();
-                            view! { <img src=thumb alt="" /> }.into_any()
-                        }
-                        _ => view! { <Icon kind="audio" /> }.into_any(),
-                    }}
-                </div>
-                <div class="persistent-track-meta">
-                    <strong dir="auto">
-                        {move || player.current.get().map(|t| t.track_title()).unwrap_or_default()}
-                    </strong>
-                    <span dir="auto">
-                        {move || player.current.get().and_then(|t| t.artist).unwrap_or_default()}
-                    </span>
-                </div>
-                <div class="persistent-controls">
-                    <button type="button" class="btn btn-icon" aria-label=move || tr("music.previous") on:click=move |_| player.prev_track()>
-                        <Icon kind="skip-back" />
-                    </button>
-                    <button type="button" class="btn btn-icon" aria-label=move || tr("music.next") on:click=move |_| player.next_track()>
-                        <Icon kind="skip-forward" />
-                    </button>
-                </div>
-                <audio
-                    node_ref=player.audio_ref
-                    controls
-                    preload="metadata"
-                    data-testid="persistent-audio-element"
-                    src=move || player.current.get().map(|t| t.content_url("original")).unwrap_or_default()
-                    on:loadedmetadata=move |_| {
-                        if let Some(el) = player.audio_ref.get_untracked() {
-                            let media: &web_sys::HtmlMediaElement = el.as_ref();
-                            let dur = media.duration();
-                            if dur.is_finite() && dur > 0.0 {
-                                player.duration.set(dur);
-                            }
-                            if let Some(seek_sec) = player.pending_seek.get_untracked() {
-                                player.pending_seek.set(None);
-                                media.set_current_time(seek_sec);
-                                player.current_time.set(seek_sec);
-                            }
-                            media.set_volume(player.volume.get_untracked());
-                            media.set_muted(player.muted.get_untracked());
-                            if player.is_playing.get_untracked() {
-                                let _ = media.play();
-                            }
-                        }
-                    }
-                    on:timeupdate=move |_| {
-                        if let Some(el) = player.audio_ref.get_untracked() {
-                            let media: &web_sys::HtmlMediaElement = el.as_ref();
-                            player.current_time.set(media.current_time());
-                        }
-                    }
-                    on:play=move |_| player.is_playing.set(true)
-                    on:pause=move |_| player.is_playing.set(false)
-                    on:ended=move |_| {
-                        if player.repeat.get_untracked() && player.queue.get_untracked().len() <= 1 {
-                            player.seek_to(0.0);
-                            if let Some(el) = player.audio_ref.get_untracked() {
-                                let media: &web_sys::HtmlMediaElement = el.as_ref();
-                                let _ = media.play();
-                            }
-                        } else {
-                            player.next_track();
-                        }
-                    }
-                />
-                <button
-                    type="button"
-                    class="btn btn-icon"
-                    aria-label=move || tr("common.close")
-                    on:click=move |_| {
-                        if let Some(el) = player.audio_ref.get_untracked() {
-                            let media: &web_sys::HtmlMediaElement = el.as_ref();
-                            let _ = media.pause();
-                        }
-                        player.is_playing.set(false);
-                        player.current.set(None);
-                    }
-                >
-                    <Icon kind="close" />
-                </button>
-            </aside>
-        </Show>
-    }
-}
-
-fn audio_format_bucket(item: &FileItem) -> &'static str {
-    let mime = item.mime().to_ascii_lowercase();
-    if mime.contains("mpeg") || mime.contains("mp3") {
-        "mp3"
-    } else if mime.contains("wav") {
-        "wav"
-    } else if mime.contains("flac") {
-        "flac"
-    } else if mime.contains("ogg") || mime.contains("opus") {
-        "ogg"
-    } else {
-        "other"
-    }
-}
-
 /// Track list + right-side Now Playing panel for audio files.
 #[component]
 pub fn MusicPlayer(
@@ -385,12 +292,43 @@ pub fn MusicPlayer(
     let selected: RwSignal<Option<String>> = RwSignal::new(initial_selected.get_untracked());
     let filter: RwSignal<String> = RwSignal::new("all".to_string());
     let sort: RwSignal<String> = RwSignal::new("modified".to_string());
+    let sort_asc: RwSignal<bool> = RwSignal::new(false);
     let grid_view: RwSignal<bool> = RwSignal::new(false);
     let display_tracks: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
     let selected_ids: RwSignal<HashSet<String>> = RwSignal::new(HashSet::new());
     let open_context_id: RwSignal<Option<String>> = RwSignal::new(None);
     let track_info_open: RwSignal<bool> = RwSignal::new(false);
     let modals = NodeModalState::new();
+    // Review-fix round item 7: playlists come from the API.
+    let playlists: RwSignal<Vec<Playlist>> = RwSignal::new(Vec::new());
+    let playlist_error: RwSignal<Option<String>> = RwSignal::new(None);
+    let selected_playlist: RwSignal<Option<Playlist>> = RwSignal::new(None);
+    let playlist_tracks: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
+    let new_playlist_name: RwSignal<String> = RwSignal::new(String::new());
+    let show_new_playlist: RwSignal<bool> = RwSignal::new(false);
+    let show_add_tracks: RwSignal<bool> = RwSignal::new(false);
+    let add_track_ids: RwSignal<HashSet<String>> = RwSignal::new(HashSet::new());
+
+    let load_playlists = Callback::new(move |_| {
+        spawn_local(async move {
+            match list_playlists().await {
+                Ok(list) => playlists.set(list),
+                Err(err) => playlist_error.set(Some(err.locale_key())),
+            }
+        });
+    });
+    load_playlists.run(());
+
+    let open_playlist = Callback::new(move |playlist: Playlist| {
+        let id = playlist.id.clone();
+        selected_playlist.set(Some(playlist));
+        spawn_local(async move {
+            match get_playlist(&id).await {
+                Ok(detail) => playlist_tracks.set(detail.files),
+                Err(err) => playlist_error.set(Some(err.locale_key())),
+            }
+        });
+    });
 
     let reload_cb: Callback<()> = on_reload.unwrap_or_else(|| Callback::new(|_| {}));
 
@@ -423,19 +361,29 @@ pub fn MusicPlayer(
         }
     });
 
+    // A new track clears a stale playback failure (the notice is
+    // per-track: it shows only while THIS track genuinely failed).
     Effect::new(move |_| {
-        let f = filter.get();
+        let _ = player.current.get();
+        player.playback_failed.set(false);
+    });
+
+    Effect::new(move |_| {
+        let s = sort.get();
+        let asc = sort_asc.get();
         let mut list = tracks.get();
-        list.retain(|t| match f.as_str() {
-            "favorites" => t.is_favorite,
-            "mp3" | "wav" | "flac" => audio_format_bucket(t) == f.as_str(),
-            "other" => matches!(audio_format_bucket(t), "ogg" | "other"),
-            _ => true,
-        });
-        match sort.get().as_str() {
+        // No content filtering here: Songs shows the full list and
+        // Albums/Artists/Genres group it in the view; Playlists
+        // render the playlist browser instead (review-fix round
+        // item 7 — the old extension buckets are gone).
+        match s.as_str() {
             "name" => list.sort_by_cached_key(|t| t.track_title().to_lowercase()),
-            "size" => list.sort_by_key(|t| std::cmp::Reverse(t.size_bytes)),
-            _ => list.sort_by_key(|t| std::cmp::Reverse(t.updated_at)),
+            "size" => list.sort_by_key(|t| t.size_bytes),
+            "created" => list.sort_by_key(|t| t.created_at),
+            _ => list.sort_by_key(|t| t.updated_at),
+        }
+        if !asc {
+            list.reverse();
         }
         if selected
             .get_untracked()
@@ -458,6 +406,27 @@ pub fn MusicPlayer(
         if let Some(idx) = list.iter().position(|t| t.id == track_id) {
             selected.set(Some(track_id));
             player.play_in_queue(list, idx);
+        }
+    });
+
+    // Playback from an open playlist uses the playlist's own
+    // track list as the queue (not the library list).
+    let play_playlist_track = Callback::new(move |track_id: String| {
+        let list = playlist_tracks.get_untracked();
+        if let Some(idx) = list.iter().position(|t| t.id == track_id) {
+            selected.set(Some(track_id));
+            player.play_in_queue(list, idx);
+        }
+    });
+
+    let remove_playlist_track = Callback::new(move |track_id: String| {
+        if let Some(playlist) = selected_playlist.get_untracked() {
+            let playlist_id = playlist.id.clone();
+            spawn_local(async move {
+                if remove_playlist_file(&playlist_id, &track_id).await.is_ok() {
+                    open_playlist.run(playlist);
+                }
+            });
         }
     });
 
@@ -503,12 +472,8 @@ pub fn MusicPlayer(
                 <div class="filter-chips">
                     <button type="button" class:chip-active=move || filter.get() == "all" on:click=move |_| filter.set("all".to_string())>
                         <Icon kind="audio" />
-                        <span>{move || format!("{} ({})", tr("files.filter_all"), tracks.get().len())}</span>
+                        <span>{move || format!("{} ({})", tr("music.songs"), tracks.get().len())}</span>
                     </button>
-                    // FL-28: Albums/Artists are CLIENT-SIDE groupings
-                    // over the existing metadata. No Playlists/Genres
-                    // chips — that data does not exist. There is no
-                    // separate "Songs" chip: All IS the songs list.
                     <button type="button" class:chip-active=move || filter.get() == "albums" on:click=move |_| filter.set("albums".to_string())>
                         <Icon kind="folder" />
                         <span>{move || tr("music.albums")}</span>
@@ -517,38 +482,37 @@ pub fn MusicPlayer(
                         <Icon kind="audio" />
                         <span>{move || tr("music.artists")}</span>
                     </button>
-                    <button type="button" class:chip-active=move || filter.get() == "mp3" on:click=move |_| filter.set("mp3".to_string())>{move || tr("format.mp3")}</button>
-                    <button type="button" class:chip-active=move || filter.get() == "wav" on:click=move |_| filter.set("wav".to_string())>{move || tr("format.wav")}</button>
-                    <button type="button" class:chip-active=move || filter.get() == "flac" on:click=move |_| filter.set("flac".to_string())>{move || tr("format.flac")}</button>
-                    <button type="button" class:chip-active=move || filter.get() == "other" on:click=move |_| filter.set("other".to_string())>{move || tr("files.filter_other")}</button>
-                    <button type="button" class:chip-active=move || filter.get() == "favorites" on:click=move |_| filter.set("favorites".to_string())>
-                        <Icon kind="star" />
-                        <span>{move || tr("files.favorites_title")}</span>
+                    <button type="button" class:chip-active=move || filter.get() == "playlists" on:click=move |_| filter.set("playlists".to_string())>
+                        <Icon kind="list" />
+                        <span>{move || tr("music.playlists")}</span>
+                    </button>
+                    <button type="button" class:chip-active=move || filter.get() == "genres" on:click=move |_| filter.set("genres".to_string())>
+                        <Icon kind="tag" />
+                        <span>{move || tr("music.genres")}</span>
                     </button>
                 </div>
                 <div class="toolbar-controls">
+                    <SelectAllCheckbox items=display_tracks selected_ids=selected_ids />
+                    <SortPill
+                        sort=sort
+                        ascending=sort_asc
+                        on_change=Callback::new(|_| {})
+                    />
                     <div class="view-toggle">
                         <button type="button" class:chip-active=move || grid_view.get() aria-label=move || tr("files.grid_view") title=move || tr("files.grid_view") on:click=move |_| grid_view.set(true)><Icon kind="grid" /></button>
                         <button type="button" class:chip-active=move || !grid_view.get() aria-label=move || tr("files.list_view") title=move || tr("files.list_view") on:click=move |_| grid_view.set(false)><Icon kind="list" /></button>
                     </div>
-                    <label class="toolbar-sort">
-                        <span class="visually-hidden">{move || tr("files.sort_modified")}</span>
-                        <select prop:value=move || sort.get() on:change=move |ev| sort.set(event_target_value(&ev))>
-                            <option value="modified">{move || tr("files.sort_modified")}</option>
-                            <option value="name">{move || tr("files.sort_name")}</option>
-                            <option value="size">{move || tr("files.sort_size")}</option>
-                        </select>
-                    </label>
                 </div>
             </div>
 
-            // FL-28: in Albums/Artists mode the tracks render as
-            // grouped sections (one table per album/artist). The
-            // grid/list toggle does not apply to grouped sections —
-            // they always render as tables (the mockup's library
-            // table). Group labels come from real tag data only.
+            // FL-28 + review-fix round item 7: in Albums/Artists/
+            // Genres mode the tracks render as grouped sections
+            // (one table per album/artist/genre). The grid/list
+            // toggle does not apply to grouped sections — they
+            // always render as tables (the mockup's library table).
+            // Group labels come from real tag data only.
             <Show
-                when=move || (filter.get() == "albums" || filter.get() == "artists") && !display_tracks.get().is_empty()
+                when=move || (filter.get() == "albums" || filter.get() == "artists" || filter.get() == "genres") && !display_tracks.get().is_empty()
                 fallback=|| view! { <></> }
             >
                 <div class="music-groups">
@@ -556,6 +520,7 @@ pub fn MusicPlayer(
                         each=move || match filter.get().as_str() {
                             "albums" => group_tracks(&display_tracks.get(), GroupBy::Album),
                             "artists" => group_tracks(&display_tracks.get(), GroupBy::Artist),
+                            "genres" => group_tracks(&display_tracks.get(), GroupBy::Genre),
                             _ => Vec::new(),
                         }
                         key=|group| group.0.clone().unwrap_or_default()
@@ -565,10 +530,10 @@ pub fn MusicPlayer(
                             let tracks_in_group = group.1.clone();
                             let group_count = tracks_in_group.len();
                             let group_label = group.0.clone().unwrap_or_else(|| {
-                                tr(if filter.get() == "albums" {
-                                    "music.unknown_album"
-                                } else {
-                                    "music.unknown_artist"
+                                tr(match filter.get().as_str() {
+                                    "albums" => "music.unknown_album",
+                                    "artists" => "music.unknown_artist",
+                                    _ => "music.unknown_genre",
                                 })
                             });
                             view! {
@@ -581,7 +546,10 @@ pub fn MusicPlayer(
                                         <table class="track-list">
                                             <thead>
                                                 <tr>
-                                                    <th>{move || tr("music.title_col")}</th>
+                                                    <th>
+                                                        <SelectAllCheckbox items=display_tracks selected_ids=selected_ids />
+                                                        {move || tr("music.title_col")}
+                                                    </th>
                                                     <th>{move || tr("music.artist")}</th>
                                                     <th>{move || tr("music.album")}</th>
                                                     <th>{move || tr("music.duration")}</th>
@@ -622,8 +590,217 @@ pub fn MusicPlayer(
                 </div>
             </Show>
 
+            // Review-fix round item 7: the Playlists browser — the
+            // playlist list, an open playlist's tracks (with
+            // add/remove), and the create form. All data is the API.
+            <Show when=move || filter.get() == "playlists" fallback=|| view! { <></> }>
+                <div class="music-playlists" data-testid="music-playlists">
+                    <Show when=move || playlist_error.get().is_some() fallback=|| view! { <></> }>
+                        <p class="error" role="alert">{move || playlist_error.get().map(|e| tr(&e)).unwrap_or_default()}</p>
+                    </Show>
+                    <Show when=move || selected_playlist.get().is_none() fallback=move || view! {
+                        <div class="playlist-detail">
+                            <button
+                                type="button"
+                                class="btn btn-icon"
+                                data-testid="playlist-back"
+                                aria-label=move || tr("common.back")
+                                title=move || tr("common.back")
+                                on:click=move |_| {
+                                    selected_playlist.set(None);
+                                    playlist_tracks.set(Vec::new());
+                                }
+                            >
+                                <Icon kind="chevron-left" />
+                            </button>
+                            <h3 dir="auto">{move || selected_playlist.get().map(|p| p.name).unwrap_or_default()}</h3>
+                            <div class="playlist-detail-actions">
+                                <button
+                                    type="button"
+                                    class="btn btn-secondary"
+                                    data-testid="playlist-add-tracks-toggle"
+                                    on:click=move |_| show_add_tracks.update(|o| *o = !*o)
+                                >
+                                    <Icon kind="plus" />
+                                    <span>{move || tr("music.add_tracks")}</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    class="btn btn-link"
+                                    data-testid="playlist-delete"
+                                    on:click=move |_| {
+                                        if let Some(playlist) = selected_playlist.get() {
+                                            let id = playlist.id.clone();
+                                            selected_playlist.set(None);
+                                            playlist_tracks.set(Vec::new());
+                                            spawn_local(async move {
+                                                if delete_playlist(&id).await.is_ok() {
+                                                    load_playlists.run(());
+                                                }
+                                            });
+                                        }
+                                    }
+                                >
+                                    {move || tr("music.playlist_delete")}
+                                </button>
+                            </div>
+                            <Show when=move || show_add_tracks.get() fallback=|| view! { <></> }>
+                                <div class="playlist-add-tracks">
+                                    <For each=move || display_tracks.get() key=|track| track.id.clone() let:track>
+                                        {move || {
+                                            let id = track.id.clone();
+                                            let id_check = id.clone();
+                                            let id_change = id.clone();
+                                            let already_in = playlist_tracks.get().iter().any(|t| t.id == id);
+                                            view! {
+                                                <label class="playlist-add-track-row">
+                                                    <input
+                                                        type="checkbox"
+                                                        disabled=already_in
+                                                        prop:checked=move || add_track_ids.get().contains(&id_check)
+                                                        on:change=move |_| add_track_ids.update(|ids| {
+                                                            if !ids.insert(id_change.clone()) {
+                                                                ids.remove(&id_change);
+                                                            }
+                                                        })
+                                                    />
+                                                    <span dir="auto">{track_display_title(&track)}</span>
+                                                </label>
+                                            }
+                                        }}
+                                    </For>
+                                    <button
+                                        type="button"
+                                        class="btn btn-primary"
+                                        data-testid="playlist-add-tracks-submit"
+                                        on:click=move |_| {
+                                            if let Some(playlist) = selected_playlist.get() {
+                                                let playlist_id = playlist.id.clone();
+                                                let ids: Vec<String> = add_track_ids.get().into_iter().collect();
+                                                add_track_ids.set(HashSet::new());
+                                                show_add_tracks.set(false);
+                                                spawn_local(async move {
+                                                    for id in ids {
+                                                        let _ = add_playlist_file(&playlist_id, &id).await;
+                                                    }
+                                                    open_playlist.run(playlist);
+                                                });
+                                            }
+                                        }
+                                    >
+                                        {move || tr("music.add_to_playlist")}
+                                    </button>
+                                </div>
+                            </Show>
+                            <Show when=move || !playlist_tracks.get().is_empty() fallback=|| view! { <p class="empty">{move || tr("music.playlist_empty")}</p> }>
+                                <div class="table-scroll">
+                                    <table class="track-list">
+                                        <thead>
+                                            <tr>
+                                                <th>{move || tr("music.title_col")}</th>
+                                                <th>{move || tr("music.artist")}</th>
+                                                <th>{move || tr("music.album")}</th>
+                                                <th>{move || tr("music.duration")}</th>
+                                                <th>{move || tr("files.size")}</th>
+                                                <th><span class="visually-hidden">{move || tr("files.actions")}</span></th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            <For each=move || playlist_tracks.get() key=|track| track.id.clone() let:track>
+                                                <TrackRow
+                                                    track=track
+                                                    selected=selected
+                                                    selected_ids=selected_ids
+                                                    open_context_id=open_context_id
+                                                    on_play=play_playlist_track
+                                                    on_open=open_cb
+                                                    on_rename=rename_cb
+                                                    on_move=move_cb
+                                                    on_delete=delete_cb
+                                                    on_versions=versions_cb
+                                                    on_share=share_cb
+                                                    on_comments=comments_cb
+                                                    on_details=details_cb
+                                                    on_reload=reload_cb
+                                                    on_remove_from_playlist=remove_playlist_track
+                                                />
+                                            </For>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </Show>
+                        </div>
+                    }>
+                        <div class="playlist-list">
+                            <Show when=move || !playlists.get().is_empty() fallback=|| view! { <p class="empty">{move || tr("music.no_playlists")}</p> }>
+                                <ul>
+                                    <For each=move || playlists.get() key=|playlist| playlist.id.clone() let:playlist>
+                                        <li>
+                                            <button
+                                                type="button"
+                                                class="playlist-row"
+                                                data-testid="playlist-row"
+                                                on:click=move |_| open_playlist.run(playlist.clone())
+                                            >
+                                                <Icon kind="list" />
+                                                <span dir="auto">{playlist.name.clone()}</span>
+                                                <span class="count-muted">{" ("}{playlist.file_count}{")"}</span>
+                                            </button>
+                                        </li>
+                                    </For>
+                                </ul>
+                            </Show>
+                            <Show when=move || show_new_playlist.get() fallback=move || view! {
+                                <button
+                                    type="button"
+                                    class="btn btn-secondary"
+                                    data-testid="playlist-new-toggle"
+                                    on:click=move |_| show_new_playlist.set(true)
+                                >
+                                    <Icon kind="plus" />
+                                    <span>{move || tr("music.new_playlist")}</span>
+                                </button>
+                            }>
+                                <div class="playlist-create-form">
+                                    <input
+                                        type="text"
+                                        data-testid="playlist-name-input"
+                                        maxlength=PLAYLIST_NAME_MAX_CHARS.to_string()
+                                        placeholder=move || tr("music.playlist_create")
+                                        prop:value=move || new_playlist_name.get()
+                                        on:input=move |ev| new_playlist_name.set(event_target_value(&ev))
+                                    />
+                                    <button
+                                        type="button"
+                                        class="btn btn-primary"
+                                        data-testid="playlist-create-submit"
+                                        disabled=move || new_playlist_name.get().trim().is_empty()
+                                        on:click=move |_| {
+                                            let name = new_playlist_name.get().trim().to_string();
+                                            if name.is_empty() {
+                                                return;
+                                            }
+                                            new_playlist_name.set(String::new());
+                                            show_new_playlist.set(false);
+                                            spawn_local(async move {
+                                                match create_playlist(&name).await {
+                                                    Ok(_) => load_playlists.run(()),
+                                                    Err(err) => playlist_error.set(Some(err.locale_key())),
+                                                }
+                                            });
+                                        }
+                                    >
+                                        {move || tr("music.playlist_create")}
+                                    </button>
+                                </div>
+                            </Show>
+                        </div>
+                    </Show>
+                </div>
+            </Show>
+
             <Show
-                when=move || !display_tracks.get().is_empty() && filter.get() != "albums" && filter.get() != "artists"
+                when=move || !display_tracks.get().is_empty() && filter.get() != "albums" && filter.get() != "artists" && filter.get() != "genres" && filter.get() != "playlists"
                 fallback=|| view! {
                     <div class="empty-state-card">
                         <Icon kind="audio" />
@@ -716,35 +893,7 @@ pub fn MusicPlayer(
                                 <tr>
                                     <th>
                                         <div class="row-name-cell">
-                                            <label class="row-select-control">
-                                                <span class="visually-hidden">{move || tr("files.select_all")}</span>
-                                                <input
-                                                    type="checkbox"
-                                                    aria-label=move || tr("files.select_all")
-                                                    data-testid="track-select-all"
-                                                    prop:checked=move || {
-                                                        let tracks = display_tracks.get();
-                                                        !tracks.is_empty()
-                                                            && tracks.iter().all(|t| selected_ids.get().contains(&t.id))
-                                                    }
-                                                    on:change=move |_| {
-                                                        let tracks = display_tracks.get();
-                                                        let all_selected = !tracks.is_empty()
-                                                            && tracks.iter().all(|t| selected_ids.get().contains(&t.id));
-                                                        selected_ids.update(|ids| {
-                                                            if all_selected {
-                                                                for track in &tracks {
-                                                                    ids.remove(&track.id);
-                                                                }
-                                                            } else {
-                                                                for track in &tracks {
-                                                                    ids.insert(track.id.clone());
-                                                                }
-                                                            }
-                                                        });
-                                                    }
-                                                />
-                                            </label>
+                                            <SelectAllCheckbox items=display_tracks selected_ids=selected_ids testid="track-select-all" />
                                             <span>{move || tr("music.title_col")}</span>
                                         </div>
                                     </th>
@@ -784,9 +933,58 @@ pub fn MusicPlayer(
                 </Show>
             </Show>
 
-            // Right-hand Now Playing card (matches music.png)
+            // Right-hand Now Playing card (matches music.png).
+            // Review-fix round item 7: the `<audio>` element lives
+            // HERE — directly in the aside, outside the per-track
+            // closure, so it survives selecting another track; the
+            // duplicate bottom mini-player is gone.
             <Show when=move || active_track().is_some() fallback=|| view! { <></> }>
                 <aside class="player music-player-card" data-testid="music-player">
+                    <audio
+                        node_ref=player.audio_ref
+                        preload="metadata"
+                        data-testid="music-panel-audio"
+                        src=move || player.current.get().map(|t| t.content_url("original")).unwrap_or_default()
+                        on:loadedmetadata=move |_| {
+                            if let Some(el) = player.audio_ref.get_untracked() {
+                                let media: &web_sys::HtmlMediaElement = el.as_ref();
+                                let dur = media.duration();
+                                if dur.is_finite() && dur > 0.0 {
+                                    player.duration.set(dur);
+                                }
+                                if let Some(seek_sec) = player.pending_seek.get_untracked() {
+                                    player.pending_seek.set(None);
+                                    media.set_current_time(seek_sec);
+                                    player.current_time.set(seek_sec);
+                                }
+                                media.set_volume(player.volume.get_untracked());
+                                media.set_muted(player.muted.get_untracked());
+                                if player.is_playing.get_untracked() {
+                                    let _ = media.play();
+                                }
+                            }
+                        }
+                        on:timeupdate=move |_| {
+                            if let Some(el) = player.audio_ref.get_untracked() {
+                                let media: &web_sys::HtmlMediaElement = el.as_ref();
+                                player.current_time.set(media.current_time());
+                            }
+                        }
+                        on:play=move |_| player.is_playing.set(true)
+                        on:pause=move |_| player.is_playing.set(false)
+                        on:error=move |_| player.playback_failed.set(true)
+                        on:ended=move |_| {
+                            if player.repeat.get_untracked() && player.queue.get_untracked().len() <= 1 {
+                                player.seek_to(0.0);
+                                if let Some(el) = player.audio_ref.get_untracked() {
+                                    let media: &web_sys::HtmlMediaElement = el.as_ref();
+                                    let _ = media.play();
+                                }
+                            } else {
+                                player.next_track();
+                            }
+                        }
+                    />
                     {move || active_track().map(|track| {
                         let track_id = track.id.clone();
                         let back_track_id = track.id.clone();
@@ -806,7 +1004,6 @@ pub fn MusicPlayer(
                         let ctx_item = track.clone();
                         let info_item = StoredValue::new(track.clone());
                         let fallback_dur = track.duration_secs.unwrap_or(0.0);
-                        let playable = browser_can_play(&track.mime());
                         let download_href = StoredValue::new(track.download_url("original"));
 
                         let is_current_track = move || {
@@ -855,6 +1052,7 @@ pub fn MusicPlayer(
                                         item=ctx_item
                                         trash=false
                                         open_context_id=open_context_id
+                                        scope="panel"
                                         on_open=open_cb
                                         on_rename=rename_cb
                                         on_move=move_cb
@@ -895,11 +1093,16 @@ pub fn MusicPlayer(
                                         });
                                     }
                                 >
-                                    <Icon kind=if is_fav { "star-filled" } else { "star" } />
+                                    <Icon kind=if is_fav { "heart-filled" } else { "heart" } />
                                 </button>
                             </div>
 
-                            <Show when=move || !playable fallback=|| view! { <></> }>
+                            // Review-fix round item 7: the "cannot
+                            // play" notice shows ONLY when playback
+                            // genuinely failed (a real `<audio>`
+                            // error on the current track) — never
+                            // while the file is playing.
+                            <Show when=move || player.playback_failed.get() fallback=|| view! { <></> }>
                                 <div class="music-fallback-notice">
                                     <p class="hint">{move || tr("music.cannot_play")}</p>
                                     <a class="btn" href=move || download_href.get_value() download>
@@ -946,7 +1149,7 @@ pub fn MusicPlayer(
                                         let d = if is_cur { player.duration.get() } else { fallback_dur };
                                         if d > 0.0 { d } else { fallback_dur.max(1.0) }.to_string()
                                     }
-                                    step="0.5"
+                                    step=MUSIC_SEEK_STEP_SECS
                                     prop:value=move || {
                                         if player.current.get().as_ref().map(|c| c.id.as_str()) == Some(track_id_cur.as_str()) {
                                             player.current_time.get().to_string()
@@ -1072,7 +1275,7 @@ pub fn MusicPlayer(
                                     class="music-volume-slider"
                                     min="0"
                                     max="1"
-                                    step="0.05"
+                                    step=MEDIA_VOLUME_STEP
                                     aria-label=move || tr("music.volume")
                                     prop:value=move || if player.muted.get() { "0".to_string() } else { player.volume.get().to_string() }
                                     on:input=move |ev| {
@@ -1126,12 +1329,6 @@ pub fn MusicPlayer(
     .into_any()
 }
 
-fn browser_can_play(mime: &str) -> bool {
-    web_sys::HtmlAudioElement::new()
-        .map(|probe| !probe.can_play_type(mime).is_empty())
-        .unwrap_or(false)
-}
-
 #[component]
 #[allow(clippy::too_many_arguments)]
 fn TrackRow(
@@ -1149,6 +1346,10 @@ fn TrackRow(
     #[prop(into)] on_comments: Callback<FileItem>,
     #[prop(into)] on_details: Callback<FileItem>,
     #[prop(into)] on_reload: Callback<()>,
+    /// Playlist views only: removes the track from the open
+    /// playlist (review-fix round item 7). Absent in the library.
+    #[prop(optional, into)]
+    on_remove_from_playlist: Option<Callback<String>>,
 ) -> impl IntoView {
     let player = use_audio_player();
     let track_id = track.id.clone();
@@ -1156,6 +1357,7 @@ fn TrackRow(
     let check_id = track_id.clone();
     let change_id = track_id.clone();
     let active_check_id = track_id.clone();
+    let remove_id = track_id.clone();
 
     let is_selected = move || {
         player.current.get().as_ref().map(|c| c.id.as_str()) == Some(active_check_id.as_str())
@@ -1168,8 +1370,6 @@ fn TrackRow(
     let artist = track.artist.clone().unwrap_or_default();
     let album = track.album.clone().unwrap_or_default();
     let size = format_size(track.size_bytes);
-    let playable = browser_can_play(&track.mime());
-    let download_href = track.content_url("original");
     let has_artwork = track.has_artwork;
     let thumb = track.small_thumbnail_url();
     let ctx_item = track.clone();
@@ -1226,10 +1426,24 @@ fn TrackRow(
             // row divider spans the full table width.
             <td>
                 <div class="row-actions">
-                <Show when=move || !playable fallback=|| view! { <></> }>
-                    <a class="btn" href=download_href.clone() download data-testid="music-download-fallback">
-                        {move || tr("music.download_instead")}
-                    </a>
+                <Show when=move || on_remove_from_playlist.is_some() fallback=|| view! { <></> }>
+                    <button
+                        type="button"
+                        class="btn btn-icon"
+                        data-testid="playlist-remove-track"
+                        aria-label=move || tr("music.playlist_remove_track")
+                        title=move || tr("music.playlist_remove_track")
+                        on:click={
+                            let remove_id = remove_id.clone();
+                            move |_| {
+                                if let Some(cb) = on_remove_from_playlist {
+                                    cb.run(remove_id.clone());
+                                }
+                            }
+                        }
+                    >
+                        <Icon kind="close" />
+                    </button>
                 </Show>
                 <NodeContextMenu
                     item=ctx_item
@@ -1263,6 +1477,16 @@ mod tests {
             kind: "file".to_string(),
             album: album.map(str::to_string),
             artist: artist.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn track_with_genre(id: &str, genre: Option<&str>) -> FileItem {
+        FileItem {
+            id: id.to_string(),
+            name: format!("{id}.mp3"),
+            kind: "file".to_string(),
+            genre: genre.map(str::to_string),
             ..Default::default()
         }
     }
@@ -1303,5 +1527,18 @@ mod tests {
         assert_eq!(albums.len(), 2);
         assert_eq!(albums[0].0.as_deref(), Some("Real"));
         assert_eq!(albums[1].0, None);
+    }
+
+    #[test]
+    fn genre_groups_use_file_genre_with_unknown_last() {
+        let tracks = vec![
+            track_with_genre("a", Some("Rock")),
+            track_with_genre("b", None),
+            track_with_genre("c", Some("Jazz")),
+        ];
+        let genres = group_tracks(&tracks, GroupBy::Genre);
+        let names: Vec<_> = genres.iter().map(|(name, _)| name.as_deref()).collect();
+        assert_eq!(names, vec![Some("Jazz"), Some("Rock"), None]);
+        assert_eq!(genres[2].1[0].id, "b");
     }
 }

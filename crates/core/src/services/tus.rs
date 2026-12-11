@@ -438,7 +438,10 @@ pub type ChunkChecksum = (String, String);
 /// it to 460 — and the chunk bytes are truncated back off the staging
 /// file, so the offset does not move. When the offset reaches the
 /// declared length the upload is promoted ([`finalize_upload`]) and the
-/// session becomes `completed`.
+/// session becomes `completed`. A PATCH retried after completion
+/// replays the original outcome (same file id, no second version or
+/// event); a PATCH racing an in-flight finalize answers 409
+/// (`offset_mismatch`) so the client re-HEADs and retries.
 /// Parameters for [`append_chunk`] that identify the caller and the
 /// chunk, grouped into one struct so the function stays within the
 /// argument-count lint. The database, blob store, job queue and body
@@ -475,7 +478,19 @@ where
     let _guard = lock_upload(upload_id).await;
     let session = get_upload(db, actor, upload_id).await?;
     if session.is_completed() {
-        return Err(AppError::Conflict);
+        // Idempotent replay (review-fix item 4a): the final PATCH
+        // already landed and its response was lost, or the client
+        // retried. Answer success with the original outcome — the
+        // same `file_id` — instead of re-finalizing (which would
+        // create a second version row and a second `file.uploaded`
+        // event) or answering `Conflict`.
+        return replay_finalize_outcome(db, &session).await;
+    }
+    if session.status == "processing" {
+        // A finalize is in flight on another attempt: the client
+        // re-HEADs and retries once it lands (rather than `NotFound`,
+        // which would tell the client the upload vanished).
+        return Err(AppError::OffsetMismatch);
     }
     if !session.is_active() {
         return Err(AppError::NotFound);
@@ -563,11 +578,24 @@ where
             completed: None,
         });
     }
-    // Upload complete: promote into content-addressed storage.
-    sqlx::query("UPDATE uploads SET status = 'processing' WHERE id = ?")
-        .bind(upload_id)
-        .execute(db.pool())
-        .await?;
+    // Upload complete: promote into content-addressed storage. The
+    // transition to `processing` is compare-and-swap on the previous
+    // status: a second attempt racing this one (another node — the
+    // in-process lock above serialises PATCHes on one node only) must
+    // never re-run `finalize_upload`.
+    let claimed = sqlx::query(
+        "UPDATE uploads SET status = 'processing' WHERE id = ? AND status = 'uploading'",
+    )
+    .bind(upload_id)
+    .execute(db.pool())
+    .await?
+    .rows_affected();
+    if claimed == 0 {
+        // Lost the race: replay the winner's outcome (completed) or
+        // ask the client to retry (still processing).
+        let session = get_upload(db, actor, upload_id).await?;
+        return replay_finalize_outcome(db, &session).await;
+    }
     let session = get_upload(db, actor, upload_id).await?;
     let metadata = session.parsed_metadata()?;
     // FL-35: a folder upload resolves (creating as needed) the folder
@@ -617,6 +645,60 @@ where
     Ok(AppendOutcome {
         new_offset,
         completed: Some(completed),
+    })
+}
+
+/// Outcome of a final PATCH that did not win the finalize claim
+/// (review-fix item 4a). A completed session replays its original
+/// outcome — the promoted file's current version — so the retry
+/// answers success with the same `file_id` and logs nothing new. A
+/// session still in `processing` answers `OffsetMismatch`, so the
+/// client re-HEADs and retries after the in-flight finalize lands.
+/// Any other state is a plain `NotFound` (the session is gone or
+/// unusable).
+async fn replay_finalize_outcome(db: &Db, session: &UploadSession) -> AppResult<AppendOutcome> {
+    if session.status == "processing" {
+        return Err(AppError::OffsetMismatch);
+    }
+    let Some(file_id) = session
+        .file_id
+        .as_deref()
+        .filter(|_| session.is_completed())
+    else {
+        return Err(AppError::NotFound);
+    };
+    #[derive(Debug, sqlx::FromRow)]
+    struct VersionRow {
+        id: String,
+        blob_hash: String,
+        size_bytes: i64,
+    }
+    let version: Option<VersionRow> = sqlx::query_as(
+        "SELECT v.id, v.blob_hash, v.size_bytes FROM files f \
+         JOIN versions v ON v.id = f.current_version_id WHERE f.id = ?",
+    )
+    .bind(file_id)
+    .fetch_optional(db.pool())
+    .await?;
+    let Some(version) = version else {
+        // The promoted file is gone (permanently deleted after the
+        // upload completed): there is no outcome left to replay.
+        return Err(AppError::NotFound);
+    };
+    Ok(AppendOutcome {
+        new_offset: u64::try_from(session.upload_length).unwrap_or(0),
+        completed: Some(CompletedUpload {
+            file_id: file_id.to_string(),
+            version_id: version.id,
+            blob_hash: version.blob_hash,
+            size_bytes: u64::try_from(version.size_bytes).unwrap_or(0),
+            // A replay reports the promotion as already done; the
+            // dedup/new-file flags described the original attempt
+            // and are not recomputed here (only `file_id` is
+            // consumed downstream, by `routes::tus`).
+            is_new_file: false,
+            deduped: false,
+        }),
     })
 }
 
@@ -976,6 +1058,42 @@ mod tests {
             .await
             .expect("promoted file must exist");
         assert_eq!(file.name, "hello.txt");
+        // A retried final PATCH replays the original outcome (item
+        // 4a): same file, no second version, no second
+        // `file.uploaded` event.
+        let replay = append_chunk(
+            &db,
+            &blobs,
+            &jobs,
+            AppendChunkParams {
+                actor: &actor(),
+                meta: &meta(),
+                upload_id: &session.id,
+                expected_offset: 10,
+                checksum: None,
+                default_quota_bytes: crate::config::DEFAULT_QUOTA_BYTES,
+            },
+            &b""[..],
+        )
+        .await
+        .expect("retried final chunk replays");
+        assert_eq!(replay.new_offset, 10);
+        let replayed = replay.completed.expect("replay must complete");
+        assert_eq!(replayed.file_id, completed.file_id);
+        let versions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM versions WHERE file_id = ?")
+            .bind(&completed.file_id)
+            .fetch_one(db.pool())
+            .await
+            .expect("count versions");
+        assert_eq!(versions, 1);
+        let events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM activity_events WHERE file_id = ? AND event_type = 'file.uploaded'",
+        )
+        .bind(&completed.file_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("count events");
+        assert_eq!(events, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

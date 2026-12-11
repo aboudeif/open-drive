@@ -25,6 +25,7 @@
 use base64::Engine;
 use serde::Serialize;
 
+use super::files::THUMBNAIL_STATUS_NONE;
 use crate::config::{
     PAGE_OVERFETCH_ROWS, SEARCH_CONTENT_WEIGHT, SEARCH_EXCERPT_FALLBACK_CHARS,
     SEARCH_FOLDER_MAX_ROWS, SEARCH_INDEXED_TRUE, SEARCH_MAX_TERM_CHARS, SEARCH_MAX_TERMS,
@@ -66,6 +67,10 @@ pub struct SearchHit {
     /// name-searchable only — extraction pending, failed, or the format
     /// is not extractable; FR-Q2).
     pub indexed: bool,
+    /// Thumbnail status (`pending` / `ready` / `failed` / `none`,
+    /// review-fix item 1 — the same column the file DTO carries;
+    /// `"none"` for folder hits, which have no thumbnail).
+    pub thumbnail_status: String,
     /// BM25 score (negative; more negative is a better match).
     pub score: f64,
     /// Node kind: `"file"` or `"folder"` (FL-27 "final look" — folder
@@ -284,6 +289,7 @@ struct SearchHitRow {
     updated_at_ms: i64,
     created_at_ms: i64,
     indexed: i64,
+    thumbnail_status: String,
     rank: f64,
 }
 
@@ -470,6 +476,7 @@ async fn search_fts_arm(
         ")) AS excerpt, \
          f.category AS category, \
          f.detected_mime AS mime, \
+         f.thumbnail_status AS thumbnail_status, \
          f.updated_at AS updated_at_ms, \
          f.created_at AS created_at_ms, \
          f.search_indexed AS indexed, \
@@ -496,7 +503,7 @@ async fn search_fts_arm(
     }
     builder.push(
         ") SELECT id, folder_id, name, name_highlight, excerpt, category, mime, \
-         updated_at_ms, created_at_ms, indexed, rank FROM ranked",
+         thumbnail_status, updated_at_ms, created_at_ms, indexed, rank FROM ranked",
     );
     match options.sort {
         SearchSortKey::Relevance => {
@@ -522,6 +529,7 @@ async fn search_fts_arm(
             name_highlight: row.name_highlight.unwrap_or_else(|| row.name.clone()),
             excerpt: row.excerpt.unwrap_or_default(),
             indexed: row.indexed == SEARCH_INDEXED_TRUE,
+            thumbnail_status: row.thumbnail_status,
             score: row.rank,
             kind: "file".to_string(),
             id: row.id,
@@ -546,6 +554,7 @@ struct LikeHitRow {
     updated_at_ms: i64,
     created_at_ms: i64,
     indexed: i64,
+    thumbnail_status: String,
     search_content: String,
 }
 
@@ -573,6 +582,7 @@ async fn search_like_arm(
     builder.push(
         "SELECT f.id AS id, f.folder_id AS folder_id, f.name AS name, \
          f.detected_mime AS mime, f.category AS category, \
+         f.thumbnail_status AS thumbnail_status, \
          f.updated_at AS updated_at_ms, f.created_at AS created_at_ms, \
          f.search_indexed AS indexed, f.search_content AS search_content \
          FROM files f WHERE f.is_deleted = 0",
@@ -622,6 +632,7 @@ async fn search_like_arm(
                 updated_at_ms: row.updated_at_ms,
                 created_at_ms: row.created_at_ms,
                 indexed: row.indexed == SEARCH_INDEXED_TRUE,
+                thumbnail_status: row.thumbnail_status,
                 // Worse than any negative BM25 score: LIKE-only hits
                 // always rank below FTS hits on relevance sorts.
                 score: 0.0,
@@ -698,6 +709,8 @@ async fn search_folder_arm(
                 updated_at_ms: row.updated_at_ms,
                 created_at_ms: row.created_at_ms,
                 indexed: false,
+                // Folders have no thumbnail.
+                thumbnail_status: THUMBNAIL_STATUS_NONE.to_string(),
                 score: 0.0,
                 kind: "folder".to_string(),
             }

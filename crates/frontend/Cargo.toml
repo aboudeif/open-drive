@@ -57,6 +57,8 @@ web-sys = { version = "0.3", features = [
     "HtmlInputElement",
     "HtmlMediaElement",
     "HtmlVideoElement",
+    "IntersectionObserver",
+    "IntersectionObserverEntry",
     "KeyboardEvent",
     "Location",
     "MediaQueryList",

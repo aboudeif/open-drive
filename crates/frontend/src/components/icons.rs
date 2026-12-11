@@ -83,6 +83,19 @@ fn icon_paths(kind: &str) -> (&'static str, bool) {
             "M12 3.5l2.6 5.3 5.9.9-4.3 4.2 1 5.9-5.2-2.8-5.2 2.8 1-5.9-4.3-4.2 5.9-.9L12 3.5z",
             true,
         ),
+        // Review-fix round item 7: the Music panel marks favorites
+        // with a heart, not a star (reference 07-music.png).
+        "heart" => (
+            "M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z",
+            false,
+        ),
+        "heart-filled" => (
+            "M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z",
+            true,
+        ),
+        // Review-fix round item 10: the Dashboard row in the account
+        // menu (bar-chart mark).
+        "dashboard" => ("M4 20V10M10 20V4M16 20v-7M2 20h20", false),
         "grid" => (
             "M4 4h6v6H4V4zm10 0h6v6h-6V4zM4 14h6v6H4v-6zm10 0h6v6h-6v-6z",
             false,
@@ -119,6 +132,12 @@ fn icon_paths(kind: &str) -> (&'static str, bool) {
             false,
         ),
         "volume-mute" => ("M11 5L6 9H2v6h4l5 4V5zM22 9l-6 6M16 9l6 6", false),
+        // Review-fix round item 5: gear for the custom player's
+        // settings (playback speed) menu.
+        "settings" => (
+            "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
+            false,
+        ),
         "refresh" => ("M21 12a9 9 0 1 1-2.64-6.36M21 4v5h-5", false),
         "zoom-in" => (
             "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-3.5-3.5M11 8v6M8 11h6",
@@ -127,6 +146,11 @@ fn icon_paths(kind: &str) -> (&'static str, bool) {
         "maximize" => ("M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7", false),
         "monitor" => ("M3 4h18v12H3V4zm5 16h8m-4-4v4", false),
         "check" => ("M5 12l5 5L20 7", false),
+        // Review-fix round item 7: Genres chip icon.
+        "tag" => (
+            "M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82zM7 7h.01",
+            false,
+        ),
         "filter" => ("M3 5h18l-7 8v6l-4-2v-4L3 5z", false),
         "calendar" => (
             "M4 5h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM16 3v4M8 3v4M3 10h18",

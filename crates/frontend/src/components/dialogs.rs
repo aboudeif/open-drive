@@ -867,6 +867,9 @@ pub fn NodeInspectorTabs(file: FileItem) -> impl IntoView {
     let codec = file.codec.clone();
     let camera = file.camera.clone();
     let checksum = file.checksum.clone();
+    // Review-fix round item 4b: the checksum is hidden by default
+    // and revealed only on click.
+    let checksum_shown: RwSignal<bool> = RwSignal::new(false);
     let is_folder = file.is_folder();
     // FL-04: documents get an inline preview above the details
     // grid; media has its own viewers, folders have no content.
@@ -968,7 +971,31 @@ pub fn NodeInspectorTabs(file: FileItem) -> impl IntoView {
                 {checksum.clone().map(|sum| view! {
                     <div class="inspector-wide">
                         <dt>{move || tr("inspector.checksum")}</dt>
-                        <dd class="mono-text">{sum}</dd>
+                        // Review-fix round item 4b: the checksum is
+                        // hidden by default and revealed only when
+                        // the user clicks to show it.
+                        <dd>
+                            <Show when=move || checksum_shown.get() fallback=move || view! {
+                                <button
+                                    type="button"
+                                    class="btn btn-link"
+                                    data-testid="inspector-show-checksum"
+                                    on:click=move |_| checksum_shown.set(true)
+                                >
+                                    {move || tr("inspector.show_checksum")}
+                                </button>
+                            }>
+                                <span class="mono-text">{sum.clone()}</span>
+                                <button
+                                    type="button"
+                                    class="btn btn-link"
+                                    data-testid="inspector-hide-checksum"
+                                    on:click=move |_| checksum_shown.set(false)
+                                >
+                                    {move || tr("inspector.hide_checksum")}
+                                </button>
+                            </Show>
+                        </dd>
                     </div>
                 })}
             </dl>

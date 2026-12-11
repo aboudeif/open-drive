@@ -9,6 +9,11 @@
 //! - `PATCH /api/v1/files/{id}/comments/{comment_id}` — edit (author only).
 //! - `DELETE /api/v1/files/{id}/comments/{comment_id}` — soft delete
 //!   (author, or file owner / admin for moderation).
+//!
+//! The mark-read operation also exists under the nodes prefix as
+//! `POST /api/v1/nodes/{id}/comments/mark-read` (audit 4c); its
+//! handler lives in `routes::api_v1` and shares the service function
+//! below.
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;

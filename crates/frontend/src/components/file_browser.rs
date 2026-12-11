@@ -19,9 +19,10 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
 use crate::api::{
-    ApiError, FileItem, ListResponse, add_favorite, add_favorite_folder, create_folder,
-    download_zip, get_file, get_node_path, list_favorites, list_files, list_files_all,
-    list_shared_with_me, remove_favorite, remove_favorite_folder,
+    ApiError, ClassificationLists, FileItem, ListResponse, add_favorite, add_favorite_folder,
+    create_folder, download_zip, get_classifications, get_file, get_node_path, list_favorites,
+    list_files, list_files_all, list_shared_with_me, remove_favorite, remove_favorite_folder,
+    set_node_classification, sleep_ms,
 };
 use crate::click_outside::use_click_outside;
 use crate::components::dialogs::{NodeDialogs, NodeModalState, TrashRestoreButton};
@@ -30,10 +31,15 @@ use crate::components::icons::Icon;
 use crate::components::lightbox::Lightbox;
 use crate::components::nav::use_storage_refresh;
 use crate::components::search::use_current_folder;
+use crate::components::select_all::SelectAllCheckbox;
+use crate::components::sort_pill::SortPill;
 use crate::components::upload_zone::{
     UploadZone, enqueue_files_to_store, enqueue_files_with_paths_to_store, use_uploads,
 };
-use crate::constants::THUMBNAIL_GRID_PX;
+use crate::constants::{
+    CLASSIFICATION_DEFAULT_IMAGE, CLASSIFICATION_DEFAULT_VIDEO, THUMBNAIL_GRID_PX,
+    THUMBNAIL_POLL_INTERVAL_MS, THUMBNAIL_POLL_MAX_ATTEMPTS,
+};
 use crate::dom::{clear_select_highlight, flash_element_by_id, select_param};
 use crate::format::{
     format_datetime_ms, format_duration, format_item_count, format_short_date_ms, format_size,
@@ -42,6 +48,17 @@ use crate::i18n::{tr, tr_params};
 
 #[derive(Clone, Copy)]
 struct FavoriteMode(bool);
+
+/// Server default classification label for a media kind (frozen
+/// API shape: a null `classification` means the default —
+/// "Others" for images, "Other" for videos).
+pub fn classification_default(media: &str) -> &'static str {
+    if media == "videos" {
+        CLASSIFICATION_DEFAULT_VIDEO
+    } else {
+        CLASSIFICATION_DEFAULT_IMAGE
+    }
+}
 
 fn stored_list_view() -> bool {
     #[cfg(target_arch = "wasm32")]
@@ -160,6 +177,10 @@ pub fn FileBrowser(
             }
             _ => true,
         });
+        // Review-fix round item 1: an image whose thumbnail is still
+        // being prepared stays out of the grid entirely until it is
+        // ready (a failed thumbnail still renders — see FileTile).
+        visible.retain(|item| !(item.is_image() && item.thumbnail_pending()));
         match sort_value.as_str() {
             "name" => {
                 visible.sort_by_cached_key(|item| item.name.to_lowercase());
@@ -273,6 +294,37 @@ pub fn FileBrowser(
             });
         });
 
+    // Review-fix round item 1: while any loaded image is still
+    // waiting for its thumbnail, re-list on a bounded cadence so
+    // the item appears the moment the thumbnail is ready. The poll
+    // keys off the raw `items` (pending items are invisible in
+    // `display_items`), is guarded against stacking, and stops
+    // after THUMBNAIL_POLL_MAX_ATTEMPTS.
+    let thumbnail_poll_attempts: RwSignal<u32> = RwSignal::new(0);
+    let thumbnail_poll_scheduled: RwSignal<bool> = RwSignal::new(false);
+    Effect::new(move |_| {
+        let list = items.get();
+        let has_pending = list
+            .iter()
+            .any(|item| item.is_image() && item.thumbnail_pending());
+        if !has_pending {
+            thumbnail_poll_attempts.set(0);
+            return;
+        }
+        if thumbnail_poll_attempts.get() >= THUMBNAIL_POLL_MAX_ATTEMPTS
+            || thumbnail_poll_scheduled.get()
+        {
+            return;
+        }
+        thumbnail_poll_scheduled.set(true);
+        let load_page = load_page;
+        spawn_local(async move {
+            sleep_ms(THUMBNAIL_POLL_INTERVAL_MS).await;
+            thumbnail_poll_scheduled.set(false);
+            thumbnail_poll_attempts.update(|n| *n += 1);
+            load_page.run((None, true));
+        });
+    });
     let reload: Callback<()> = Callback::new(move |_| {
         load_page.run((None, true));
         if let Some(id) = parent_id.get() {
@@ -765,11 +817,11 @@ pub fn FileBrowser(
             </Show>
 
             // Page header row: Title/Subtitle + Action buttons.
-            // FL-56: the title block is hidden on the plain Files
-            // home page (Files IS the home page); the actions stay.
+            // Review-fix round item 15 (reverses FL-56): the title
+            // block returns on the Files home page — Files IS the
+            // home page, and the reference shows its header.
             <div class="page-header-row">
-                <Show when=move || !is_files_home() fallback=|| view! { <></> }>
-                    <div class="page-header-title">
+                <div class="page-header-title">
                     <span class="page-title-icon" aria-hidden="true">
                         <Icon kind=title_icon />
                     </span>
@@ -799,14 +851,32 @@ pub fn FileBrowser(
                             }}
                         </p>
                     </div>
-                    </div>
-                </Show>
+                </div>
 
                 <Show when=move || show_create_controls() fallback=|| view! { <></> }>
                     <div class="page-header-actions" on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()>
-                        // FL-55: "Upload files" and "New folder" live
-                        // inside the Add menu only — no standalone
-                        // duplicates next to it.
+                        // Review-fix round item 15 (reverses FL-55):
+                        // "New Folder" and "Upload Files" return as
+                        // standalone buttons next to Add, as the
+                        // reference shows them.
+                        <button
+                            type="button"
+                            class="btn btn-secondary"
+                            data-testid="header-new-folder-button"
+                            on:click=move |_| show_new_folder.set(true)
+                        >
+                            <Icon kind="folder-plus" />
+                            <span>{move || tr("files.new_folder")}</span>
+                        </button>
+                        <button
+                            type="button"
+                            class="btn btn-secondary"
+                            data-testid="header-upload-files-button"
+                            on:click=move |_| open_header_picker.run(())
+                        >
+                            <Icon kind="upload" />
+                            <span>{move || tr("files.upload")}</span>
+                        </button>
                         <div class="add-dropdown-wrap">
                             <button
                                 type="button"
@@ -889,9 +959,11 @@ pub fn FileBrowser(
             <Show when=move || !folder_missing.get() fallback=|| view! { <></> }>
                 {move || view! {
                 <>
-                // Toolbar: filter pills + grid/list toggle + sort
-                // (toggle first, then sort — matches the mockups and the
-                // Images/Music/Videos pages).
+                // Toolbar: filter pills + select-all + sort pill +
+                // grid/list toggle. Review-fix round items 6/8/15:
+                // the sort pill comes first, then the toggle (the
+                // reference order for the Files page); the native
+                // select + separate direction button are gone.
                 <Show when=move || !trash && !gallery fallback=|| view! { <></> }>
                     <div class="file-toolbar" role="toolbar" aria-label=move || tr("files.actions")>
                         // Filter chips live at Files root only: inside a
@@ -926,36 +998,16 @@ pub fn FileBrowser(
                         </div>
                         </Show>
                         <div class="toolbar-controls">
+                            <SelectAllCheckbox items=display_items selected_ids=selected_ids />
+                            <SortPill
+                                sort=sort
+                                ascending=sort_asc
+                                on_change=Callback::new(move |_| load_page.run((None, true)))
+                            />
                             <div class="view-toggle">
                                 <button type="button" class:chip-active=move || !view_list.get() aria-label=move || tr("files.grid_view") on:click=move |_| { view_list.set(false); persist_list_view(false); }><Icon kind="grid" /></button>
                                 <button type="button" class:chip-active=move || view_list.get() aria-label=move || tr("files.list_view") on:click=move |_| { view_list.set(true); persist_list_view(true); }><Icon kind="list" /></button>
                             </div>
-                            <label class="toolbar-sort">
-                                <span class="visually-hidden">{move || tr("files.sort_modified")}</span>
-                                <select
-                                    prop:value=move || sort.get()
-                                    on:change=move |ev| {
-                                        sort.set(event_target_value(&ev));
-                                        load_page.run((None, true));
-                                    }
-                                >
-                                    <option value="modified">{move || tr("files.sort_modified")}</option>
-                                    <option value="name">{move || tr("files.sort_name")}</option>
-                                    <option value="size">{move || tr("files.sort_size")}</option>
-                                    <option value="created">{move || tr("files.sort_created")}</option>
-                                </select>
-                            </label>
-                            <button
-                                type="button"
-                                class="btn btn-icon sort-order-btn"
-                                aria-label=move || tr("files.sort_order")
-                                on:click=move |_| {
-                                    sort_asc.update(|a| *a = !*a);
-                                    load_page.run((None, true));
-                                }
-                            >
-                                {move || if sort_asc.get() { "↑" } else { "↓" }}
-                            </button>
                         </div>
                     </div>
                 </Show>
@@ -1069,6 +1121,7 @@ pub fn FileBrowser(
                                 items=display_items
                                 selected_ids=selected_ids
                                 on_open_lightbox=move |index: usize| lightbox_index.set(Some(index))
+                                on_reload=reload_cb
                             />
                         }.into_any()
                     } else {
@@ -1480,10 +1533,16 @@ fn ItemActions(
 /// Three-dot (`⋮`) context menu dropdown, gated by `Capabilities`.
 #[component]
 #[allow(clippy::too_many_arguments)]
+/// Item kebab menu (FL-42). `scope` disambiguates identical items
+/// rendered in two places at once (review-fix round item 3b): the
+/// open key is `"<scope>:<id>"`, so the preview-panel menu and the
+/// tile menu for the same file are independent — exactly one opens.
+/// Defaults to `"tile"`; preview panels pass `"panel"`.
 pub fn NodeContextMenu(
     item: FileItem,
     trash: bool,
     open_context_id: RwSignal<Option<String>>,
+    #[prop(optional)] scope: &'static str,
     #[prop(into)] on_open: Callback<FileItem>,
     #[prop(into)] on_rename: Callback<FileItem>,
     #[prop(into)] on_move: Callback<FileItem>,
@@ -1494,14 +1553,41 @@ pub fn NodeContextMenu(
     #[prop(into)] on_details: Callback<FileItem>,
     #[prop(into)] on_reload: Callback<()>,
 ) -> impl IntoView {
+    let scope = if scope.is_empty() { "tile" } else { scope };
     let item_id = item.id.clone();
-    let toggle_id = item.id.clone();
+    let menu_key = format!("{scope}:{}", item.id);
+    let toggle_key = menu_key.clone();
     let is_open =
-        Signal::derive(move || open_context_id.get().as_deref() == Some(item_id.as_str()));
+        Signal::derive(move || open_context_id.get().as_deref() == Some(menu_key.as_str()));
     let is_folder = item.is_folder();
     let is_fav = item.is_favorite || use_context::<FavoriteMode>().is_some_and(|mode| mode.0);
     let caps = item.capabilities.clone();
     let download_href = item.download_url("original");
+    // Review-fix round item 2: the classify action (images/videos
+    // only) lists the deployment-wide classifications from the API;
+    // fetched lazily on first open so the menu stays cheap.
+    let media_kind: Option<&'static str> = if item.is_image() {
+        Some("images")
+    } else if item.is_video() {
+        Some("videos")
+    } else {
+        None
+    };
+    let classifications: RwSignal<Option<ClassificationLists>> = RwSignal::new(None);
+    let classify_error: RwSignal<Option<String>> = RwSignal::new(None);
+    let current_classification = item.classification.clone();
+    let current_for_menu = StoredValue::new(current_classification.clone());
+    let item_id_for_menu = StoredValue::new(item_id.clone());
+    Effect::new(move |_| {
+        if is_open.get() && media_kind.is_some() && classifications.get().is_none() {
+            spawn_local(async move {
+                match get_classifications().await {
+                    Ok(lists) => classifications.set(Some(lists)),
+                    Err(err) => classify_error.set(Some(err.locale_key())),
+                }
+            });
+        }
+    });
 
     let run_open = Callback::new({
         let item = item.clone();
@@ -1600,7 +1686,7 @@ pub fn NodeContextMenu(
                 aria-haspopup="menu"
                 aria-expanded=move || is_open.get().to_string()
                 on:click=move |_| {
-                    let target = toggle_id.clone();
+                    let target = toggle_key.clone();
                     open_context_id.update(|cur| {
                         if cur.as_deref() == Some(target.as_str()) {
                             *cur = None;
@@ -1614,6 +1700,66 @@ pub fn NodeContextMenu(
             </button>
             <Show when=move || is_open.get() fallback=|| view! { <></> }>
                 <div class="dropdown-menu node-context-menu" role="menu">
+                    <Show when=move || media_kind.is_some() && !trash fallback=|| view! { <></> }>
+                        <div class="context-menu-section" role="group" aria-label=move || tr("files.classify")>
+                            <span class="context-menu-section-title">{move || tr("files.classify")}</span>
+                            <Show when=move || classifications.get().is_some() fallback=|| view! { <p class="hint">{move || tr("common.loading")}</p> }>
+                                {move || {
+                                    let Some(lists) = classifications.get() else {
+                                        return ().into_any();
+                                    };
+                                    let labels = if media_kind == Some("images") {
+                                        lists.images
+                                    } else {
+                                        lists.videos
+                                    };
+                                    let media = media_kind.unwrap_or("images");
+                                    view! {
+                                        <For each=move || labels.clone() key=|label| label.clone() let:label>
+                                            {move || {
+                                                let current = current_for_menu.get_value();
+                                                let item_id = item_id_for_menu.get_value();
+                                                let label_for_click = label.clone();
+                                                let is_current = current.as_deref() == Some(label.as_str())
+                                                    || (current.is_none() && label.as_str() == classification_default(media));
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        role="menuitemradio"
+                                                        aria-checked=is_current
+                                                        class:chip-active=is_current
+                                                        on:click={
+                                                            let item_id = item_id.clone();
+                                                            let label_for_click = label_for_click.clone();
+                                                            move |_| {
+                                                            let id = item_id.clone();
+                                                            let label = label_for_click.clone();
+                                                            open_context_id.set(None);
+                                                            spawn_local(async move {
+                                                                if set_node_classification(&id, media, &label).await.is_ok() {
+                                                                    on_reload.run(());
+                                                                }
+                                                            });
+                                                            }
+                                                        }
+                                                    >
+                                                        <span>{label.clone()}</span>
+                                                        <Show when=move || is_current fallback=|| view! { <></> }>
+                                                            <Icon kind="check" />
+                                                        </Show>
+                                                    </button>
+                                                }
+                                            }}
+                                        </For>
+                                    }
+                                    .into_any()
+                                }}
+                            </Show>
+                            <Show when=move || classify_error.get().is_some() fallback=|| view! { <></> }>
+                                <p class="error" role="alert">{move || classify_error.get().map(|e| tr(&e)).unwrap_or_default()}</p>
+                            </Show>
+                        </div>
+                    </Show>
                     <Show when=move || !trash fallback=|| view! { <></> }>
                         <button type="button" role="menuitem" on:click=move |_| run_open.run(())>
                             <Icon kind=if is_folder { "folder" } else { "maximize" } />
@@ -1741,6 +1887,9 @@ fn FileTile(
     let is_audio = item.is_audio();
     let has_artwork = item.has_artwork;
     let mime_mismatch = item.mime_mismatch;
+    // Review-fix round item 1: a failed thumbnail is never silently
+    // hidden — the tile renders with a retry affordance.
+    let thumbnail_failed = item.thumbnail_failed();
     let name_for_file = item.name.clone();
     let name_for_folder = item.name.clone();
     let updated_at = format_short_date_ms(item.updated_at);
@@ -1913,6 +2062,17 @@ fn FileTile(
                 <Show when=move || mime_mismatch fallback=|| view! { <></> }>
                     <span class="warning" role="alert">{move || tr("files.mime_mismatch_warning")}</span>
                 </Show>
+                <Show when=move || thumbnail_failed fallback=|| view! { <></> }>
+                    <button
+                        type="button"
+                        class="btn btn-link tile-thumbnail-retry"
+                        data-testid="thumbnail-retry"
+                        on:click=move |_| on_reload.run(())
+                    >
+                        <Icon kind="refresh" />
+                        <span>{move || tr("upload.retry_thumbnail")}</span>
+                    </button>
+                </Show>
                 <CompressionInfoText item=compression_item.clone() />
             </div>
 
@@ -1956,7 +2116,10 @@ fn FileTable(
             <table class="file-list" data-testid="file-list">
                 <thead>
                     <tr>
-                        <th>{move || tr("files.name")}</th>
+                        <th>
+                            <SelectAllCheckbox items=items selected_ids=selected_ids />
+                            {move || tr("files.name")}
+                        </th>
                         <th>{move || tr("files.size")}</th>
                         <th>{move || tr("files.modified")}</th>
                         <th><span class="visually-hidden">{move || tr("files.actions")}</span></th>
@@ -2007,6 +2170,9 @@ fn FileRow(
 ) -> impl IntoView {
     let is_folder = item.is_folder();
     let mime_mismatch = item.mime_mismatch;
+    // Review-fix round item 1: a failed thumbnail is never silently
+    // hidden — the row renders with a retry affordance.
+    let thumbnail_failed = item.thumbnail_failed();
     let name_for_file = item.name.clone();
     let name_for_folder = item.name.clone();
     let updated_at = format_short_date_ms(item.updated_at);
@@ -2079,6 +2245,17 @@ fn FileRow(
                 <Show when=move || mime_mismatch fallback=|| view! { <></> }>
                     <span class="warning" role="alert">{move || tr("files.mime_mismatch_warning")}</span>
                 </Show>
+                <Show when=move || thumbnail_failed fallback=|| view! { <></> }>
+                    <button
+                        type="button"
+                        class="btn btn-link tile-thumbnail-retry"
+                        data-testid="thumbnail-retry"
+                        on:click=move |_| on_reload.run(())
+                    >
+                        <Icon kind="refresh" />
+                        <span>{move || tr("upload.retry_thumbnail")}</span>
+                    </button>
+                </Show>
                 <CompressionInfoText item=compression_item.clone() />
             </td>
             <td>{size_text}</td>
@@ -2125,6 +2302,7 @@ fn GalleryGrid(
     items: RwSignal<Vec<FileItem>>,
     selected_ids: RwSignal<HashSet<String>>,
     #[prop(into)] on_open_lightbox: Callback<usize>,
+    #[prop(into)] on_reload: Callback<()>,
 ) -> impl IntoView {
     view! {
         <div class="gallery-grid" data-testid="gallery-grid">
@@ -2156,6 +2334,7 @@ fn GalleryGrid(
                     } else {
                         format!("{dimensions} · {size}")
                     };
+                    let thumbnail_failed = image.thumbnail_failed();
                     view! {
                         <article class="gallery-card" id=item_dom_id>
                             <label class="gallery-select-control">
@@ -2183,6 +2362,26 @@ fn GalleryGrid(
                                 <span dir="auto"><FileName name=image.name.clone() /></span>
                                 <small>{metadata}</small>
                             </button>
+                            {move || {
+                                // Review-fix round item 1: a failed
+                                // thumbnail is never silently hidden.
+                                if thumbnail_failed {
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="btn btn-link tile-thumbnail-retry"
+                                            data-testid="thumbnail-retry"
+                                            on:click=move |_| on_reload.run(())
+                                        >
+                                            <Icon kind="refresh" />
+                                            <span>{move || tr("upload.retry_thumbnail")}</span>
+                                        </button>
+                                    }
+                                    .into_any()
+                                } else {
+                                    ().into_any()
+                                }
+                            }}
                         </article>
                     }
                 }}

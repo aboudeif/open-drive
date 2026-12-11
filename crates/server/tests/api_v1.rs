@@ -27,7 +27,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use common::{call, call_raw, seed_file, seed_fixture};
+use common::{call, call_raw, seed_file, seed_fixture, seed_user};
 use open_drive::app::build_router;
 use open_drive::routes::auth::test_auth_middleware;
 use open_drive::state::AppState;
@@ -1295,7 +1295,8 @@ async fn api_v1_settings_typed_get_patch_and_validation() {
     assert_eq!(body["data"]["settings"]["locale"], "ar");
     assert_eq!(body["data"]["settings"]["theme"], "dark");
 
-    // The removed keep_original setting is rejected, not stored.
+    // keep_original is ignored on the typed settings endpoint
+    // (review-fix item 11: it lives under PUT /settings/compression).
     let (status, body) = call_cookie(
         &app.app,
         Method::PATCH,
@@ -1304,8 +1305,8 @@ async fn api_v1_settings_typed_get_patch_and_validation() {
         Some(json!({ "keep_original": false })),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_field_error(&body, "settings.keep_original_removed");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["settings"]["locale"], "ar");
 
     // FL-57: quota override — defaults to null (deployment default
     // applies) and editable; set, then reset to the default.
@@ -1382,7 +1383,7 @@ async fn api_v1_settings_typed_get_patch_and_validation() {
 }
 
 #[tokio::test]
-async fn api_v1_me_typed_patch_and_keep_original_rejected() {
+async fn api_v1_me_typed_patch_and_keep_original_ignored() {
     let app = test_app().await;
     seed_fixture(&app.db).await;
     let session = register_session_cookie(&app.app, "metyped@example.com").await;
@@ -1401,7 +1402,8 @@ async fn api_v1_me_typed_patch_and_keep_original_rejected() {
     assert_eq!(body["data"]["user"]["theme"], "system");
     assert!(body["data"]["user"].get("settings").is_none());
 
-    // keep_original is rejected on the typed profile too.
+    // keep_original is ignored on the typed profile (review-fix item
+    // 11: it lives under PUT /settings/compression).
     let (status, body) = call_cookie(
         &app.app,
         Method::PATCH,
@@ -1410,8 +1412,8 @@ async fn api_v1_me_typed_patch_and_keep_original_rejected() {
         Some(json!({ "keep_original": true })),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_field_error(&body, "settings.keep_original_removed");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["user"]["locale"], "fr");
 }
 
 #[tokio::test]
@@ -1420,8 +1422,9 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
     seed_fixture(&app.db).await;
     let session = register_session_cookie(&app.app, "compression@example.com").await;
 
-    // Defaults are the balanced preset row: JPEG 85, PNG 2, strip on.
-    // Compression is future-uploads-only, stated on the wire.
+    // Defaults are the balanced preset row: JPEG 85, PNG 2, strip on,
+    // keep_original on (the preset row's value). Compression is
+    // future-uploads-only, stated on the wire.
     let (status, body) = call_cookie(
         &app.app,
         Method::GET,
@@ -1435,6 +1438,7 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
     assert_eq!(body["data"]["compression"]["jpeg_quality"], 85);
     assert_eq!(body["data"]["compression"]["png_level"], 2);
     assert_eq!(body["data"]["compression"]["strip_metadata"], true);
+    assert_eq!(body["data"]["compression"]["keep_original"], true);
     assert_eq!(body["data"]["compression"]["future_uploads_only"], true);
 
     // A partial PUT stores the overrides and returns the full settings.
@@ -1515,7 +1519,8 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
         assert_field_error(&body, detail);
     }
 
-    // keep_original is rejected on the typed compression endpoint too.
+    // keep_original is stored again (review-fix item 11 reverses the
+    // Phase 1 removal); a wrong type is 422 with a field detail.
     let (status, body) = call_cookie(
         &app.app,
         Method::PUT,
@@ -1524,8 +1529,18 @@ async fn api_v1_compression_settings_get_put_and_png_level_regression() {
         Some(json!({ "keep_original": false })),
     )
     .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["compression"]["keep_original"], false);
+    let (status, body) = call_cookie(
+        &app.app,
+        Method::PUT,
+        "/api/v1/settings/compression",
+        &session,
+        Some(json!({ "keep_original": "yes" })),
+    )
+    .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_field_error(&body, "settings.keep_original_removed");
+    assert_field_error(&body, "settings.invalid_keep_original");
 
     // Item 1.11 regression: the removed legacy profile patch used to
     // store a `png_level` of 99 without any validation (the validator
@@ -1607,4 +1622,286 @@ async fn api_v1_storage_usage_reports_used_vs_cap() {
     // The removed `/v1/users/me/quota` path is 404 (see
     // `api_v1_legacy_prefix_returns_404`); the used-only usage above
     // is its replacement.
+}
+
+/// Post one top-level comment as `user` and return its id.
+async fn post_comment(
+    app: &Router,
+    user: Option<(&str, bool)>,
+    file_id: &str,
+    body: &str,
+) -> String {
+    let (status, value) = call(
+        app,
+        Method::POST,
+        &format!("/api/v1/files/{file_id}/comments"),
+        user,
+        Some(json!({ "body": body })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    value["data"]["id"]
+        .as_str()
+        .expect("created comment has an id")
+        .to_string()
+}
+
+/// Pin one comment's `created_at` so the (created_at, id) ordering —
+/// and therefore the marker/unread math — is deterministic: two
+/// comments created in the same millisecond would otherwise tie and
+/// order by random id.
+async fn pin_comment_created_at(db: &Db, comment_id: &str, created_at: i64) {
+    sqlx::query("UPDATE comments SET created_at = ? WHERE id = ?")
+        .bind(created_at)
+        .bind(comment_id)
+        .execute(db.pool())
+        .await
+        .expect("pin comment created_at");
+}
+
+const ADMIN: Option<(&str, bool)> = Some(("user-admin", true));
+
+/// Comments (audit 4c): the list resolves each author (display name,
+/// else email), carries the caller's pre-read marker in `meta`, and
+/// flags each comment `is_unread` against that marker; the avatar URL
+/// appears once the author has an avatar set.
+#[tokio::test]
+async fn comments_author_resolved_unread_flag_and_meta_marker() {
+    let app = test_app().await;
+    seed_fixture(&app.db).await;
+    // A second author with a blank display name: the author label
+    // must fall back to the email. Admin role so they can comment on
+    // the owner's file.
+    seed_user(&app.db, "user-noname", "noname@example.com", "", "admin").await;
+
+    let c1 = post_comment(&app.app, OWNER, "file-1", "first").await;
+    let c2 = post_comment(&app.app, Some(("user-noname", true)), "file-1", "second").await;
+    // Deterministic ordering for the marker assertions below.
+    pin_comment_created_at(&app.db, &c1, 1_764_000_000_000).await;
+    pin_comment_created_at(&app.db, &c2, 1_764_000_001_000).await;
+
+    let (status, body) = call(
+        &app.app,
+        Method::GET,
+        "/api/v1/files/file-1/comments?include_deleted=true",
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Newest first: the no-name user's comment, then the owner's.
+    // The owner's own new comment is newer than their absent marker,
+    // so it reads as unread until the next listing advances it.
+    assert_eq!(
+        body["data"][0]["comment"]["author_name"],
+        "noname@example.com"
+    );
+    assert!(body["data"][0]["comment"]["author_avatar_url"].is_null());
+    assert_eq!(body["data"][0]["comment"]["is_unread"], true);
+    assert_eq!(body["data"][1]["comment"]["author_name"], "owner");
+    assert_eq!(body["data"][1]["comment"]["is_unread"], true);
+
+    // First list for the admin: nothing read yet, so the meta marker
+    // is null and every comment is unread.
+    let (status, body) = call(
+        &app.app,
+        Method::GET,
+        "/api/v1/files/file-1/comments?include_deleted=true",
+        ADMIN,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["meta"]["unread_count"], 2);
+    assert!(body["meta"]["last_read_comment_id"].is_null());
+    let threads = body["data"].as_array().expect("threads");
+    assert_eq!(threads.len(), 2);
+    // Newest first; the email fallback labels the second author.
+    assert_eq!(threads[0]["comment"]["id"], c2);
+    assert_eq!(threads[0]["comment"]["author_name"], "noname@example.com");
+    assert_eq!(threads[0]["comment"]["is_unread"], true);
+    assert_eq!(threads[1]["comment"]["id"], c1);
+    assert_eq!(threads[1]["comment"]["author_name"], "owner");
+    assert_eq!(threads[1]["comment"]["is_unread"], true);
+
+    // Second list: the first list advanced the marker to the newest
+    // comment, so nothing is unread and the meta carries that marker.
+    let (status, body) = call(
+        &app.app,
+        Method::GET,
+        "/api/v1/files/file-1/comments?include_deleted=true",
+        ADMIN,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["meta"]["unread_count"], 0);
+    assert_eq!(body["meta"]["last_read_comment_id"], c2);
+    assert_eq!(body["data"][0]["comment"]["is_unread"], false);
+    assert_eq!(body["data"][1]["comment"]["is_unread"], false);
+
+    // A third comment, plus an avatar on the owner: only the new
+    // comment is unread, the meta marker is still the pre-read one,
+    // and the avatar URL resolves to the per-user avatar route.
+    let c3 = post_comment(&app.app, OWNER, "file-1", "third").await;
+    pin_comment_created_at(&app.db, &c3, 1_764_000_002_000).await;
+    // Well-formed 64-hex hash naming no blob bytes: the avatar route
+    // 404s (missing bytes). A short hash would 422 at the blob store's
+    // hash-shape check instead, which is not what this asserts.
+    sqlx::query("UPDATE users SET avatar_blob_hash = '0000000000000000000000000000000000000000000000000000000000000000' WHERE id = 'user-owner'")
+        .execute(app.db.pool())
+        .await
+        .expect("set owner avatar hash");
+    let (status, body) = call(
+        &app.app,
+        Method::GET,
+        "/api/v1/files/file-1/comments?include_deleted=true",
+        ADMIN,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["meta"]["unread_count"], 1);
+    assert_eq!(body["meta"]["last_read_comment_id"], c2);
+    let threads = body["data"].as_array().expect("threads");
+    assert_eq!(threads[0]["comment"]["id"], c3);
+    assert_eq!(threads[0]["comment"]["is_unread"], true);
+    assert_eq!(
+        threads[0]["comment"]["author_avatar_url"],
+        "/api/v1/users/user-owner/avatar"
+    );
+    assert_eq!(threads[1]["comment"]["is_unread"], false);
+    assert_eq!(threads[2]["comment"]["is_unread"], false);
+
+    // The per-user avatar route exists (404: the hash names no blob
+    // bytes in this fixture).
+    let (status, _) = call(
+        &app.app,
+        Method::GET,
+        "/api/v1/users/user-owner/avatar",
+        ADMIN,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // And a user with no avatar at all 404s the same way.
+    let (status, _) = call(
+        &app.app,
+        Method::GET,
+        "/api/v1/users/user-other/avatar",
+        ADMIN,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Comments (audit 4c): `POST /api/v1/nodes/{id}/comments/mark-read`
+/// advances the caller's marker forward only — marking an older
+/// comment read leaves it unchanged — and 404s when the node or the
+/// comment does not exist.
+#[tokio::test]
+async fn comments_mark_read_nodes_endpoint_advances_forward_only() {
+    let app = test_app().await;
+    seed_fixture(&app.db).await;
+
+    let c1 = post_comment(&app.app, OWNER, "file-1", "first").await;
+    let c2 = post_comment(&app.app, OWNER, "file-1", "second").await;
+    pin_comment_created_at(&app.db, &c1, 1_764_000_000_000).await;
+    pin_comment_created_at(&app.db, &c2, 1_764_000_001_000).await;
+
+    // Mark the older comment read: the marker lands on it.
+    let (status, body) = call(
+        &app.app,
+        Method::POST,
+        "/api/v1/nodes/file-1/comments/mark-read",
+        ADMIN,
+        Some(json!({ "last_read_comment_id": c1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["ok"], true);
+
+    // The list reports the pre-read marker (c1) and only the newer
+    // comment as unread — and then advances the marker to c2.
+    let (status, body) = call(
+        &app.app,
+        Method::GET,
+        "/api/v1/files/file-1/comments?include_deleted=true",
+        ADMIN,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["meta"]["last_read_comment_id"], c1);
+    assert_eq!(body["meta"]["unread_count"], 1);
+    assert_eq!(body["data"][0]["comment"]["id"], c2);
+    assert_eq!(body["data"][0]["comment"]["is_unread"], true);
+    assert_eq!(body["data"][1]["comment"]["id"], c1);
+    assert_eq!(body["data"][1]["comment"]["is_unread"], false);
+
+    // Marking the older comment again is a 200 that must NOT move
+    // the marker backwards: the next list still reports c2.
+    let (status, body) = call(
+        &app.app,
+        Method::POST,
+        "/api/v1/nodes/file-1/comments/mark-read",
+        ADMIN,
+        Some(json!({ "last_read_comment_id": c1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = call(
+        &app.app,
+        Method::GET,
+        "/api/v1/files/file-1/comments?include_deleted=true",
+        ADMIN,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["meta"]["last_read_comment_id"], c2);
+    assert_eq!(body["meta"]["unread_count"], 0);
+
+    // Unknown comment, unknown node, and a comment from another file
+    // are all 404.
+    let (status, _) = call(
+        &app.app,
+        Method::POST,
+        "/api/v1/nodes/file-1/comments/mark-read",
+        ADMIN,
+        Some(json!({ "last_read_comment_id": "no-such-comment" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &app.app,
+        Method::POST,
+        "/api/v1/nodes/no-such-file/comments/mark-read",
+        ADMIN,
+        Some(json!({ "last_read_comment_id": c2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &app.app,
+        Method::POST,
+        "/api/v1/nodes/file-2/comments/mark-read",
+        ADMIN,
+        Some(json!({ "last_read_comment_id": c1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The legacy files-prefix mark-read route still works.
+    let (status, body) = call(
+        &app.app,
+        Method::POST,
+        "/api/v1/files/file-1/comments/read",
+        ADMIN,
+        Some(json!({ "last_read_comment_id": c2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["ok"], true);
 }

@@ -115,6 +115,14 @@ pub fn routes_api_v1(state: AppState) -> Router<AppState> {
 pub struct ListQuery {
     pub parent_id: Option<String>,
     pub category: Option<String>,
+    /// Content-classification label filter (review-fix item 2).
+    pub classification: Option<String>,
+    /// Audio genre filter (review-fix item 7e).
+    pub genre: Option<String>,
+    /// Audio artist filter (review-fix item 7e).
+    pub artist: Option<String>,
+    /// Audio album filter (review-fix item 7e).
+    pub album: Option<String>,
     pub scope: Option<String>,
     pub trash: Option<bool>,
     /// Sort key: `created_at` (default) / `updated_at` / `name` / `size`.
@@ -178,6 +186,10 @@ async fn list_page(
     let params = ListChildrenParams {
         parent_id: query.parent_id.as_deref(),
         category: query.category.as_deref(),
+        classification: query.classification.as_deref(),
+        genre: query.genre.as_deref(),
+        artist: query.artist.as_deref(),
+        album: query.album.as_deref(),
         trash,
         page_size,
         sort,

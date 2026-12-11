@@ -1,27 +1,37 @@
 //! Videos view (`videos.png`, redesign §8):
-//! - Format/favorite filter chips + grid/list toggle + sort
-//! - 2-column video card grid (with poster thumbnail when available,
-//!   centered play overlay, duration badge, checkbox, context menu)
-//! - Right-side Video Player & Details/Activity/Comments panel over the
-//!   Range-capable streaming endpoint (`GET /api/v1/files/{id}/content`)
-//!   with `canPlayType()` probe & download fallback.
+//! - Classification filter chips + grid/list toggle + sort pill
+//! - 2-column video card grid (with poster thumbnail when available
+//!   — server thumbnail or a lazily captured frame, never only
+//!   during playback — centered play overlay, duration badge,
+//!   checkbox, context menu)
+//! - Right-side custom Video Player & Details/Activity/Comments
+//!   panel over the Range-capable streaming endpoint
+//!   (`GET /api/v1/files/{id}/content`). Playback failure shows a
+//!   fallback only on a real `<video>` error — never on a
+//!   `canPlayType()` guess.
 
 use std::collections::{HashMap, HashSet};
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{FileItem, add_favorite, remove_favorite, sleep_ms};
+use crate::api::{
+    ClassificationLists, FileItem, add_favorite, get_classifications, remove_favorite, sleep_ms,
+};
 use crate::click_outside::use_click_outside;
 use crate::components::dialogs::{
     MediaSelectionBar, NodeDialogs, NodeInspectorTabs, NodeModalState,
 };
-use crate::components::file_browser::NodeContextMenu;
+use crate::components::file_browser::{NodeContextMenu, classification_default};
 use crate::components::file_name::FileName;
 use crate::components::icons::Icon;
+use crate::components::select_all::SelectAllCheckbox;
+use crate::components::sort_pill::SortPill;
 use crate::constants::{
-    VIDEO_POSTER_CAPTURE_FRACTION, VIDEO_POSTER_CAPTURE_TIME_SECS, VIDEO_POSTER_JPEG_QUALITY,
+    MEDIA_VOLUME_STEP, PERCENT_SCALE, VIDEO_PLAYBACK_SPEEDS, VIDEO_POSTER_CAPTURE_FRACTION,
+    VIDEO_POSTER_CAPTURE_TIME_SECS, VIDEO_POSTER_JPEG_QUALITY, VIDEO_SEEK_STEP_SECS,
 };
 use crate::dom::{flash_element_by_id, focus_element_by_id};
 use crate::format::{format_duration, format_short_date_ms, format_size};
@@ -82,29 +92,308 @@ fn capture_frame_as_poster(video: &web_sys::HtmlVideoElement) -> Option<String> 
         .ok()
 }
 
-fn probe_video_element() -> Option<web_sys::HtmlVideoElement> {
-    let document = web_sys::window()?.document()?;
-    document
-        .create_element("video")
-        .ok()?
-        .dyn_into::<web_sys::HtmlVideoElement>()
-        .ok()
-}
-
-fn browser_can_play(mime: &str) -> bool {
-    probe_video_element()
-        .map(|probe| !probe.can_play_type(mime).is_empty())
-        .unwrap_or(false)
-}
-
-fn video_format_bucket(item: &FileItem) -> &'static str {
-    let mime = item.mime().to_ascii_lowercase();
-    if mime.contains("mp4") {
-        "mp4"
-    } else if mime.contains("webm") {
-        "webm"
+/// Seek position as a percentage of the duration (pure): the
+/// custom player's range input value.
+pub fn seek_percent(current_secs: f64, duration_secs: f64) -> f64 {
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        0.0
     } else {
-        "other"
+        (current_secs / duration_secs * PERCENT_SCALE).clamp(0.0, PERCENT_SCALE)
+    }
+}
+
+/// Lazy tile poster capture (review-fix round item 3a): an
+/// offscreen muted video that loads only when its tile scrolls
+/// into view (IntersectionObserver), seeks to the poster capture
+/// time on metadata load, and stores the captured JPEG frame in
+/// `session_posters` — in-memory only, never uploaded. Tiles
+/// without a server thumbnail get a poster without playing.
+#[component]
+fn TilePosterCapture(
+    video: FileItem,
+    session_posters: RwSignal<HashMap<String, String>>,
+) -> impl IntoView {
+    let video_id = video.id.clone();
+    let src = video.content_url("original");
+    let visible: RwSignal<bool> = RwSignal::new(false);
+    let captured: RwSignal<bool> = RwSignal::new(false);
+    let sentinel: NodeRef<leptos::html::Div> = NodeRef::new();
+    let capture_ref: NodeRef<leptos::html::Video> = NodeRef::new();
+
+    Effect::new(move |_| {
+        let Some(element) = sentinel.get() else {
+            return;
+        };
+        let closure = Closure::wrap(Box::new(
+            move |entries: js_sys::Array, observer: web_sys::IntersectionObserver| {
+                let mut intersecting = false;
+                for entry in entries.iter() {
+                    if let Ok(entry) = entry.dyn_into::<web_sys::IntersectionObserverEntry>()
+                        && entry.is_intersecting()
+                    {
+                        intersecting = true;
+                    }
+                }
+                if intersecting {
+                    visible.set(true);
+                    observer.disconnect();
+                }
+            },
+        )
+            as Box<dyn Fn(js_sys::Array, web_sys::IntersectionObserver)>);
+        if let Ok(observer) = web_sys::IntersectionObserver::new(closure.as_ref().unchecked_ref()) {
+            observer.observe(&element);
+        }
+        closure.forget();
+    });
+
+    view! {
+        <div node_ref=sentinel class="tile-poster-sentinel" aria-hidden="true">
+            <Show when=move || visible.get() fallback=|| view! { <></> }>
+                <video
+                    node_ref=capture_ref
+                    class="tile-poster-capture"
+                    preload="auto"
+                    muted
+                    playsinline
+                    src=src.clone()
+                    on:loadedmetadata=move |_| {
+                        if let Some(video_el) = capture_ref.get() {
+                            video_el.set_current_time(poster_capture_time(video_el.duration()));
+                        }
+                    }
+                    on:seeked={
+                        let video_id = video_id.clone();
+                        move |_| {
+                        if captured.get() {
+                            return;
+                        }
+                        if let Some(video_el) = capture_ref.get()
+                            && let Some(data_url) = capture_frame_as_poster(&video_el)
+                        {
+                            captured.set(true);
+                            let id = video_id.clone();
+                            session_posters.update(|posters| {
+                                posters.entry(id).or_insert(data_url);
+                            });
+                        }
+                        }
+                    }
+                />
+            </Show>
+        </div>
+    }
+}
+
+/// The reference's custom video player (review-fix round item 5):
+/// no native browser controls — play/pause, yellow seek bar with
+/// current/total time, volume, a CC button that is honestly
+/// disabled (this app has no captions), a settings menu with
+/// playback speed only (a single source has no quality ladder),
+/// and fullscreen. Playback failure is reported through
+/// `on_error`; the panel shows the fallback only then — never on
+/// a `canPlayType` guess.
+#[component]
+fn CustomVideoPlayer(
+    src: Signal<String>,
+    poster: Signal<Option<String>>,
+    video_ref: NodeRef<leptos::html::Video>,
+    #[prop(into)] on_error: Callback<()>,
+    #[prop(into)] on_first_frame: Callback<()>,
+) -> impl IntoView {
+    let playing: RwSignal<bool> = RwSignal::new(false);
+    let current_time: RwSignal<f64> = RwSignal::new(0.0);
+    let duration: RwSignal<f64> = RwSignal::new(0.0);
+    let volume: RwSignal<f64> = RwSignal::new(1.0);
+    let muted: RwSignal<bool> = RwSignal::new(false);
+    let speed: RwSignal<f64> = RwSignal::new(1.0);
+    let settings_open: RwSignal<bool> = RwSignal::new(false);
+    let wrapper_ref: NodeRef<leptos::html::Div> = NodeRef::new();
+    use_click_outside(
+        settings_open.into(),
+        &[".custom-player-settings"],
+        Callback::new(move |_| settings_open.set(false)),
+    );
+
+    let toggle_play = move |_| {
+        if let Some(video) = video_ref.get() {
+            if video.paused() {
+                let _ = video.play();
+            } else {
+                let _ = video.pause();
+            }
+        }
+    };
+
+    view! {
+        <div node_ref=wrapper_ref class="custom-video-player" data-testid="custom-video-player">
+            <video
+                node_ref=video_ref
+                class="custom-video-element"
+                preload="metadata"
+                playsinline
+                data-testid="video-element"
+                poster=move || poster.get()
+                src=move || src.get()
+                on:click=toggle_play
+                on:loadedmetadata=move |_| {
+                    if let Some(video) = video_ref.get() {
+                        duration.set(video.duration());
+                    }
+                }
+                on:loadeddata=move |_| on_first_frame.run(())
+                on:timeupdate=move |_| {
+                    if let Some(video) = video_ref.get() {
+                        current_time.set(video.current_time());
+                    }
+                }
+                on:play=move |_| playing.set(true)
+                on:pause=move |_| playing.set(false)
+                on:ended=move |_| playing.set(false)
+                on:error=move |_| on_error.run(())
+                on:volumechange=move |_| {
+                    if let Some(video) = video_ref.get() {
+                        volume.set(video.volume());
+                        muted.set(video.muted());
+                    }
+                }
+            />
+            <div class="custom-player-bar">
+                <button
+                    type="button"
+                    class="btn btn-icon custom-player-play"
+                    data-testid="custom-player-play"
+                    aria-label=move || tr(if playing.get() { "video.pause" } else { "video.play" })
+                    title=move || tr(if playing.get() { "video.pause" } else { "video.play" })
+                    on:click=toggle_play
+                >
+                    <Icon kind=if playing.get() { "pause" } else { "play" } />
+                </button>
+                <span class="custom-player-time" aria-hidden="true">
+                    {move || format!("{} / {}", format_duration(current_time.get()), format_duration(duration.get()))}
+                </span>
+                <input
+                    type="range"
+                    class="custom-player-seek"
+                    data-testid="custom-player-seek"
+                    min="0"
+                    max=move || duration.get().max(0.0).to_string()
+                    step=VIDEO_SEEK_STEP_SECS
+                    aria-label=move || tr("video.seek")
+                    prop:value=move || current_time.get().to_string()
+                    style:background=move || format!(
+                        "linear-gradient(to right, var(--color-accent) {}%, var(--color-border) {}%)",
+                        seek_percent(current_time.get(), duration.get()),
+                        seek_percent(current_time.get(), duration.get())
+                    )
+                    on:input=move |ev| {
+                        if let Ok(value) = event_target_value(&ev).parse::<f64>() {
+                            if let Some(video) = video_ref.get() {
+                                video.set_current_time(value);
+                            }
+                            current_time.set(value);
+                        }
+                    }
+                />
+                <button
+                    type="button"
+                    class="btn btn-icon"
+                    aria-label=move || tr(if muted.get() { "video.unmute" } else { "video.mute" })
+                    title=move || tr(if muted.get() { "video.unmute" } else { "video.mute" })
+                    on:click=move |_| {
+                        if let Some(video) = video_ref.get() {
+                            video.set_muted(!video.muted());
+                        }
+                    }
+                >
+                    <Icon kind=if muted.get() || volume.get() == 0.0 { "volume-mute" } else { "volume" } />
+                </button>
+                <input
+                    type="range"
+                    class="custom-player-volume"
+                    min="0"
+                    max="1"
+                    step=MEDIA_VOLUME_STEP
+                    aria-label=move || tr("video.volume")
+                    prop:value=move || volume.get().to_string()
+                    on:input=move |ev| {
+                        if let Ok(value) = event_target_value(&ev).parse::<f64>() {
+                            if let Some(video) = video_ref.get() {
+                                video.set_volume(value);
+                                video.set_muted(false);
+                            }
+                            volume.set(value);
+                        }
+                    }
+                />
+                <button
+                    type="button"
+                    class="btn btn-icon custom-player-cc"
+                    disabled
+                    title=move || tr("video.no_captions")
+                    aria-label=move || tr("video.captions")
+                >
+                    <span aria-hidden="true">"CC"</span>
+                </button>
+                <div class="custom-player-settings">
+                    <button
+                        type="button"
+                        class="btn btn-icon"
+                        data-testid="custom-player-settings"
+                        aria-label=move || tr("video.playback_speed")
+                        title=move || tr("video.playback_speed")
+                        aria-haspopup="true"
+                        aria-expanded=move || settings_open.get().to_string()
+                        on:click=move |_| settings_open.update(|o| *o = !*o)
+                    >
+                        <Icon kind="settings" />
+                    </button>
+                    <Show when=move || settings_open.get() fallback=|| view! { <></> }>
+                        <div class="dropdown-menu custom-player-speed-menu" role="menu">
+                            <For each=move || VIDEO_PLAYBACK_SPEEDS key=|speed| speed.to_string() let:option_speed>
+                                {move || {
+                                    let is_active = move || speed.get() == option_speed;
+                                    view! {
+                                        <button
+                                            type="button"
+                                            role="menuitemradio"
+                                            aria-checked=is_active
+                                            class:chip-active=is_active
+                                            on:click=move |_| {
+                                                speed.set(option_speed);
+                                                if let Some(video) = video_ref.get() {
+                                                    video.set_playback_rate(option_speed);
+                                                }
+                                                settings_open.set(false);
+                                            }
+                                        >
+                                            <span>{format!("{option_speed}×")}</span>
+                                            <Show when=is_active fallback=|| view! { <></> }>
+                                                <Icon kind="check" />
+                                            </Show>
+                                        </button>
+                                    }
+                                }}
+                            </For>
+                        </div>
+                    </Show>
+                </div>
+                <button
+                    type="button"
+                    class="btn btn-icon"
+                    data-testid="custom-player-fullscreen"
+                    aria-label=move || tr("video.fullscreen")
+                    title=move || tr("video.fullscreen")
+                    on:click=move |_| {
+                        if let Some(wrapper) = wrapper_ref.get() {
+                            let _ = wrapper.request_fullscreen();
+                        }
+                    }
+                >
+                    <Icon kind="maximize" />
+                </button>
+            </div>
+        </div>
     }
 }
 
@@ -119,13 +408,23 @@ pub fn VideoPlayer(
     let grid_view: RwSignal<bool> = RwSignal::new(true);
     let filter: RwSignal<String> = RwSignal::new("all".to_string());
     let sort: RwSignal<String> = RwSignal::new("modified".to_string());
+    let sort_asc: RwSignal<bool> = RwSignal::new(false);
     let display_videos: RwSignal<Vec<FileItem>> = RwSignal::new(Vec::new());
-    let playable: RwSignal<Option<bool>> = RwSignal::new(None);
     let selected_ids: RwSignal<HashSet<String>> = RwSignal::new(HashSet::new());
     let open_context_id: RwSignal<Option<String>> = RwSignal::new(None);
     let playback_error: RwSignal<bool> = RwSignal::new(false);
     let retry_nonce: RwSignal<u32> = RwSignal::new(0);
     let modals = NodeModalState::new();
+    // Review-fix round item 5: classification chips come from the
+    // API (Movies, Clips, Recordings, Other) — never hardcoded
+    // extension buckets; no Favorites chip (it duplicates the
+    // sidebar Favorites view).
+    let classifications: RwSignal<Option<ClassificationLists>> = RwSignal::new(None);
+    spawn_local(async move {
+        if let Ok(lists) = get_classifications().await {
+            classifications.set(Some(lists));
+        }
+    });
     // FL-06: client-side session posters (video id → JPEG data URL)
     // captured from playback. Never uploaded, never presented as a
     // server thumbnail.
@@ -197,35 +496,33 @@ pub fn VideoPlayer(
     });
 
     Effect::new(move |_| {
-        let id = selected.get();
-        playable.set(None);
+        let _ = selected.get();
         playback_error.set(false);
         retry_nonce.set(0);
-        if let Some(id) = id
-            && let Some(video) = videos.get().into_iter().find(|video| video.id == id)
-        {
-            let mime = video.mime();
-            if let Some(probe) = probe_video_element() {
-                let answer = probe.can_play_type(&mime);
-                playable.set(Some(!answer.is_empty()));
-            } else {
-                playable.set(Some(false));
-            }
-        }
     });
 
     Effect::new(move |_| {
         let f = filter.get();
+        let s = sort.get();
+        let asc = sort_asc.get();
         let mut entries = videos.get();
-        entries.retain(|v| match f.as_str() {
-            "favorites" => v.is_favorite,
-            "mp4" | "webm" | "other" => video_format_bucket(v) == f.as_str(),
-            _ => true,
+        // Classification filter: a null classification means the
+        // server default ("Other" for videos).
+        entries.retain(|v| {
+            f == "all"
+                || v.classification
+                    .as_deref()
+                    .unwrap_or_else(|| classification_default("videos"))
+                    == f.as_str()
         });
-        match sort.get().as_str() {
+        match s.as_str() {
             "name" => entries.sort_by_cached_key(|video| video.name.to_lowercase()),
-            "size" => entries.sort_by_key(|a| std::cmp::Reverse(a.size_bytes)),
-            _ => entries.sort_by_key(|a| std::cmp::Reverse(a.updated_at)),
+            "size" => entries.sort_by_key(|a| a.size_bytes),
+            "created" => entries.sort_by_key(|a| a.created_at),
+            _ => entries.sort_by_key(|a| a.updated_at),
+        }
+        if !asc {
+            entries.reverse();
         }
         if selected
             .get_untracked()
@@ -267,27 +564,33 @@ pub fn VideoPlayer(
                         <Icon kind="video" />
                         <span>{move || format!("{} ({})", tr("files.filter_all"), videos.get().len())}</span>
                     </button>
-                    <button type="button" class:chip-active=move || filter.get() == "mp4" on:click=move |_| filter.set("mp4".to_string())>{move || tr("format.mp4")}</button>
-                    <button type="button" class:chip-active=move || filter.get() == "webm" on:click=move |_| filter.set("webm".to_string())>{move || tr("format.webm")}</button>
-                    <button type="button" class:chip-active=move || filter.get() == "other" on:click=move |_| filter.set("other".to_string())>{move || tr("files.filter_other")}</button>
-                    <button type="button" class:chip-active=move || filter.get() == "favorites" on:click=move |_| filter.set("favorites".to_string())>
-                        <Icon kind="star" />
-                        <span>{move || tr("files.favorites_title")}</span>
-                    </button>
+                    <For each=move || classifications.get().map(|lists| lists.videos).unwrap_or_default() key=|label| label.clone() let:label>
+                        {move || {
+                            let label_for_click = label.clone();
+                            let label_for_check = label.clone();
+                            view! {
+                                <button
+                                    type="button"
+                                    class:chip-active=move || filter.get() == label_for_check
+                                    on:click=move |_| filter.set(label_for_click.clone())
+                                >
+                                    {label.clone()}
+                                </button>
+                            }
+                        }}
+                    </For>
                 </div>
                 <div class="toolbar-controls">
+                    <SelectAllCheckbox items=display_videos selected_ids=selected_ids />
+                    <SortPill
+                        sort=sort
+                        ascending=sort_asc
+                        on_change=Callback::new(|_| {})
+                    />
                     <div class="view-toggle">
                         <button type="button" class:chip-active=move || grid_view.get() aria-label=move || tr("files.grid_view") title=move || tr("files.grid_view") on:click=move |_| grid_view.set(true)><Icon kind="grid" /></button>
                         <button type="button" class:chip-active=move || !grid_view.get() aria-label=move || tr("files.list_view") title=move || tr("files.list_view") on:click=move |_| grid_view.set(false)><Icon kind="list" /></button>
                     </div>
-                    <label class="toolbar-sort">
-                        <span class="visually-hidden">{move || tr("files.sort_modified")}</span>
-                        <select prop:value=move || sort.get() on:change=move |ev| sort.set(event_target_value(&ev))>
-                            <option value="modified">{move || tr("files.sort_modified")}</option>
-                            <option value="name">{move || tr("files.sort_name")}</option>
-                            <option value="size">{move || tr("files.sort_size")}</option>
-                        </select>
-                    </label>
                 </div>
             </div>
 
@@ -305,7 +608,10 @@ pub fn VideoPlayer(
                         <table class="video-list">
                             <thead>
                                 <tr>
-                                    <th>{move || tr("video.title_col")}</th>
+                                    <th>
+                                        <SelectAllCheckbox items=display_videos selected_ids=selected_ids />
+                                        {move || tr("video.title_col")}
+                                    </th>
                                     <th>{move || tr("video.duration")}</th>
                                     <th>{move || tr("files.size")}</th>
                                     <th><span class="visually-hidden">{move || tr("files.actions")}</span></th>
@@ -463,6 +769,7 @@ pub fn VideoPlayer(
                                                 item=ctx_item.clone()
                                                 trash=false
                                                 open_context_id=open_context_id
+                                                scope="panel"
                                                 on_open=open_cb
                                                 on_rename=rename_cb
                                                 on_move=move_cb
@@ -475,78 +782,70 @@ pub fn VideoPlayer(
                                             />
                                         </div>
                                     </div>
+                                    // Review-fix round item 5: the
+                                    // custom player replaces native
+                                    // controls. There is no
+                                    // `canPlayType` probe any more —
+                                    // the fallback shows only on a
+                                    // real playback error.
                                     <Show
-                                        when=move || playable.get().is_some()
-                                        fallback=|| view! { <p class="hint">{move || tr("common.loading")}</p> }
-                                    >
-                                        <Show
-                                            when=move || playable.get() == Some(true) && !playback_error.get()
-                                            fallback={
-                                                let download_href = download_href.clone();
-                                                move || {
-                                                    let is_stream_err = playback_error.get();
-                                                    view! {
-                                                        <div class="video-fallback-box">
-                                                            <p class="hint">
-                                                                {move || tr(if is_stream_err { "video.playback_error" } else { "video.cannot_play" })}
-                                                            </p>
-                                                            <div class="fallback-actions">
-                                                                <Show when=move || is_stream_err fallback=|| view! { <></> }>
-                                                                    <button
-                                                                        type="button"
-                                                                        class="btn"
-                                                                        on:click=move |_| {
-                                                                            playback_error.set(false);
-                                                                            retry_nonce.update(|n| *n += 1);
-                                                                        }
-                                                                    >
-                                                                        <Icon kind="refresh" />
-                                                                        <span>{move || tr("upload.retry")}</span>
-                                                                    </button>
-                                                                </Show>
-                                                                <a class="btn" href=download_href.clone() download>
-                                                                    {move || tr("video.download_instead")}
-                                                                </a>
-                                                            </div>
+                                        when=move || !playback_error.get()
+                                        fallback={
+                                            let download_href = download_href.clone();
+                                            move || {
+                                                view! {
+                                                    <div class="video-fallback-box">
+                                                        <p class="hint">
+                                                            {move || tr("video.playback_error")}
+                                                        </p>
+                                                        <div class="fallback-actions">
+                                                            <button
+                                                                type="button"
+                                                                class="btn"
+                                                                on:click=move |_| {
+                                                                    playback_error.set(false);
+                                                                    retry_nonce.update(|n| *n += 1);
+                                                                }
+                                                            >
+                                                                <Icon kind="refresh" />
+                                                                <span>{move || tr("upload.retry")}</span>
+                                                            </button>
+                                                            <a class="btn" href=download_href.clone() download>
+                                                                {move || tr("video.download_instead")}
+                                                            </a>
                                                         </div>
-                                                    }
+                                                    </div>
                                                 }
                                             }
-                                        >
-                                            <video
-                                                node_ref=video_ref
-                                                controls
-                                                preload="metadata"
-                                                data-testid="video-element"
-                                                poster=move || poster_attr(
+                                        }
+                                    >
+                                        <CustomVideoPlayer
+                                            src=Signal::derive(move || {
+                                                let retry = retry_nonce.get();
+                                                let base = src.get_value();
+                                                if retry == 0 {
+                                                    base
+                                                } else {
+                                                    format!("{base}&retry={retry}")
+                                                }
+                                            })
+                                            poster=Signal::derive(move || {
+                                                poster_attr(
                                                     server_poster.get_value().as_deref(),
                                                     session_posters
                                                         .get()
                                                         .get(&poster_video_id.get_value())
                                                         .map(String::as_str),
                                                 )
-                                                src=move || {
-                                                    let retry = retry_nonce.get();
-                                                    let base = src.get_value();
-                                                    if retry == 0 {
-                                                        base
-                                                    } else {
-                                                        format!("{base}&retry={retry}")
-                                                    }
+                                            })
+                                            video_ref=video_ref
+                                            on_error=Callback::new(move |_| playback_error.set(true))
+                                            on_first_frame=Callback::new(move |_| {
+                                                if !has_server_thumb {
+                                                    capture_session_poster.run(capture_id.get_value());
                                                 }
-                                                on:error=move |_| playback_error.set(true)
-                                                on:play=move |_| {
-                                                    if !has_server_thumb {
-                                                        capture_session_poster.run(capture_id.get_value());
-                                                    }
-                                                }
-                                                on:loadeddata=move |_| {
-                                                    if !has_server_thumb {
-                                                        capture_session_poster.run(capture_id.get_value());
-                                                    }
-                                                }
-                                            />
-                                        </Show>
+                                            })
+                                        />
                                     </Show>
                                     <NodeInspectorTabs file=inspector_item.clone() />
                                 }.into_any()
@@ -653,9 +952,27 @@ fn VideoCard(
     let thumb_id = id.clone();
     let thumb_alt = alt.clone();
     let thumb_src = thumb_url.clone();
+    // Review-fix round item 3a: tiles without a server thumbnail
+    // capture a poster lazily, without playing.
+    let capture_video = if has_artwork {
+        None
+    } else {
+        Some(video.clone())
+    };
+    let has_capture = capture_video.is_some();
 
     view! {
         <article id=card_dom_id class:selected=move || selected.get().as_deref() == Some(id.as_str()) class="video-card">
+            <Show when=move || has_capture fallback=|| view! { <></> }>
+                {capture_video.clone().map(|capture_item| {
+                    view! {
+                        <TilePosterCapture
+                            video=capture_item
+                            session_posters=session_posters_for_thumb
+                        />
+                    }
+                })}
+            </Show>
             <label class="tile-select-control">
                 <span class="visually-hidden">{move || tr("files.select_item")}</span>
                 <input
@@ -746,8 +1063,6 @@ fn VideoRow(
         .unwrap_or_else(|| "—".to_string());
     let size = format_size(video.size_bytes);
     let title = video.name.clone();
-    let playable = browser_can_play(&video.mime());
-    let download_href = video.content_url("original");
     let ctx_item = video.clone();
     let row_dom_id = format!("video-row-{}", video.id);
 
@@ -781,11 +1096,6 @@ fn VideoRow(
                 <button type="button" class="btn" data-testid="video-play" on:click=select>
                     {move || tr("video.play")}
                 </button>
-                <Show when=move || !playable fallback=|| view! { <></> }>
-                    <a class="btn" href=download_href.clone() download data-testid="video-download-fallback">
-                        {move || tr("video.download_instead")}
-                    </a>
-                </Show>
                 <NodeContextMenu
                     item=ctx_item
                     trash=false
@@ -826,6 +1136,15 @@ mod tests {
             poster_attr(None, Some("data:image/jpeg;base64,AAA")),
             Some("data:image/jpeg;base64,AAA".to_string())
         );
+    }
+
+    #[test]
+    fn seek_percent_clamps_to_zero_and_hundred() {
+        assert_eq!(seek_percent(5.0, 10.0), 50.0);
+        assert_eq!(seek_percent(0.0, 10.0), 0.0);
+        assert_eq!(seek_percent(20.0, 10.0), 100.0);
+        assert_eq!(seek_percent(1.0, 0.0), 0.0);
+        assert_eq!(seek_percent(1.0, f64::NAN), 0.0);
     }
 
     #[test]

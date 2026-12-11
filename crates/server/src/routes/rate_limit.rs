@@ -20,8 +20,11 @@
 //! Enforcement lives in the handlers, not in middleware, so it
 //! applies wherever the handler runs: `routes::tus::create_handler`
 //! (tus creation), `routes::files::upload_multipart_handler`
-//! (multipart upload), and
-//! `routes::search::search_handler`. A limited request is answered
+//! (multipart upload),
+//! `routes::search::search_handler`, `routes::account::lookup_user_handler`
+//! (email lookup, on the search budget), and
+//! `routes::classifications::put_handler` (list writes, on their own
+//! key at the search budget). A limited request is answered
 //! `429` with the existing `rate_limited` code and a `Retry-After`
 //! header (seconds until the oldest attempt leaves the window).
 //! Successful requests are recorded before the operation runs, so a
@@ -39,7 +42,7 @@ use open_drive_core::config::{
     UPLOAD_CREATE_RATE_LIMIT_WINDOW_SECS,
 };
 use open_drive_core::services::auth_service::{
-    search_rate_limit_key, upload_create_rate_limit_key,
+    classifications_rate_limit_key, search_rate_limit_key, upload_create_rate_limit_key,
 };
 
 use crate::state::AppState;
@@ -69,6 +72,28 @@ pub fn check_upload_create(state: &AppState, user_id: &str) -> Option<u64> {
 /// [`check_upload_create`].
 pub fn check_search(state: &AppState, user_id: &str) -> Option<u64> {
     let key = search_rate_limit_key(user_id);
+    if state.api_rate_limiter.try_acquire(
+        &key,
+        SEARCH_RATE_LIMIT_MAX_ATTEMPTS,
+        SEARCH_RATE_LIMIT_WINDOW_SECS,
+    ) {
+        None
+    } else {
+        Some(
+            state
+                .api_rate_limiter
+                .retry_after_secs(&key, SEARCH_RATE_LIMIT_WINDOW_SECS),
+        )
+    }
+}
+
+/// Check the classification-list write budget for `user_id`
+/// (review-fix item 1): the search budget (120/minute), on its own
+/// key — no other settings write is rate-limited in this codebase,
+/// so the search budget is the closest existing rule, and a separate
+/// key keeps list edits from consuming the search budget.
+pub fn check_classifications(state: &AppState, user_id: &str) -> Option<u64> {
+    let key = classifications_rate_limit_key(user_id);
     if state.api_rate_limiter.try_acquire(
         &key,
         SEARCH_RATE_LIMIT_MAX_ATTEMPTS,

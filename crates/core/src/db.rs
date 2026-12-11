@@ -175,8 +175,10 @@ impl Db {
     }
 
     /// The filesystem path of a `sqlite://...` database URL, or `None`
-    /// for in-memory databases and other URL forms.
-    fn database_file_path(database_url: &str) -> Option<PathBuf> {
+    /// for in-memory databases and other URL forms. Public so the
+    /// backup-status route can list the pre-migration backups that
+    /// live next to the database file.
+    pub fn database_file_path(database_url: &str) -> Option<PathBuf> {
         let path = database_url.strip_prefix("sqlite://")?;
         let path = path.split('?').next().unwrap_or(path);
         if path == ":memory:" || path.is_empty() {

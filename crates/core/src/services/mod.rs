@@ -23,8 +23,10 @@
 
 pub mod activity;
 pub mod auth_service;
+pub mod classifications;
 pub mod comments;
 pub mod compression;
+pub mod dashboard;
 pub mod extraction;
 pub mod favorites;
 pub mod files;
@@ -32,6 +34,7 @@ pub mod grants;
 pub mod job_handlers;
 pub mod media;
 pub mod notifications;
+pub mod playlists;
 pub mod search;
 pub mod shares;
 pub mod tus;

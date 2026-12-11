@@ -149,10 +149,6 @@ pub const VIDEO_POSTER_CAPTURE_FRACTION: f64 = 0.10;
 /// 0.7 keeps the data URL small.
 pub const VIDEO_POSTER_JPEG_QUALITY: f64 = 0.7;
 
-/// Maximum entries in the header Recent menu (FL-50): the 20 most
-/// recently modified items, most recent first.
-pub const RECENT_MENU_MAX_ITEMS: usize = 20;
-
 /// Minimum height in pixels for the "4K" resolution class (FL-38).
 pub const RESOLUTION_4K_MIN_HEIGHT: u32 = 2160;
 
@@ -304,6 +300,69 @@ pub const PREV_TRACK_RESTART_THRESHOLD_SECS: f64 = 3.0;
 /// Number of bars in the Now Playing waveform (purely decorative
 /// pseudo-random heights, not audio data).
 pub const WAVEFORM_BAR_COUNT: usize = 36;
+
+/// Delay in milliseconds between polls that check whether a freshly
+/// uploaded image's thumbnail is ready (review-fix round, item 1):
+/// the thumbnails job runs after promotion, so the gallery re-lists
+/// on this cadence until the ready signal flips.
+pub const THUMBNAIL_POLL_INTERVAL_MS: u64 = 1500;
+
+/// Maximum thumbnail-readiness polls before the gallery stops
+/// re-listing on its own (the item stays visible with its retry
+/// affordance instead of polling forever).
+pub const THUMBNAIL_POLL_MAX_ATTEMPTS: u32 = 20;
+
+/// Delay in milliseconds after which a finished (Completed /
+/// Canceled) upload row clears itself from the uploads panel, so the
+/// panel auto-hides when nothing is pending (review-fix round,
+/// item 1; ND-12 recommendation). Rows whose thumbnail is still
+/// being prepared are not cleared until the thumbnail is ready.
+pub const UPLOAD_COMPLETED_AUTO_CLEAR_MS: u64 = 5_000;
+
+/// Maximum avatar image size in bytes (MIRROR of the server's 5 MiB
+/// avatar cap, review-fix round item 10).
+pub const AVATAR_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Maximum labels in one classification list (MIRROR of the
+/// server's 1–20 validation, review-fix round item 2).
+pub const CLASSIFICATION_LIST_MAX_ENTRIES: usize = 20;
+
+/// Maximum characters in one classification label (MIRROR of the
+/// server's 1–40 validation, review-fix round item 2).
+pub const CLASSIFICATION_LABEL_MAX_CHARS: usize = 40;
+
+/// Default classification labels (frozen API shapes): new uploads
+/// default to "Others" (images) / "Other" (videos); a null
+/// `classification` on a FileDto means this default.
+pub const CLASSIFICATION_DEFAULT_IMAGE: &str = "Others";
+pub const CLASSIFICATION_DEFAULT_VIDEO: &str = "Other";
+
+/// Maximum characters in a playlist name (MIRROR of the server's
+/// 1–100 validation, review-fix round item 7).
+pub const PLAYLIST_NAME_MAX_CHARS: usize = 100;
+
+/// Maximum items in the Recent list shown in empty search
+/// (review-fix round item 14; reuses the FL-50 Recent cap).
+pub const SEARCH_RECENT_MAX_ITEMS: usize = 20;
+
+/// Playback speeds offered by the custom video player's settings
+/// menu (review-fix round item 5): a single source has no quality
+/// ladder, so speed is the only real setting.
+pub const VIDEO_PLAYBACK_SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+/// Seek-slider step for the custom video player, in seconds
+/// (review-fix round item 5: the reference player's seek granularity).
+pub const VIDEO_SEEK_STEP_SECS: &str = "0.1";
+
+/// Seek-slider step for the music player, in seconds.
+pub const MUSIC_SEEK_STEP_SECS: &str = "0.5";
+
+/// Volume-slider step for the custom video and music players (0–1 range).
+pub const MEDIA_VOLUME_STEP: &str = "0.05";
+
+/// Columns in the custom date-picker calendar grid (review-fix
+/// round item 12): one column per weekday.
+pub const DATE_PICKER_WEEK_COLUMNS: usize = 7;
 
 /// Minimum waveform bar height in percent of the waveform row.
 pub const WAVEFORM_BAR_MIN_HEIGHT_PCT: usize = 28;

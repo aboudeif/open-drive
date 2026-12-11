@@ -14,6 +14,7 @@ use crate::api::{
     ActivityEvent, ApiError, FileItem, get_activity_event, get_file, list_activity,
     list_activity_categories, list_file_activity, render_activity_event,
 };
+use crate::components::date_picker::DatePicker;
 use crate::components::dialogs::friendly_type_label;
 use crate::components::file_name::FileName;
 use crate::components::icons::Icon;
@@ -269,21 +270,11 @@ pub fn ActivityTimeline(file_id: Option<String>) -> AnyView {
                     <div class="activity-filters">
                         <label class="form-field">
                             <span>{move || tr("activity.filter_from")}</span>
-                            <input
-                                type="date"
-                                data-testid="activity-from-filter"
-                                prop:value=move || from.get()
-                                on:input=move |ev| from.set(event_target_value(&ev))
-                            />
+                            <DatePicker value=from testid="activity-from-filter" />
                         </label>
                         <label class="form-field">
                             <span>{move || tr("activity.filter_to")}</span>
-                            <input
-                                type="date"
-                                data-testid="activity-to-filter"
-                                prop:value=move || to.get()
-                                on:input=move |ev| to.set(event_target_value(&ev))
-                            />
+                            <DatePicker value=to testid="activity-to-filter" />
                         </label>
                         <label class="form-field">
                             <span>{move || tr("activity.filter_actor")}</span>

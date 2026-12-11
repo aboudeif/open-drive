@@ -443,9 +443,8 @@ async fn change_password(
 /// `GET /me`), how the caller authenticated (`session` / `api_jwt` /
 /// `api_key`), and whether they are an admin. Any credential the auth
 /// layer accepts counts; with no (or an invalid) credential the answer
-/// is 401. No avatar field: no avatar data exists anywhere in the user
-/// model, so none is invented. No session expiry is reported: API-JWT
-/// and API-key callers have no session to expire.
+/// is 401. No session expiry is reported: API-JWT and API-key callers
+/// have no session to expire.
 async fn session(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -462,20 +461,6 @@ async fn session(
 // ---------------------------------------------------------------------------
 // Typed settings + storage usage (Phase 1, items 1.2–1.3, `/api/v1` only)
 // ---------------------------------------------------------------------------
-
-/// Reject the removed `keep_original` setting on a typed endpoint
-/// (Phase 1, item 1.15): the setting is no longer accepted or stored
-/// by any `/api/v1` endpoint — the original is always kept, so the
-/// toggle carried no behaviour. A 422 names the field in
-/// `error.details.detail` (the envelope's field-detail slot).
-fn reject_keep_original(body: &Value) -> AppResult<()> {
-    if body.get("keep_original").is_some() {
-        return Err(AppError::validation_failed(
-            "settings.keep_original_removed",
-        ));
-    }
-    Ok(())
-}
 
 /// Read an optional string field from a typed-settings body. A present
 /// non-string value is a 422 naming the field (`invalid_key`), never a
@@ -552,17 +537,17 @@ async fn get_me_api_v1(
 }
 
 /// `PATCH /api/v1/me` — the typed profile update: display name,
-/// locale, theme, compression preset. Session or API JWT only.
-/// `keep_original` is rejected (item 1.15); an opaque `settings`
-/// object is not accepted here — typed fields are the only transport
-/// under `/api/v1`.
+/// locale, theme, compression preset. Session or API JWT only. A
+/// `keep_original` key here is ignored (compression settings live
+/// under `PUT /settings/compression`); an opaque `settings` object is
+/// not accepted here — typed fields are the only transport under
+/// `/api/v1`.
 async fn update_me_api_v1(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
     let context = authenticate_account(&state, &headers).await?;
-    reject_keep_original(&body)?;
     let display_name = optional_string(&body, "display_name", "auth.invalid_display_name")?;
     let locale = optional_string(&body, "locale", "settings.invalid_locale")?;
     let theme = optional_string(&body, "theme", "settings.invalid_theme")?;
@@ -598,7 +583,8 @@ async fn get_settings_api_v1(
 /// or API JWT only. Invalid values are 422 with a field detail
 /// (`settings.invalid_locale`, `settings.invalid_theme`,
 /// `settings.invalid_compression_preset`, `settings.invalid_quota`);
-/// `keep_original` is rejected (item 1.15). `quota_bytes` is tri-state
+/// a `keep_original` key here is ignored (compression settings live
+/// under `PUT /settings/compression`). `quota_bytes` is tri-state
 /// (FL-57): absent leaves the override alone, `null` resets it to the
 /// deployment default, a positive integer sets it; a change when the
 /// deployment flag forbids user edits is 422
@@ -610,7 +596,6 @@ async fn patch_settings_api_v1(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
     let context = authenticate_account(&state, &headers).await?;
-    reject_keep_original(&body)?;
     let locale = optional_string(&body, "locale", "settings.invalid_locale")?;
     let theme = optional_string(&body, "theme", "settings.invalid_theme")?;
     let compression_preset = optional_string(
@@ -650,16 +635,15 @@ async fn get_compression_settings_api_v1(
 /// keep their stored value and the full resolved settings are
 /// returned. Invalid values are 422 with a field detail
 /// (`settings.invalid_jpeg_quality`, `settings.invalid_png_level`,
-/// `settings.invalid_strip_metadata`,
-/// `settings.invalid_compression_preset`); `keep_original` is rejected
-/// (item 1.15).
+/// `settings.invalid_strip_metadata`, `settings.invalid_keep_original`,
+/// `settings.invalid_compression_preset`). `keep_original` is stored
+/// again (review-fix item 11 reverses the Phase 1 removal).
 async fn put_compression_settings_api_v1(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
     let context = authenticate_account(&state, &headers).await?;
-    reject_keep_original(&body)?;
     let preset = optional_string(&body, "preset", "settings.invalid_compression_preset")?;
     let jpeg_quality = optional_u64(&body, "jpeg_quality", "settings.invalid_jpeg_quality")?
         .map(u8::try_from)
@@ -670,6 +654,7 @@ async fn put_compression_settings_api_v1(
         .transpose()
         .map_err(|_| AppError::validation_failed("settings.invalid_png_level"))?;
     let strip_metadata = optional_bool(&body, "strip_metadata", "settings.invalid_strip_metadata")?;
+    let keep_original = optional_bool(&body, "keep_original", "settings.invalid_keep_original")?;
     let settings = service(&state)
         .update_compression_settings(
             &context.user_id,
@@ -677,6 +662,7 @@ async fn put_compression_settings_api_v1(
             jpeg_quality,
             png_level,
             strip_metadata,
+            keep_original,
         )
         .await?;
     Ok(Json(json!({ "compression": settings })))

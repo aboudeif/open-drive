@@ -49,6 +49,10 @@ use crate::services::compression::{
 };
 use crate::services::extraction::{ExtractCtx, ExtractPayload, handle_extract_text};
 use crate::services::files::purge_expired_trash;
+use crate::services::files::{
+    THUMBNAIL_STATUS_FAILED, THUMBNAIL_STATUS_NONE, THUMBNAIL_STATUS_PENDING,
+    THUMBNAIL_STATUS_READY,
+};
 use crate::services::media::{
     Detection, FileCategory, ThumbnailStore, detect, extract_metadata, file_extension,
     generate_thumbnails, to_classification,
@@ -352,11 +356,15 @@ async fn handle_thumbnails(payload: Value, ctx: &JobCtx) -> AppResult<()> {
     let store = ctx.thumbnail_store();
     // Invalidate first: deleting before regenerating means a failed
     // or poster-less new version never keeps serving the old
-    // version's poster.
+    // version's poster — and the status goes back to `pending` until
+    // this job stores new ones (review-fix item 1: the status column
+    // is the signal the list/get endpoints read).
     store.delete_all(&file.id).await?;
+    set_thumbnail_status_best_effort(ctx, &file.id, THUMBNAIL_STATUS_PENDING).await;
     let original_size = u64::try_from(version.size_bytes).unwrap_or(0);
     if original_size > COMPRESSION_MAX_INPUT_BYTES {
         tracing::warn!(file_id = %file.id, "thumbnails job: input too large, skipping");
+        set_thumbnail_status_best_effort(ctx, &file.id, THUMBNAIL_STATUS_FAILED).await;
         return Ok(());
     }
     let bytes = read_blob_bytes(ctx, &payload.blob_hash, original_size).await?;
@@ -376,24 +384,49 @@ async fn handle_thumbnails(payload: Value, ctx: &JobCtx) -> AppResult<()> {
         FileCategory::Other => None,
     };
     let Some(source) = source else {
+        // No poster source for this version (no artwork, no cover
+        // art): no thumbnail will ever exist for it.
+        set_thumbnail_status_best_effort(ctx, &file.id, THUMBNAIL_STATUS_NONE).await;
         return Ok(());
     };
-    store_generated_thumbnails(&store, &file.id, source).await
+    let generated = store_generated_thumbnails(&store, &file.id, source).await?;
+    let status = if generated {
+        THUMBNAIL_STATUS_READY
+    } else {
+        // Undecodable source: `store_generated_thumbnails` logged
+        // the decode failure and returned `false`.
+        THUMBNAIL_STATUS_FAILED
+    };
+    set_thumbnail_status_best_effort(ctx, &file.id, status).await;
+    Ok(())
+}
+
+/// Set a file's thumbnail status, best-effort: the job's outcome
+/// must not fail because the file row vanished mid-job (a delete
+/// racing the job) — the delete path removes the thumbnails anyway.
+/// Only the current version's job reaches here (the superseded
+/// guard in `handle_thumbnails`).
+async fn set_thumbnail_status_best_effort(ctx: &JobCtx, file_id: &str, status: &str) {
+    if let Err(err) = super::files::set_thumbnail_status(&ctx.db, file_id, status).await {
+        tracing::warn!(error = %err, file_id = %file_id, "thumbnails job: status update failed");
+    }
 }
 
 /// Generate both thumbnail sizes from already-extracted source
-/// bytes and store them. A generation failure here is permanent,
-/// not retryable: the bytes reached the decoder only when
-/// classification called them an image (or artwork), so a decode
-/// failure (or a decompression-bomb rejection) means the file has
-/// no usable thumbnails — retrying three times cannot change that.
-/// Log it and succeed without thumbnails; only a timeout stays
-/// `Internal` (transient, worth retrying).
+/// bytes and store them. Returns `true` when thumbnails were stored
+/// and `false` when the source is undecodable (a permanent no-op —
+/// retrying cannot change that — the caller records `failed`). A
+/// generation failure here is permanent, not retryable: the bytes
+/// reached the decoder only when classification called them an image
+/// (or artwork), so a decode failure (or a decompression-bomb
+/// rejection) means the file has no usable thumbnails. Log it and
+/// succeed without thumbnails; only a timeout stays `Internal`
+/// (transient, worth retrying).
 async fn store_generated_thumbnails(
     store: &ThumbnailStore,
     file_id: &str,
     source: Vec<u8>,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let timeout = Duration::from_secs(JOB_TIMEOUT_SECS_DEFAULT);
     let thumbnails = match tokio::time::timeout(
         timeout,
@@ -404,7 +437,7 @@ async fn store_generated_thumbnails(
         Ok(Ok(thumbnails)) => thumbnails,
         Ok(Err(err)) => {
             tracing::warn!(file_id = %file_id, error = %err, "thumbnails job: source undecodable, skipping thumbnails");
-            return Ok(());
+            return Ok(false);
         }
         Err(_) => {
             tracing::error!(file_id = %file_id, "thumbnails job timed out");
@@ -414,7 +447,7 @@ async fn store_generated_thumbnails(
     for (size_px, png_bytes) in thumbnails {
         store.put(file_id, size_px, &png_bytes).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Outcome of one `prune_thumbnails` sweep (item 2.6).
@@ -453,6 +486,20 @@ pub async fn prune_orphan_thumbnails(
             .fetch_optional(db.pool())
             .await?;
         if exists.is_some() {
+            // Reconcile (review-fix item 1): a thumbnail directory
+            // on disk means thumbnails were generated — a file whose
+            // status is still `pending` (uploaded before the status
+            // column existed, or a job that stored files but crashed
+            // before recording `ready`) becomes `ready`. Best-effort:
+            // a failed update is retried on the next hourly sweep.
+            let _ = sqlx::query(
+                "UPDATE files SET thumbnail_status = ? WHERE id = ? AND thumbnail_status = ?",
+            )
+            .bind(THUMBNAIL_STATUS_READY)
+            .bind(&file_id)
+            .bind(THUMBNAIL_STATUS_PENDING)
+            .execute(db.pool())
+            .await;
             continue;
         }
         match store.delete_all(&file_id).await {

@@ -143,8 +143,17 @@ impl Category {
 /// the media service classified the bytes, otherwise the extension
 /// MIME. `detected_mime` / `extension_mime` stay on the DTO for
 /// backward compatibility; new clients read `mime_type` only.
+/// `audio/m4a` normalises to `audio/mp4` (review-fix item 7a):
+/// browsers do not recognise `audio/m4a` — `canPlayType` returns
+/// `""` for it — so serving it raw makes players report a file
+/// they can in fact play as unplayable.
 fn canonical_mime_type(detected: &Option<String>, extension: &Option<String>) -> Option<String> {
-    detected.clone().or_else(|| extension.clone())
+    let mime = detected.clone().or_else(|| extension.clone())?;
+    if mime.eq_ignore_ascii_case("audio/m4a") {
+        Some("audio/mp4".to_string())
+    } else {
+        Some(mime)
+    }
 }
 
 /// Action flags for one node. Derived from the node's kind and trash
@@ -271,6 +280,20 @@ impl Capabilities {
     }
 }
 
+/// Thumbnail generation states (review-fix item 1). The stored
+/// string is the contract with the `files.thumbnail_status` column
+/// (migration 0031) and the `FileDto.thumbnail_status` field.
+pub const THUMBNAIL_STATUS_PENDING: &str = "pending";
+pub const THUMBNAIL_STATUS_READY: &str = "ready";
+pub const THUMBNAIL_STATUS_FAILED: &str = "failed";
+pub const THUMBNAIL_STATUS_NONE: &str = "none";
+
+/// Serde default for `FileDto::thumbnail_status`: `none` (no
+/// thumbnail due) for payloads that predate the field.
+fn default_thumbnail_status() -> String {
+    THUMBNAIL_STATUS_NONE.to_string()
+}
+
 /// One file row, as returned by the API (current version number and size
 /// joined from the `versions` table; `None` while a file has no version,
 /// which only happens for a row created outside this service).
@@ -295,6 +318,11 @@ pub struct FileDto {
     pub duration_secs: Option<f64>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    /// Audio genre tag (review-fix item 7e: the Music Genres
+    /// grouping derives from this, like Albums/Artists derive from
+    /// `album` / `artist`).
+    #[serde(default)]
+    pub genre: Option<String>,
     pub title: Option<String>,
     pub track_no: Option<i64>,
     pub date_taken: Option<i64>,
@@ -339,6 +367,18 @@ pub struct FileDto {
     /// present only for images; the caller prepends the API base.
     #[serde(default)]
     pub thumbnail_url: Option<String>,
+    /// Thumbnail generation state (review-fix item 1): `pending` (a
+    /// thumbnail is due), `ready` (generated), `failed` (the source
+    /// could not be decoded — it will never appear), `none` (the type
+    /// has no thumbnail). The frontend holds an image out of the
+    /// gallery while this is `pending`.
+    #[serde(default = "default_thumbnail_status")]
+    pub thumbnail_status: String,
+    /// Content-classification label (review-fix item 2): the file's
+    /// entry in the editable per-media lists (`Photos`, `Movies`,
+    /// …). `None` for audio / other files, which have no list.
+    #[serde(default)]
+    pub classification: Option<String>,
     /// Whether the caller has favorited this file (enriched by the
     /// listing endpoints; `false` for a plain single-row fetch).
     #[serde(default)]
@@ -454,6 +494,7 @@ pub(crate) struct FileRow {
     duration_secs: Option<f64>,
     artist: Option<String>,
     album: Option<String>,
+    genre: Option<String>,
     title: Option<String>,
     track_no: Option<i64>,
     date_taken: Option<i64>,
@@ -464,6 +505,11 @@ pub(crate) struct FileRow {
     camera: Option<String>,
     codec: Option<String>,
     has_artwork: i64,
+    /// Thumbnail generation state (`pending` / `ready` / `failed` /
+    /// `none`, migration 0031).
+    thumbnail_status: String,
+    /// Content-classification label (`file_classifications`), if any.
+    classification: Option<String>,
     current_version_id: Option<String>,
     current_version: Option<i64>,
     version: i64,
@@ -515,6 +561,7 @@ impl From<FileRow> for FileDto {
             duration_secs: row.duration_secs,
             artist: row.artist,
             album: row.album,
+            genre: row.genre,
             title: row.title,
             track_no: row.track_no,
             date_taken: row.date_taken,
@@ -532,6 +579,8 @@ impl From<FileRow> for FileDto {
             checksum: row.checksum,
             checksum_algorithm,
             thumbnail_url,
+            thumbnail_status: row.thumbnail_status,
+            classification: row.classification,
             is_favorite: false,
             unread_comment_count: 0,
             capabilities: Capabilities::for_file(is_deleted),
@@ -584,9 +633,11 @@ impl From<FolderRow> for FolderDto {
 /// same shape.
 pub(crate) const FILE_COLUMNS: &str = "f.id, f.folder_id, f.owner_id, f.name, \
     f.detected_mime, f.extension_mime, f.category, f.mime_mismatch, \
-    f.width, f.height, f.duration_secs, f.artist, f.album, f.title, \
+    f.width, f.height, f.duration_secs, f.artist, f.album, f.genre, f.title, \
     f.track_no, f.date_taken, f.has_gps, f.gps_latitude, f.gps_longitude, \
-    f.orientation, f.camera, f.codec, f.has_artwork, f.current_version_id, \
+    f.orientation, f.camera, f.codec, f.has_artwork, f.thumbnail_status, \
+    (SELECT fc.classification FROM file_classifications fc WHERE fc.file_id = f.id) AS classification, \
+    f.current_version_id, \
     v.version AS current_version, f.metadata_version AS version, v.size_bytes AS size_bytes, \
     v.blob_hash AS checksum, \
     f.is_deleted, f.deleted_at, f.created_at, f.updated_at";
@@ -1539,6 +1590,17 @@ impl FolderSizeRow {
 pub struct ListChildrenParams<'a> {
     pub parent_id: Option<&'a str>,
     pub category: Option<&'a str>,
+    /// Content-classification label filter (review-fix item 2):
+    /// only files carrying this label. Folders are never returned
+    /// with this filter (like `category`).
+    pub classification: Option<&'a str>,
+    /// Audio genre filter (review-fix item 7e): exact match on the
+    /// stored lofty genre tag.
+    pub genre: Option<&'a str>,
+    /// Audio artist filter (review-fix item 7e): exact match.
+    pub artist: Option<&'a str>,
+    /// Audio album filter (review-fix item 7e): exact match.
+    pub album: Option<&'a str>,
     pub trash: bool,
     pub page_size: u32,
     pub sort: NodeSortKey,
@@ -1558,6 +1620,10 @@ struct ChildrenFetch<'a> {
     order: SortOrder,
     cursor: Option<&'a SortedCursor>,
     fetch: i64,
+    classification: Option<&'a str>,
+    genre: Option<&'a str>,
+    artist: Option<&'a str>,
+    album: Option<&'a str>,
 }
 
 /// Fetch one page of subfolders for [`list_children`], ordered by a
@@ -1715,6 +1781,10 @@ struct FileScopeFetch<'a> {
     cursor: Option<&'a SortedCursor>,
     fetch: i64,
     category: Option<Category>,
+    classification: Option<&'a str>,
+    genre: Option<&'a str>,
+    artist: Option<&'a str>,
+    album: Option<&'a str>,
     owner_filter: OwnerFilter<'a>,
 }
 
@@ -1788,6 +1858,29 @@ async fn fetch_files_in_scope(
         builder.push(" AND f.category = ");
         builder.push_bind(category.as_str());
     }
+    if let Some(classification) = query.classification {
+        // A label that matches nothing returns an empty page (a
+        // filter, not an error — the frontend only sends labels from
+        // `GET /classifications`).
+        builder.push(
+            " AND EXISTS (SELECT 1 FROM file_classifications fc \
+             WHERE fc.file_id = f.id AND fc.classification = ",
+        );
+        builder.push_bind(classification);
+        builder.push(")");
+    }
+    if let Some(genre) = query.genre {
+        builder.push(" AND f.genre = ");
+        builder.push_bind(genre);
+    }
+    if let Some(artist) = query.artist {
+        builder.push(" AND f.artist = ");
+        builder.push_bind(artist);
+    }
+    if let Some(album) = query.album {
+        builder.push(" AND f.album = ");
+        builder.push_bind(album);
+    }
     if let Some(cursor) = query.cursor {
         let key = cursor_sort_key(sort, cursor)?;
         push_keyset_predicate(&mut builder, column, "f.id", order, &key, &cursor.id);
@@ -1822,6 +1915,10 @@ async fn fetch_files(
             cursor: fetch.cursor,
             fetch: fetch.fetch,
             category,
+            classification: fetch.classification,
+            genre: fetch.genre,
+            artist: fetch.artist,
+            album: fetch.album,
             owner_filter: OwnerFilter::One(fetch.owner_id),
         },
     )
@@ -1838,6 +1935,10 @@ pub async fn list_all_files(
     let ListChildrenParams {
         parent_id: _,
         category,
+        classification,
+        genre,
+        artist,
+        album,
         trash,
         page_size,
         sort,
@@ -1879,6 +1980,10 @@ pub async fn list_all_files(
             cursor: cursor.as_ref(),
             fetch: fetch_limit,
             category,
+            classification,
+            genre,
+            artist,
+            album,
             owner_filter,
         },
     )
@@ -1936,6 +2041,10 @@ pub async fn list_children(
     let ListChildrenParams {
         parent_id,
         category,
+        classification,
+        genre,
+        artist,
+        album,
         trash,
         page_size,
         sort,
@@ -1966,13 +2075,18 @@ pub async fn list_children(
         order,
         cursor: cursor.as_ref(),
         fetch: i64::from(page_size) + PAGE_OVERFETCH_ROWS,
+        classification,
+        genre,
+        artist,
+        album,
     };
     // A category filter is a file-type view (Music/Images/Videos):
     // folders have no category, so they are never listed there. The
     // folder query is skipped entirely instead of filtering its rows
     // afterwards, so no client can ever receive a folder from a
-    // filtered listing.
-    let folder_rows: Vec<(FolderDto, i64)> = if category.is_some() {
+    // filtered listing. A classification filter is the same kind of
+    // file-only view (folders carry no classification).
+    let folder_rows: Vec<(FolderDto, i64)> = if category.is_some() || classification.is_some() {
         Vec::new()
     } else if sort == NodeSortKey::Size {
         fetch_folders_by_size(db, actor, &fetch).await?
@@ -3721,6 +3835,8 @@ pub struct Classification {
     pub duration_secs: Option<f64>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    /// Audio genre tag (review-fix item 7e).
+    pub genre: Option<String>,
     pub title: Option<String>,
     pub track_no: Option<i64>,
     pub date_taken: Option<i64>,
@@ -3742,18 +3858,35 @@ pub struct Classification {
 
 /// Store Stream 4's classification for a file (cross-stream contract).
 /// `NotFound` when the file does not exist or belongs to someone else.
+///
+/// The thumbnail status moves with the classification (review-fix
+/// item 1): a file that needs no thumbnail goes to `none`; a file
+/// that needs one moves `none` -> `pending` (a `pending` / `ready` /
+/// `failed` status is left alone — only the thumbnails job writes
+/// `ready` / `failed`). The default content-classification row is
+/// ensured afterwards (review-fix item 2): a new image/video file
+/// gets its default label.
 pub async fn apply_classification(
     db: &Db,
     actor: &Actor,
     file_id: &str,
     classification: &Classification,
 ) -> AppResult<()> {
+    // Whether this category carries a thumbnail: images always, audio
+    // / video only with embedded artwork (the `thumbnail_url` rule).
+    let needs_thumbnail = classification.category == Category::Image
+        || ((classification.category == Category::Audio
+            || classification.category == Category::Video)
+            && classification.has_artwork);
     let changed = sqlx::query(
         "UPDATE files SET detected_mime = ?, extension_mime = ?, category = ?, \
          mime_mismatch = ?, width = ?, height = ?, duration_secs = ?, artist = ?, \
-         album = ?, title = ?, track_no = ?, date_taken = ?, has_gps = ?, \
+         album = ?, genre = ?, title = ?, track_no = ?, date_taken = ?, has_gps = ?, \
          gps_latitude = ?, gps_longitude = ?, orientation = ?, camera = ?, \
-         codec = ?, has_artwork = ?, updated_at = ? \
+         codec = ?, has_artwork = ?, \
+         thumbnail_status = CASE WHEN ? = 0 THEN ? WHEN thumbnail_status = ? THEN ? \
+             ELSE thumbnail_status END, \
+         updated_at = ? \
          WHERE id = ? AND owner_id = ?",
     )
     .bind(&classification.detected_mime)
@@ -3765,6 +3898,7 @@ pub async fn apply_classification(
     .bind(classification.duration_secs)
     .bind(&classification.artist)
     .bind(&classification.album)
+    .bind(&classification.genre)
     .bind(&classification.title)
     .bind(classification.track_no)
     .bind(classification.date_taken)
@@ -3775,12 +3909,36 @@ pub async fn apply_classification(
     .bind(&classification.camera)
     .bind(&classification.codec)
     .bind(i64::from(classification.has_artwork))
+    .bind(i64::from(needs_thumbnail))
+    .bind(THUMBNAIL_STATUS_NONE)
+    .bind(THUMBNAIL_STATUS_NONE)
+    .bind(THUMBNAIL_STATUS_PENDING)
     .bind(now_epoch_ms())
     .bind(file_id)
     .bind(&actor.user_id)
     .execute(db.pool())
     .await?
     .rows_affected();
+    if changed == 0 {
+        return Err(AppError::NotFound);
+    }
+    super::classifications::ensure_default_classification(db, file_id, classification.category)
+        .await?;
+    Ok(())
+}
+
+/// Set a file's thumbnail status (review-fix item 1). The thumbnails
+/// job is the only caller: `pending` when it starts work on the
+/// current version, `ready` once the thumbnails are stored, `failed`
+/// when the source cannot be decoded, `none` when the version has no
+/// poster source. `NotFound` when the file does not exist.
+pub(crate) async fn set_thumbnail_status(db: &Db, file_id: &str, status: &str) -> AppResult<()> {
+    let changed = sqlx::query("UPDATE files SET thumbnail_status = ? WHERE id = ?")
+        .bind(status)
+        .bind(file_id)
+        .execute(db.pool())
+        .await?
+        .rows_affected();
     if changed == 0 {
         return Err(AppError::NotFound);
     }
@@ -5244,6 +5402,10 @@ mod tests {
             ListChildrenParams {
                 parent_id: Some(&folder.id),
                 category: None,
+                classification: None,
+                genre: None,
+                artist: None,
+                album: None,
                 trash: false,
                 page_size: 10,
                 sort: NodeSortKey::CreatedAt,

@@ -28,12 +28,31 @@
 //! and replies stay visible underneath.
 //!
 //! Read markers (FR-M5): `comment_read_state` holds one marker per
-//! (file, user). Listing comments returns the caller's unread count and
-//! then advances their marker to the newest comment returned.
+//! (file, user) — the storage the mark-read endpoint writes, so no
+//! second marker table exists. Listing comments returns the caller's
+//! unread count and the marker as it stood *before* this read
+//! (`last_read_comment_id` in the page, null when never marked), plus
+//! per-comment `is_unread` (true when the comment is newer than that
+//! marker); the list then advances the marker to the newest comment
+//! seen. Both advances are forward only (see
+//! [`advance_read_marker`]): listing an older page, or marking an
+//! older comment read, never moves the marker backwards. "Newer"
+//! means greater by the comments' (created_at, id) ordering — the
+//! same ordering the list's keyset pagination uses.
+//!
+//! Author labels (audit 4c): the list query resolves authors in one
+//! batched `users` lookup per page, so each `CommentView` carries
+//! `author_name` — display name, else email, else null — and
+//! `author_avatar_url` (`/api/v1/users/{id}/avatar` when the author
+//! has an avatar set, else null). The per-user avatar route exists
+//! because `/api/v1/account/avatar` serves the caller only and
+//! cannot label another user's comments.
 //!
 //! `comments.anchor` is opaque JSON, NULL in the MVP meaning a
 //! file-level comment (FR-M7). Reactions, attachments, rich text,
 //! per-thread read state and edit history are NOT in the MVP (FR-M8).
+
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -57,6 +76,17 @@ pub struct CommentView {
     pub file_id: String,
     pub parent_comment_id: Option<String>,
     pub author_id: String,
+    /// Resolved author label: display name, else email, else null
+    /// (audit 4c — the row used to fall back to the raw author id).
+    pub author_name: Option<String>,
+    /// Avatar URL path for the author (`/api/v1/users/{id}/avatar`),
+    /// null when the author has no avatar set.
+    pub author_avatar_url: Option<String>,
+    /// True when this comment is newer than the caller's read marker
+    /// for the file (FR-M5 ordering: (created_at, id)). A comment the
+    /// caller just wrote is newer than their marker, so it reads as
+    /// unread until the next listing advances the marker.
+    pub is_unread: bool,
     pub body: Option<String>,
     pub anchor: Option<Value>,
     /// Set on the top-level row only, and only via the resolve/reopen
@@ -78,12 +108,16 @@ pub struct CommentThread {
 }
 
 /// Comment listing response: threads (newest top-level first), the
-/// caller's unread count *before* this read advanced their marker, and
-/// the cursor for the next page.
+/// caller's unread count *before* this read advanced their marker,
+/// the marker as it stood before this read (`None` when the caller
+/// never marked this file read — the frontend uses it, with the
+/// per-comment `is_unread`, to decide which comments show the Unread
+/// badge), and the cursor for the next page.
 #[derive(Debug, Clone, Serialize)]
 pub struct CommentsPage {
     pub threads: Vec<CommentThread>,
     pub unread_count: i64,
+    pub last_read_comment_id: Option<String>,
     pub next_page_token: Option<String>,
 }
 
@@ -104,8 +138,163 @@ struct CommentRow {
     updated_at: i64,
 }
 
+/// One author's display data, resolved for a comment view (audit
+/// 4c). `display_name` and `email` are both NOT NULL in `users`, so
+/// the null arm of the fallback chain only arises for a missing user
+/// row — which the author lookup already excludes — but the chain is
+/// kept total so the view never falls back to a raw id.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct AuthorRow {
+    id: String,
+    display_name: String,
+    email: String,
+    avatar_blob_hash: Option<String>,
+}
+
+impl AuthorRow {
+    /// Display name for the comment row: the display name when set,
+    /// else the email address, else null.
+    fn author_name(&self) -> Option<String> {
+        resolve_author_name(&self.display_name, &self.email)
+    }
+
+    /// Avatar URL path for this author (`GET /api/v1/users/{id}/avatar`,
+    /// routes::account), null when the author has no avatar set.
+    fn avatar_url(&self) -> Option<String> {
+        self.avatar_blob_hash
+            .as_ref()
+            .map(|_| format!("/api/v1/users/{}/avatar", self.id))
+    }
+}
+
+/// Pure fallback chain for the author label: display name, else
+/// email, else null. Blank values count as unset, so an empty display
+/// name falls through to the email instead of rendering blank.
+fn resolve_author_name(display_name: &str, email: &str) -> Option<String> {
+    let display_name = display_name.trim();
+    if !display_name.is_empty() {
+        return Some(display_name.to_string());
+    }
+    let email = email.trim();
+    if !email.is_empty() {
+        return Some(email.to_string());
+    }
+    None
+}
+
+/// Load the display data for `author_ids` in one query. Unknown ids
+/// are simply absent from the map (their comments render with a null
+/// author label rather than failing the whole listing).
+async fn load_authors(db: &Db, author_ids: &[String]) -> AppResult<HashMap<String, AuthorRow>> {
+    let mut authors = HashMap::new();
+    if author_ids.is_empty() {
+        return Ok(authors);
+    }
+    let mut query = sqlx::QueryBuilder::new(
+        "SELECT id, display_name, email, avatar_blob_hash FROM users WHERE id IN (",
+    );
+    let mut separated = query.separated(", ");
+    for id in author_ids {
+        separated.push_bind(id);
+    }
+    separated.push_unseparated(")");
+    let rows: Vec<AuthorRow> = query.build_query_as().fetch_all(db.pool()).await?;
+    for row in rows {
+        authors.insert(row.id.clone(), row);
+    }
+    Ok(authors)
+}
+
+/// The caller's current read marker for a file, if any:
+/// `(last_read_comment_at, last_read_comment_id)`.
+async fn read_marker(
+    db: &Db,
+    file_id: &str,
+    user_id: &str,
+) -> AppResult<Option<(Option<i64>, Option<String>)>> {
+    let marker: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT last_read_comment_at, last_read_comment_id FROM comment_read_state \
+         WHERE file_id = ? AND user_id = ?",
+    )
+    .bind(file_id)
+    .bind(user_id)
+    .fetch_optional(db.pool())
+    .await?;
+    Ok(marker)
+}
+
+/// A comment is newer than the caller's read marker when its
+/// (created_at, id) ordering key is greater than the marker's — the
+/// same ordering the list's keyset pagination uses. No marker (or a
+/// marker row with no position) means nothing has been read, so every
+/// comment is unread.
+fn is_newer_than_marker(
+    created_at: i64,
+    id: &str,
+    marker: &Option<(Option<i64>, Option<String>)>,
+) -> bool {
+    match marker {
+        Some((Some(marker_at), Some(marker_id))) => {
+            (created_at, id) > (*marker_at, marker_id.as_str())
+        }
+        _ => true,
+    }
+}
+
+/// Advance the caller's read marker to `comment_id` — forward only
+/// (FR-M5): the marker moves only when the candidate comment is newer
+/// than the stored one by the comments' (created_at, id) ordering, so
+/// listing an older page, or marking an older comment read, never
+/// moves it backwards. The check lives in the upsert's `WHERE`, so
+/// the read-then-write cannot race: two concurrent advances keep the
+/// newer one. The caller must have verified the comment belongs to
+/// the file before calling.
+async fn advance_read_marker(
+    db: &Db,
+    file_id: &str,
+    user_id: &str,
+    created_at: i64,
+    comment_id: &str,
+) -> AppResult<()> {
+    sqlx::query(
+        "INSERT INTO comment_read_state (file_id, user_id, last_read_comment_at, last_read_comment_id) \
+         VALUES (?, ?, ?, ?) \
+         ON CONFLICT(file_id, user_id) DO UPDATE SET \
+         last_read_comment_at = excluded.last_read_comment_at, \
+         last_read_comment_id = excluded.last_read_comment_id \
+         WHERE comment_read_state.last_read_comment_at IS NULL \
+         OR excluded.last_read_comment_at > comment_read_state.last_read_comment_at \
+         OR (excluded.last_read_comment_at = comment_read_state.last_read_comment_at \
+         AND excluded.last_read_comment_id > comment_read_state.last_read_comment_id)",
+    )
+    .bind(file_id)
+    .bind(user_id)
+    .bind(created_at)
+    .bind(comment_id)
+    .execute(db.pool())
+    .await?;
+    Ok(())
+}
+
+/// Load one row as a [`CommentView`] for `actor`: resolves the author
+/// (display name, else email, else null; avatar URL when the author
+/// has one set) and computes `is_unread` against the caller's current
+/// read marker for the file.
+async fn view_for_row(
+    db: &Db,
+    actor: &Actor,
+    file_id: &str,
+    row: CommentRow,
+) -> AppResult<CommentView> {
+    let marker = read_marker(db, file_id, &actor.user_id).await?;
+    let is_unread = is_newer_than_marker(row.created_at, &row.id, &marker);
+    let authors = load_authors(db, std::slice::from_ref(&row.author_id)).await?;
+    let author = authors.get(&row.author_id);
+    Ok(row.into_view(author, is_unread))
+}
+
 impl CommentRow {
-    fn into_view(self) -> CommentView {
+    fn into_view(self, author: Option<&AuthorRow>, is_unread: bool) -> CommentView {
         let deleted = self.deleted_at.is_some();
         let anchor = self
             .anchor
@@ -116,6 +305,9 @@ impl CommentRow {
             file_id: self.file_id,
             parent_comment_id: self.parent_comment_id,
             author_id: self.author_id,
+            author_name: author.and_then(AuthorRow::author_name),
+            author_avatar_url: author.and_then(AuthorRow::avatar_url),
+            is_unread,
             body: if deleted { None } else { Some(self.body) },
             anchor,
             resolved: self.resolved != 0,
@@ -429,7 +621,7 @@ pub async fn create_comment(
     let row = find_comment_row(db, &comment_id)
         .await?
         .ok_or(AppError::Internal)?;
-    Ok(row.into_view())
+    view_for_row(db, actor, file_id, row).await
 }
 
 /// Reply to a top-level comment, or resolve/reopen its thread (FR-M1,
@@ -511,7 +703,7 @@ pub async fn create_reply(
         let row = find_comment_row(db, parent_comment_id)
             .await?
             .ok_or(AppError::Internal)?;
-        return Ok(row.into_view());
+        return view_for_row(db, actor, file_id, row).await;
     }
 
     let Some(body) = &req.body else {
@@ -570,7 +762,7 @@ pub async fn create_reply(
     let row = find_comment_row(db, &comment_id)
         .await?
         .ok_or(AppError::Internal)?;
-    Ok(row.into_view())
+    view_for_row(db, actor, file_id, row).await
 }
 
 /// Edit a comment (FR-M4): author-only, sets `edited_at`. A deleted
@@ -624,7 +816,7 @@ pub async fn edit_comment(
     let row = find_comment_row(db, comment_id)
         .await?
         .ok_or(AppError::Internal)?;
-    Ok(row.into_view())
+    view_for_row(db, actor, file_id, row).await
 }
 
 /// Soft-delete a comment (FR-M4): author-only, except the file owner
@@ -656,7 +848,7 @@ pub async fn delete_comment(
         let row = find_comment_row(db, comment_id)
             .await?
             .ok_or(AppError::Internal)?;
-        return Ok(row.into_view());
+        return view_for_row(db, actor, file_id, row).await;
     }
     let now_ms = now_epoch_ms();
     let (file_name, file_path) = file_snapshot(db, file_id).await?;
@@ -685,14 +877,15 @@ pub async fn delete_comment(
     let row = find_comment_row(db, comment_id)
         .await?
         .ok_or(AppError::Internal)?;
-    Ok(row.into_view())
+    view_for_row(db, actor, file_id, row).await
 }
 
 /// Advance the caller's read marker explicitly (FR-M5): the frontend
 /// calls this after rendering a page, with the newest comment it
 /// showed. Requires file access; the comment must belong to the file.
-/// The marker is the same upsert `list_comments` performs after a
-/// listing.
+/// The marker moves forward only (see [`advance_read_marker`]) —
+/// marking an older comment read is a 200 that leaves the marker
+/// unchanged — and 404s when the file or the comment does not exist.
 pub async fn mark_comments_read(
     db: &Db,
     actor: &Actor,
@@ -709,20 +902,14 @@ pub async fn mark_comments_read(
     let Some(created_at) = created_at else {
         return Err(AppError::NotFound);
     };
-    sqlx::query(
-        "INSERT INTO comment_read_state (file_id, user_id, last_read_comment_at, last_read_comment_id) \
-         VALUES (?, ?, ?, ?) \
-         ON CONFLICT(file_id, user_id) DO UPDATE SET \
-         last_read_comment_at = excluded.last_read_comment_at, \
-         last_read_comment_id = excluded.last_read_comment_id",
+    advance_read_marker(
+        db,
+        file_id,
+        &actor.user_id,
+        created_at,
+        last_read_comment_id,
     )
-    .bind(file_id)
-    .bind(&actor.user_id)
-    .bind(created_at)
-    .bind(last_read_comment_id)
-    .execute(db.pool())
-    .await?;
-    Ok(())
+    .await
 }
 
 /// List a file's comment threads (FR-M1, FR-M5): top-level comments
@@ -730,8 +917,12 @@ pub async fn mark_comments_read(
 /// Deleted top-level comments are returned as tombstones unless
 /// `include_deleted` is false, in which case they are omitted — but
 /// their replies are still returned under the tombstone when included.
-/// Returns the caller's unread count (before this read) and advances
-/// their read marker to the newest comment seen.
+/// Returns the caller's unread count and read marker (both as they
+/// stood *before* this read), resolves every comment's author in one
+/// batched lookup, marks each comment `is_unread` against that
+/// pre-read marker, and then advances the marker to the newest
+/// comment seen — forward only, so listing an older page never moves
+/// it backwards.
 pub async fn list_comments(
     db: &Db,
     actor: &Actor,
@@ -745,14 +936,11 @@ pub async fn list_comments(
     let cursor = params.cursor()?;
 
     // Unread count first: everything newer than the caller's marker.
-    let marker: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
-        "SELECT last_read_comment_at, last_read_comment_id FROM comment_read_state \
-         WHERE file_id = ? AND user_id = ?",
-    )
-    .bind(file_id)
-    .bind(&actor.user_id)
-    .fetch_optional(db.pool())
-    .await?;
+    // The marker is captured here — before this listing advances it —
+    // so the page can return it and the `is_unread` flags below are
+    // computed against the same pre-read position.
+    let marker = read_marker(db, file_id, &actor.user_id).await?;
+    let last_read_comment_id = marker.as_ref().and_then(|(_, id)| id.clone());
     let unread_count: i64 = match &marker {
         Some((Some(last_at), _)) => {
             sqlx::query_scalar("SELECT COUNT(*) FROM comments WHERE file_id = ? AND created_at > ?")
@@ -815,7 +1003,10 @@ pub async fn list_comments(
         None
     };
 
-    let mut threads: Vec<CommentThread> = Vec::new();
+    // Fetch the replies for every top-level row first, so the author
+    // lookup below runs once for the whole page instead of once per
+    // thread.
+    let mut fetched: Vec<(CommentRow, Vec<CommentRow>)> = Vec::new();
     let mut newest_seen: Option<(i64, String)> = None;
     for top in &top_rows {
         let replies: Vec<CommentRow> = sqlx::query_as(
@@ -834,32 +1025,51 @@ pub async fn list_comments(
         if newest_seen.as_ref().is_none_or(|seen| candidate > *seen) {
             newest_seen = Some(candidate);
         }
-        threads.push(CommentThread {
-            comment: top.clone().into_view(),
-            replies: replies.into_iter().map(CommentRow::into_view).collect(),
-        });
+        fetched.push((top.clone(), replies));
     }
 
-    // Advance the caller's read marker to the newest comment seen.
+    // One batched author lookup for the whole page (audit 4c).
+    let mut author_ids: Vec<String> = Vec::new();
+    for (top, replies) in &fetched {
+        if !author_ids.contains(&top.author_id) {
+            author_ids.push(top.author_id.clone());
+        }
+        for reply in replies {
+            if !author_ids.contains(&reply.author_id) {
+                author_ids.push(reply.author_id.clone());
+            }
+        }
+    }
+    let authors = load_authors(db, &author_ids).await?;
+
+    let mut threads: Vec<CommentThread> = Vec::new();
+    for (top, replies) in fetched {
+        let comment = {
+            let is_unread = is_newer_than_marker(top.created_at, &top.id, &marker);
+            let author = authors.get(&top.author_id);
+            top.into_view(author, is_unread)
+        };
+        let replies = replies
+            .into_iter()
+            .map(|reply| {
+                let is_unread = is_newer_than_marker(reply.created_at, &reply.id, &marker);
+                let author = authors.get(&reply.author_id);
+                reply.into_view(author, is_unread)
+            })
+            .collect();
+        threads.push(CommentThread { comment, replies });
+    }
+
+    // Advance the caller's read marker to the newest comment seen —
+    // forward only (see `advance_read_marker`).
     if let Some((last_at, last_id)) = newest_seen {
-        sqlx::query(
-            "INSERT INTO comment_read_state (file_id, user_id, last_read_comment_at, last_read_comment_id) \
-             VALUES (?, ?, ?, ?) \
-             ON CONFLICT(file_id, user_id) DO UPDATE SET \
-             last_read_comment_at = excluded.last_read_comment_at, \
-             last_read_comment_id = excluded.last_read_comment_id",
-        )
-        .bind(file_id)
-        .bind(&actor.user_id)
-        .bind(last_at)
-        .bind(last_id)
-        .execute(db.pool())
-        .await?;
+        advance_read_marker(db, file_id, &actor.user_id, last_at, &last_id).await?;
     }
 
     Ok(CommentsPage {
         threads,
         unread_count,
+        last_read_comment_id,
         next_page_token,
     })
 }
@@ -894,5 +1104,38 @@ mod tests {
         assert!(validate_body(&overlong).is_err());
         let exact = "x".repeat(COMMENT_MAX_CHARS);
         assert!(validate_body(&exact).is_ok());
+    }
+
+    #[test]
+    fn author_name_falls_back_from_display_name_to_email_to_null() {
+        assert_eq!(
+            resolve_author_name("Mona", "mona@example.com"),
+            Some("Mona".to_string())
+        );
+        // A blank display name falls through to the email instead of
+        // rendering blank.
+        assert_eq!(
+            resolve_author_name("   ", "mona@example.com"),
+            Some("mona@example.com".to_string())
+        );
+        assert_eq!(resolve_author_name("", ""), None);
+        assert_eq!(resolve_author_name("  ", "  "), None);
+    }
+
+    #[test]
+    fn newer_than_marker_uses_created_at_then_id_ordering() {
+        let marker = Some((Some(1_000), Some("c1".to_string())));
+        // Later timestamp is newer regardless of id.
+        assert!(is_newer_than_marker(1_001, "a", &marker));
+        assert!(!is_newer_than_marker(999, "z", &marker));
+        // Same timestamp: the id breaks the tie, like the list's
+        // keyset ordering.
+        assert!(is_newer_than_marker(1_000, "c2", &marker));
+        assert!(!is_newer_than_marker(1_000, "c1", &marker));
+        assert!(!is_newer_than_marker(1_000, "b", &marker));
+        // No marker (or a marker with no position): nothing read, so
+        // every comment is unread.
+        assert!(is_newer_than_marker(1_000, "c1", &None));
+        assert!(is_newer_than_marker(1_000, "c1", &Some((None, None))));
     }
 }

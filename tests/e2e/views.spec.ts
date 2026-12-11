@@ -5,10 +5,14 @@
 //   /files shows all, as a grid of tiles with hover-reveal actions.
 // - Lightbox: Enter opens, arrows move, Home/End jump, Escape closes
 //   and focus returns to the originating thumbnail.
-// - Music: a playable WAV seeks; an unplayable .mid shows a download
-//   button instead of a broken player.
-// - Video: an unplayable .mp4 shows a download button instead of a
-//   broken player (FR-D5 pattern).
+// - Music: a playable WAV seeks in the panel player; an unplayable
+//   .mid shows no row-level download fallback — the "cannot play"
+//   notice appears in the panel only when playback genuinely fails
+//   (review-fix round item 7: the old `canPlayType` probe is gone).
+// - Video: the panel uses the custom player (yellow seek, CC /
+//   settings / fullscreen) instead of native controls, and an
+//   unplayable .avi shows the fallback box only on a real <video>
+//   error — never from a `canPlayType` probe (item 5).
 import { expect, test } from '@playwright/test';
 import { loginAsNewUser } from './helpers/auth';
 import { silenceWav, tinyMidi, tinyMp4, tinyPng, uploadViaApi } from './helpers/api';
@@ -93,7 +97,9 @@ test('lightbox keyboard behaviour and focus restore', async ({ page }) => {
   ).resolves.toBe('gallery-thumb');
 });
 
-test('music seeks; unplayable format shows a download button', async ({ page }) => {
+test('music seeks in the panel player; unplayable format shows the notice only on real failure', async ({
+  page,
+}) => {
   await loginAsNewUser(page);
   await uploadViaApi(page.request, 'seek-song.wav', silenceWav(10), 'audio/wav');
   await uploadViaApi(page.request, 'unplayable.mid', tinyMidi(), 'audio/midi');
@@ -101,7 +107,9 @@ test('music seeks; unplayable format shows a download button', async ({ page }) 
 
   const song = page.getByTestId('track-row').filter({ hasText: 'seek-song.wav' });
   await song.getByTestId('track-play').click();
-  const audio = page.getByTestId('persistent-audio-element');
+  // The panel player owns the <audio> now (item 7b: no bottom
+  // mini-player any more).
+  const audio = page.getByTestId('music-panel-audio');
   await expect(audio).toBeVisible();
   await expect
     .poll(
@@ -115,21 +123,29 @@ test('music seeks; unplayable format shows a download button', async ({ page }) 
     return element.currentTime;
   });
   expect(seeked).toBeCloseTo(5, 0);
+  // While the file IS playing there is no "cannot play" box.
+  await expect(page.locator('.music-fallback-notice')).toHaveCount(0);
 
+  // The unplayable row carries no download fallback of its own.
   const midi = page.getByTestId('track-row').filter({ hasText: 'unplayable.mid' });
   await expect(midi).toBeVisible();
-  await expect(midi.getByTestId('music-download-fallback')).toBeVisible();
-  await expect(midi.getByTestId('persistent-audio-element')).toHaveCount(0);
+  await expect(midi.getByTestId('music-download-fallback')).toHaveCount(0);
+  // Opening it attempts real playback, which genuinely fails — only
+  // then does the notice appear, in the panel.
+  await midi.getByTestId('track-play').click();
+  await expect(page.locator('.music-fallback-notice')).toBeVisible();
+  await expect(page.locator('.music-fallback-notice')).toContainText(
+    'This browser cannot play this format.',
+  );
 });
 
-test('video view: unplayable format shows a download button', async ({ page }) => {
+test('video view: custom player controls; unplayable format falls back only on a real error', async ({
+  page,
+}) => {
   await loginAsNewUser(page);
-  // AVI: Chromium's `canPlayType('video/x-msvideo')` is empty, so the
-  // row must show the download fallback. The bytes are deliberately
-  // not a real video — `infer` finds no magic, so the server classifies
-  // from the extension (`video/x-msvideo` -> Video) and the frontend
-  // probes that MIME. (An `.mp4` would NOT work here: `video/mp4`
-  // probes as playable in Chromium even for minimal bytes.)
+  // AVI: Chromium cannot play it, so opening the video must end in
+  // the fallback box — but only after a real <video> error, never
+  // from a probe. The bytes are deliberately not a real video.
   await uploadViaApi(
     page.request,
     'unplayable.avi',
@@ -137,14 +153,63 @@ test('video view: unplayable format shows a download button', async ({ page }) =
     'video/x-msvideo',
   );
   await page.goto('/videos');
-  // Videos defaults to the grid (redesign); the row download fallback
-  // (FR-D5) lives in the list view.
+  // Videos defaults to the grid (redesign); the rows live in the
+  // list view.
   await page.getByRole('button', { name: 'List view' }).click();
 
   const clip = page.getByTestId('video-row').filter({ hasText: 'unplayable.avi' });
   await expect(clip).toBeVisible();
-  await expect(clip.getByTestId('video-download-fallback')).toBeVisible();
-  await expect(clip.getByTestId('video-element')).toHaveCount(0);
+  // No row-level download fallback any more (item 7c pattern).
+  await expect(clip.getByTestId('video-download-fallback')).toHaveCount(0);
+
+  await clip.getByTestId('video-play').click();
+  await expect(page.getByTestId('video-player')).toBeVisible();
+  // The custom player renders first; the real load error then swaps
+  // it for the fallback box with retry + download.
+  await expect(page.locator('.video-fallback-box')).toBeVisible();
+  await expect(page.locator('.video-fallback-box')).toContainText('Unable to load video stream.');
+  await expect(page.locator('.video-fallback-box')).toContainText('Download the file instead');
+});
+
+test('video panel renders the custom player without native controls', async ({
+  page,
+}) => {
+  await loginAsNewUser(page);
+  // NOTE: tinyMp4() is an ftyp box only — no decodable frames, so
+  // Chromium cannot play it. The test therefore holds the media
+  // bytes back with a delayed route: the custom player stays on
+  // screen long enough to assert its controls, and releasing the
+  // bytes then proves the real-error fallback.
+  await uploadViaApi(page.request, 'custom-player.mp4', tinyMp4(), 'video/mp4');
+  await page.goto('/videos');
+  await page.getByRole('button', { name: 'List view' }).click();
+  await page.route('**/api/v1/files/*/content*', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    await route.continue();
+  });
+
+  const clip = page.getByTestId('video-row').filter({ hasText: 'custom-player.mp4' });
+  await clip.getByTestId('video-play').click();
+  const player = page.getByTestId('custom-video-player');
+  await expect(player).toBeVisible();
+  // Custom bar: play, yellow seek, CC, settings, fullscreen.
+  await expect(page.getByTestId('custom-player-play')).toBeVisible();
+  await expect(page.getByTestId('custom-player-seek')).toBeVisible();
+  await expect(page.getByTestId('custom-player-settings')).toBeVisible();
+  await expect(page.getByTestId('custom-player-fullscreen')).toBeVisible();
+  // The <video> itself carries no native controls attribute.
+  const video = page.getByTestId('video-element');
+  await expect(video).toBeVisible();
+  await expect(
+    video.evaluate((element: HTMLVideoElement) => element.getAttribute('controls')),
+  ).resolves.toBeNull();
+  // No fallback while the bytes are still held back.
+  await expect(page.locator('.video-fallback-box')).toHaveCount(0);
+
+  // Release the bytes: the undecodable file errors for real and the
+  // fallback box appears.
+  await page.unroute('**/api/v1/files/*/content*');
+  await expect(page.locator('.video-fallback-box')).toBeVisible({ timeout: 10_000 });
 });
 
 test('activity timeline groups by day and filters by category', async ({ page }) => {

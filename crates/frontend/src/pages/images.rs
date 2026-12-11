@@ -12,36 +12,29 @@ use leptos_router::hooks::use_location;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
-use crate::api::{ApiError, FileItem, add_favorite, list_files_all, remove_favorite};
+use crate::api::{
+    ApiError, ClassificationLists, FileItem, add_favorite, get_classifications, list_files_all,
+    remove_favorite, sleep_ms,
+};
 use crate::click_outside::use_click_outside;
 use crate::components::dialogs::{
     MediaSelectionBar, NodeDialogs, NodeInspectorTabs, NodeModalState,
 };
-use crate::components::file_browser::NodeContextMenu;
+use crate::components::file_browser::{NodeContextMenu, classification_default};
 use crate::components::file_name::FileName;
 use crate::components::icons::Icon;
 use crate::components::lightbox::Lightbox;
 use crate::components::nav::use_storage_refresh;
+use crate::components::select_all::SelectAllCheckbox;
+use crate::components::sort_pill::SortPill;
 use crate::components::upload_zone::{enqueue_files_to_store, use_uploads};
-use crate::constants::{THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX};
+use crate::constants::{
+    THUMBNAIL_GRID_PX, THUMBNAIL_LIGHTBOX_PX, THUMBNAIL_POLL_INTERVAL_MS,
+    THUMBNAIL_POLL_MAX_ATTEMPTS,
+};
 use crate::dom::{flash_element_by_id, focus_element_by_id, select_param};
 use crate::format::{format_short_date_ms, format_size};
 use crate::i18n::tr;
-
-fn image_format_bucket(item: &FileItem) -> &'static str {
-    let mime = item.mime().to_ascii_lowercase();
-    if mime.contains("jpeg") || mime.contains("jpg") {
-        "jpeg"
-    } else if mime.contains("png") {
-        "png"
-    } else if mime.contains("webp") {
-        "webp"
-    } else if mime.contains("gif") {
-        "gif"
-    } else {
-        "other"
-    }
-}
 
 #[component]
 pub fn ImagesPage() -> AnyView {
@@ -57,11 +50,21 @@ pub fn ImagesPage() -> AnyView {
 
     let filter: RwSignal<String> = RwSignal::new("all".to_string());
     let sort: RwSignal<String> = RwSignal::new("modified".to_string());
+    let sort_asc: RwSignal<bool> = RwSignal::new(false);
     let view_list: RwSignal<bool> = RwSignal::new(false);
     let selected_ids: RwSignal<HashSet<String>> = RwSignal::new(HashSet::new());
     let active_id: RwSignal<Option<String>> = RwSignal::new(None);
     let open_context_id: RwSignal<Option<String>> = RwSignal::new(None);
     let add_menu_open: RwSignal<bool> = RwSignal::new(false);
+    // Review-fix round item 2: classification chips come from the
+    // API (Photos, Screenshots, Wallpapers, Designs, Others) — never
+    // hardcoded extension buckets.
+    let classifications: RwSignal<Option<ClassificationLists>> = RwSignal::new(None);
+    spawn_local(async move {
+        if let Ok(lists) = get_classifications().await {
+            classifications.set(Some(lists));
+        }
+    });
 
     let lightbox_index: RwSignal<Option<usize>> = RwSignal::new(None);
     let modals = NodeModalState::new();
@@ -74,16 +77,29 @@ pub fn ImagesPage() -> AnyView {
     Effect::new(move |_| {
         let f = filter.get();
         let s = sort.get();
+        let asc = sort_asc.get();
         let mut list = images.get();
-        list.retain(|item| match f.as_str() {
-            "favorites" => item.is_favorite,
-            "jpeg" | "png" | "webp" | "gif" | "other" => image_format_bucket(item) == f.as_str(),
-            _ => true,
+        // Classification filter: a null classification means the
+        // server default ("Others" for images).
+        list.retain(|item| {
+            f == "all"
+                || item
+                    .classification
+                    .as_deref()
+                    .unwrap_or_else(|| classification_default("images"))
+                    == f.as_str()
         });
+        // Review-fix round item 1: pending thumbnails stay out of
+        // the gallery until ready; failed ones still render.
+        list.retain(|item| !item.thumbnail_pending());
         match s.as_str() {
             "name" => list.sort_by_cached_key(|i| i.name.to_lowercase()),
-            "size" => list.sort_by_key(|i| std::cmp::Reverse(i.size_bytes)),
-            _ => list.sort_by_key(|i| std::cmp::Reverse(i.updated_at)),
+            "size" => list.sort_by_key(|i| i.size_bytes),
+            "created" => list.sort_by_key(|i| i.created_at),
+            _ => list.sort_by_key(|i| i.updated_at),
+        }
+        if !asc {
+            list.reverse();
         }
         if active_id
             .get_untracked()
@@ -102,13 +118,10 @@ pub fn ImagesPage() -> AnyView {
             let sort_key = match sort.get().as_str() {
                 "name" => Some("name"),
                 "size" => Some("size"),
+                "created" => Some("created_at"),
                 _ => Some("updated_at"),
             };
-            let sort_order = if sort.get() == "name" {
-                Some("asc")
-            } else {
-                Some("desc")
-            };
+            let sort_order = Some(if sort_asc.get() { "asc" } else { "desc" });
             loading.set(true);
             spawn_local(async move {
                 match list_files_all(Some("image"), token.as_deref(), sort_key, sort_order).await {
@@ -134,6 +147,32 @@ pub fn ImagesPage() -> AnyView {
         if let Some(refresh) = storage_refresh {
             refresh.0.update(|n| *n += 1);
         }
+    });
+
+    // Review-fix round item 1: bounded re-listing while any loaded
+    // image waits for its thumbnail (same cadence as FileBrowser).
+    let thumbnail_poll_attempts: RwSignal<u32> = RwSignal::new(0);
+    let thumbnail_poll_scheduled: RwSignal<bool> = RwSignal::new(false);
+    Effect::new(move |_| {
+        let list = images.get();
+        let has_pending = list.iter().any(|item| item.thumbnail_pending());
+        if !has_pending {
+            thumbnail_poll_attempts.set(0);
+            return;
+        }
+        if thumbnail_poll_attempts.get() >= THUMBNAIL_POLL_MAX_ATTEMPTS
+            || thumbnail_poll_scheduled.get()
+        {
+            return;
+        }
+        thumbnail_poll_scheduled.set(true);
+        let load_page = load_page;
+        spawn_local(async move {
+            sleep_ms(THUMBNAIL_POLL_INTERVAL_MS).await;
+            thumbnail_poll_scheduled.set(false);
+            thumbnail_poll_attempts.update(|n| *n += 1);
+            load_page.run((None, true));
+        });
     });
 
     // Respect `?select=<id>` from Search or Activity.
@@ -285,31 +324,33 @@ pub fn ImagesPage() -> AnyView {
                         <Icon kind="image" />
                         <span>{move || format!("{} ({})", tr("files.filter_all"), images.get().len())}</span>
                     </button>
-                    <button type="button" class:chip-active=move || filter.get() == "jpeg" on:click=move |_| filter.set("jpeg".to_string())>{move || tr("format.jpeg")}</button>
-                    <button type="button" class:chip-active=move || filter.get() == "png" on:click=move |_| filter.set("png".to_string())>{move || tr("format.png")}</button>
-                    <button type="button" class:chip-active=move || filter.get() == "webp" on:click=move |_| filter.set("webp".to_string())>{move || tr("format.webp")}</button>
-                    <button type="button" class:chip-active=move || filter.get() == "gif" on:click=move |_| filter.set("gif".to_string())>{move || tr("format.gif")}</button>
-                    <button type="button" class:chip-active=move || filter.get() == "favorites" on:click=move |_| filter.set("favorites".to_string())>
-                        <Icon kind="star" />
-                        <span>{move || tr("files.favorites_title")}</span>
-                    </button>
+                    <For each=move || classifications.get().map(|lists| lists.images).unwrap_or_default() key=|label| label.clone() let:label>
+                        {move || {
+                            let label_for_click = label.clone();
+                            let label_for_check = label.clone();
+                            view! {
+                                <button
+                                    type="button"
+                                    class:chip-active=move || filter.get() == label_for_check
+                                    on:click=move |_| filter.set(label_for_click.clone())
+                                >
+                                    {label.clone()}
+                                </button>
+                            }
+                        }}
+                    </For>
                 </div>
                 <div class="toolbar-controls">
+                    <SelectAllCheckbox items=display_images selected_ids=selected_ids />
+                    <SortPill
+                        sort=sort
+                        ascending=sort_asc
+                        on_change=Callback::new(move |_| load_page.run((None, true)))
+                    />
                     <div class="view-toggle">
                         <button type="button" class:chip-active=move || !view_list.get() aria-label=move || tr("files.grid_view") title=move || tr("files.grid_view") on:click=move |_| view_list.set(false)><Icon kind="grid" /></button>
                         <button type="button" class:chip-active=move || view_list.get() aria-label=move || tr("files.list_view") title=move || tr("files.list_view") on:click=move |_| view_list.set(true)><Icon kind="list" /></button>
                     </div>
-                    <label class="toolbar-sort">
-                        <span class="visually-hidden">{move || tr("files.sort_modified")}</span>
-                        <select prop:value=move || sort.get() on:change=move |ev| {
-                            sort.set(event_target_value(&ev));
-                            load_page.run((None, true));
-                        }>
-                            <option value="modified">{move || tr("files.sort_modified")}</option>
-                            <option value="name">{move || tr("files.sort_name")}</option>
-                            <option value="size">{move || tr("files.sort_size")}</option>
-                        </select>
-                    </label>
                 </div>
             </div>
 
@@ -342,7 +383,10 @@ pub fn ImagesPage() -> AnyView {
                                     <table class="file-list" data-testid="file-list">
                                         <thead>
                                             <tr>
-                                                <th>{move || tr("files.name")}</th>
+                                                <th>
+                                                    <SelectAllCheckbox items=display_images selected_ids=selected_ids />
+                                                    {move || tr("files.name")}
+                                                </th>
                                                 <th>{move || tr("inspector.dimensions")}</th>
                                                 <th>{move || tr("files.size")}</th>
                                                 <th>{move || tr("files.modified")}</th>
@@ -456,6 +500,7 @@ pub fn ImagesPage() -> AnyView {
                                         };
                                         let ctx_item = image.clone();
                                         let card_dom_id = format!("item-{}", image.id);
+                                        let thumbnail_failed = image.thumbnail_failed();
                                         view! {
                                             <article
                                                 id=card_dom_id
@@ -523,6 +568,26 @@ pub fn ImagesPage() -> AnyView {
                                                     </span>
                                                     <small>{metadata}</small>
                                                 </button>
+                                                {move || {
+                                                    // Review-fix round item 1: a failed
+                                                    // thumbnail is never silently hidden.
+                                                    if thumbnail_failed {
+                                                        view! {
+                                                            <button
+                                                                type="button"
+                                                                class="btn btn-link tile-thumbnail-retry"
+                                                                data-testid="thumbnail-retry"
+                                                                on:click=move |_| reload.run(())
+                                                            >
+                                                                <Icon kind="refresh" />
+                                                                <span>{move || tr("upload.retry_thumbnail")}</span>
+                                                            </button>
+                                                        }
+                                                        .into_any()
+                                                    } else {
+                                                        ().into_any()
+                                                    }
+                                                }}
                                             </article>
                                         }
                                     }}
@@ -680,6 +745,7 @@ pub fn ImagesPage() -> AnyView {
                                                 item=ctx_item
                                                 trash=false
                                                 open_context_id=open_context_id
+                                                scope="panel"
                                                 on_open=open_cb
                                                 on_rename=rename_cb
                                                 on_move=move_cb

@@ -75,6 +75,114 @@ pub fn extract_video_cover_art(bytes: &[u8]) -> Option<Vec<u8>> {
     extract_isobmff_cover_art(bytes).or_else(|| extract_matroska_cover_art(bytes))
 }
 
+/// Which track kinds a container carries (review-fix item 7a): the
+/// `.m4a` disambiguation signal. A file is audio when it carries
+/// audio tracks and no video track, whatever its `ftyp` major brand
+/// says (`infer` matches `isom` / `mp42` as video first).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContainerTracks {
+    pub has_video: bool,
+    pub has_audio: bool,
+}
+
+/// Track kinds present in the container, from the bytes available.
+/// ISOBMFF first (`moov/trak/mdia/hdlr`), Matroska/WebM second
+/// (`Segment/Tracks/TrackEntry/TrackType`). Never panics; a
+/// truncated file (e.g. the 8 KiB finalize sniff, whose `moov`
+/// usually sits past the window) yields no tracks, and the caller
+/// falls back to the filename extension.
+pub fn container_tracks(bytes: &[u8]) -> ContainerTracks {
+    let tracks = isobmff_tracks(bytes);
+    if tracks.has_video || tracks.has_audio {
+        return tracks;
+    }
+    matroska_tracks(bytes)
+}
+
+/// ISOBMFF box fourcc for the handler reference box.
+const BOX_HDLR: &[u8; 4] = b"hdlr";
+/// `hdlr` handler-type offset: version/flags (4) + pre_defined (4).
+const HDLR_HANDLER_TYPE_OFFSET: usize = 8;
+/// `hdlr` handler type for a video track (ISO/IEC 14496-12).
+const HDLR_VIDEO: &[u8; 4] = b"vide";
+/// `hdlr` handler type for an audio track (ISO/IEC 14496-12).
+const HDLR_AUDIO: &[u8; 4] = b"soun";
+
+/// ISOBMFF track kinds: every `trak` under `moov` contributes its
+/// `mdia/hdlr` handler type. A `trak` without an `hdlr` contributes
+/// nothing (the caller then falls back to the extension).
+fn isobmff_tracks(bytes: &[u8]) -> ContainerTracks {
+    let Some(moov) = find_child(bytes, BOX_MOOV) else {
+        return ContainerTracks::default();
+    };
+    let mut tracks = ContainerTracks::default();
+    let mut rest = moov;
+    while let Some((fourcc, body, next)) = read_box(rest) {
+        if &fourcc == BOX_TRAK
+            && let Some(mdia) = find_child(body, BOX_MDIA)
+            && let Some(hdlr) = find_child(mdia, BOX_HDLR)
+            && let Some(handler) = hdlr.get(HDLR_HANDLER_TYPE_OFFSET..HDLR_HANDLER_TYPE_OFFSET + 4)
+        {
+            if handler == HDLR_VIDEO {
+                tracks.has_video = true;
+            } else if handler == HDLR_AUDIO {
+                tracks.has_audio = true;
+            }
+        }
+        rest = next;
+    }
+    tracks
+}
+
+/// `TrackType` value for audio (EBML spec: 1 = video, 2 = audio).
+const EBML_TRACK_TYPE_AUDIO: u64 = 2;
+
+/// Matroska/WebM track kinds: every `TrackEntry` under
+/// `Segment/Tracks` contributes its `TrackType`.
+fn matroska_tracks(bytes: &[u8]) -> ContainerTracks {
+    let mut tracks = ContainerTracks::default();
+    let mut rest = bytes;
+    let mut segment: Option<&[u8]> = None;
+    while let Some((id, payload, next)) = read_element(rest) {
+        if id == EBML_ID_SEGMENT {
+            segment = Some(payload);
+            break;
+        }
+        rest = next;
+    }
+    let Some(segment) = segment else {
+        return tracks;
+    };
+    let mut rest = segment;
+    while let Some((id, payload, next)) = read_element(rest) {
+        if id == EBML_ID_TRACKS {
+            let mut inner = payload;
+            while let Some((id, payload, next)) = read_element(inner) {
+                if id == EBML_ID_TRACK_ENTRY {
+                    let mut entry = payload;
+                    while let Some((id, payload, next)) = read_element(entry) {
+                        if id == EBML_ID_TRACK_TYPE {
+                            match read_uint(payload) {
+                                Some(value) if value == EBML_TRACK_TYPE_VIDEO => {
+                                    tracks.has_video = true;
+                                }
+                                Some(value) if value == EBML_TRACK_TYPE_AUDIO => {
+                                    tracks.has_audio = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        entry = next;
+                    }
+                }
+                inner = next;
+            }
+        }
+        rest = next;
+    }
+    tracks
+}
+
 /// Accept one embedded-art payload as cover art: under the shared
 /// embedded-artwork cap and recognisably an image (magic-first — a
 /// `covr`/`FileData` payload whose bytes are not an image is never
@@ -699,6 +807,100 @@ mod tests {
         push_box(&mut out, b"ftyp", &ftyp_body);
         push_box(&mut out, BOX_MOOV, &moov_body);
         out
+    }
+
+    /// A minimal MP4 with the given `ftyp` major brand and one `trak`
+    /// per handler type in `handlers` (`b"vide"` / `b"soun"`): each
+    /// trak carries an `mdia/hdlr` plus a minimal `minf/stbl/stsd`.
+    /// The review-fix item 7a fixture: the same audio-only container
+    /// with the three major brands an `.m4a` encoder may write
+    /// (`M4A`, `isom`, `mp42`).
+    fn test_mp4_with_tracks(major_brand: &[u8; 4], handlers: &[&[u8; 4]]) -> Vec<u8> {
+        let mut moov_body = Vec::new();
+        for handler in handlers {
+            let mut hdlr_body = Vec::new();
+            hdlr_body.extend_from_slice(&[0, 0, 0, 0]); // version/flags
+            hdlr_body.extend_from_slice(&[0, 0, 0, 0]); // pre_defined
+            hdlr_body.extend_from_slice(*handler);
+            let mut stsd_entry = Vec::new();
+            stsd_entry.extend_from_slice(&[0; 6]);
+            stsd_entry.extend_from_slice(&1u16.to_be_bytes());
+            stsd_entry.extend_from_slice(&[0; 16]);
+            let mut stsd_body = Vec::new();
+            stsd_body.extend_from_slice(&[0, 0, 0, 0]);
+            stsd_body.extend_from_slice(&1u32.to_be_bytes());
+            let entry = if handler == &b"vide" {
+                b"avc1"
+            } else {
+                b"mp4a"
+            };
+            push_box(&mut stsd_body, entry, &stsd_entry);
+            let mut stbl_body = Vec::new();
+            push_box(&mut stbl_body, BOX_STSD, &stsd_body);
+            let mut minf_body = Vec::new();
+            push_box(&mut minf_body, BOX_STBL, &stbl_body);
+            let mut mdia_body = Vec::new();
+            push_box(&mut mdia_body, BOX_HDLR, &hdlr_body);
+            push_box(&mut mdia_body, BOX_MINF, &minf_body);
+            let mut trak_body = Vec::new();
+            push_box(&mut trak_body, BOX_MDIA, &mdia_body);
+            push_box(&mut moov_body, BOX_TRAK, &trak_body);
+        }
+        let mut out = Vec::new();
+        let mut ftyp_body = Vec::new();
+        ftyp_body.extend_from_slice(major_brand);
+        ftyp_body.extend_from_slice(&0x200u32.to_be_bytes());
+        ftyp_body.extend_from_slice(major_brand);
+        push_box(&mut out, b"ftyp", &ftyp_body);
+        push_box(&mut out, BOX_MOOV, &moov_body);
+        out
+    }
+
+    #[test]
+    fn container_tracks_reads_hdlr_for_each_brand_variant() {
+        // Item 7a: an audio-only container is audio whatever major
+        // brand the encoder wrote — `M4A` (Apple), `isom` and `mp42`
+        // (ffmpeg / recorders) alike.
+        for brand in [b"M4A ", b"isom", b"mp42"] {
+            let tracks = container_tracks(&test_mp4_with_tracks(brand, &[b"soun"]));
+            assert_eq!(
+                tracks,
+                ContainerTracks {
+                    has_video: false,
+                    has_audio: true,
+                },
+                "audio-only track with major brand {brand:?} must be audio"
+            );
+        }
+        // A video track is video even with the same brands.
+        let tracks = container_tracks(&test_mp4_with_tracks(b"isom", &[b"vide"]));
+        assert_eq!(
+            tracks,
+            ContainerTracks {
+                has_video: true,
+                has_audio: false,
+            }
+        );
+        // Mixed containers report both kinds.
+        let tracks = container_tracks(&test_mp4_with_tracks(b"isom", &[b"vide", b"soun"]));
+        assert_eq!(
+            tracks,
+            ContainerTracks {
+                has_video: true,
+                has_audio: true,
+            }
+        );
+        // No `moov` (ftyp only) and no `hdlr` (the legacy fixture)
+        // yield no tracks — the caller falls back to the extension.
+        assert_eq!(
+            container_tracks(&test_mp4_bytes()[..24]),
+            ContainerTracks::default()
+        );
+        assert_eq!(
+            container_tracks(&test_mp4_bytes()),
+            ContainerTracks::default()
+        );
+        assert_eq!(container_tracks(&[]), ContainerTracks::default());
     }
 
     #[test]

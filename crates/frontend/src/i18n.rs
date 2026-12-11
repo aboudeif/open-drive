@@ -248,11 +248,6 @@ pub fn t(key: &str, locale: Locale) -> String {
             "music.albums" => Some("Albums".to_string()),
             "music.artists" => Some("Artists".to_string()),
             "share.grants_title" => Some("Shared with specific people".to_string()),
-            "share.grant_user_id" => Some("User ID".to_string()),
-            "share.grant_user_id_hint" => Some(
-                "Enter the user's ID (not their email — email lookup is not available yet.)"
-                    .to_string(),
-            ),
             "share.grant_create" => Some("Share".to_string()),
             "share.grant_created" => Some("Shared.".to_string()),
             "upload.remaining_space" => Some("{remaining} remaining of {total}".to_string()),

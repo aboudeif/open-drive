@@ -29,6 +29,20 @@ test('multipart upload via the UI shows the file in the browser', async ({ page 
   await expect(page.getByTestId('file-tile').filter({ hasText: 'ui-upload.txt' })).toBeVisible();
 });
 
+test('uploads panel auto-hides once nothing is pending', async ({ page }) => {
+  await loginAsNewUser(page);
+  await page.goto('/files');
+  await page
+    .getByTestId('file-input')
+    .setInputFiles({ name: 'auto-hide.txt', mimeType: 'text/plain', buffer: Buffer.from('bye') });
+  await expect(page.getByTestId('uploads-panel')).toBeVisible();
+  await expect(page.getByTestId('file-tile').filter({ hasText: 'auto-hide.txt' })).toBeVisible();
+  // Finished rows auto-clear a few seconds after completing (review-
+  // fix round item 1), so the panel hides itself once nothing is
+  // active, queued or failed-pending.
+  await expect(page.getByTestId('uploads-panel')).toHaveCount(0, { timeout: 15_000 });
+});
+
 test('tus upload resumes after a killed connection (API level)', async ({ request }) => {
   const user = await registerViaApi(request, 'tus');
   await loginViaApi(request, user);

@@ -22,6 +22,13 @@
 //!   (FL-26 "final look"): selected files + folder subtrees, streamed
 //!   as one `download.zip` attachment.
 //! - `GET /api/v1/activity/{id}` — one log event (1.7).
+//! - `PATCH /api/v1/nodes/{id}/classification` — set one file's
+//!   classification label (review-fix round, item 1); the handler
+//!   lives in `routes::classifications`.
+//! - `POST /api/v1/nodes/{id}/comments/mark-read` — advance the
+//!   caller's comment read marker for a node (review-fix round,
+//!   audit 4c); the same operation exists under the legacy files
+//!   prefix as `POST /api/v1/files/{id}/comments/read`.
 //! - `GET /api/v1/shares` — the caller's own share links (1.8).
 //! - `GET /api/v1/jobs/{id}` — one of the caller's own background jobs
 //!   (Phase 2 item 2.7).
@@ -37,7 +44,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 
@@ -45,6 +52,7 @@ use crate::state::AppState;
 use open_drive_core::error::{AppError, AppResult};
 use open_drive_core::jobs::{JobDto, JobStatus};
 use open_drive_core::services::activity::get_log_event;
+use open_drive_core::services::comments::mark_comments_read;
 use open_drive_core::services::files::{
     ListItem, enrich_file_favorites, enrich_folder_aggregates, enrich_folder_favorites, move_node,
     node_path,
@@ -53,6 +61,8 @@ use open_drive_core::services::shares::list_shares_for_user;
 use open_drive_core::types::{Cursor, PageParams, SortOrder};
 
 use super::auth::{CurrentUser, request_meta};
+use super::classifications::patch_classification_handler;
+use super::comments::MarkCommentsReadRequest;
 use super::files::{
     bulk_delete_trash_handler, bulk_restore_trash_handler, create_folder_handler, delete_handler,
     download_zip_handler, get_item_handler, list_files_handler, list_trash_handler, patch_handler,
@@ -72,6 +82,14 @@ pub fn routes(_state: AppState) -> Router<AppState> {
         )
         .route("/nodes/{id}/move", post(move_node_handler))
         .route("/nodes/{id}/path", get(node_path_handler))
+        .route(
+            "/nodes/{id}/classification",
+            patch(patch_classification_handler),
+        )
+        .route(
+            "/nodes/{id}/comments/mark-read",
+            post(mark_node_comments_read_handler),
+        )
         .route("/nodes/download-zip", post(download_zip_handler))
         .route("/folders", post(create_folder_handler))
         .route("/trash", get(list_trash_handler))
@@ -154,6 +172,23 @@ async fn move_node_handler(
         }
     }
     Ok(Json(serde_json::to_value(item)?))
+}
+
+/// `POST /api/v1/nodes/{id}/comments/mark-read` — advance the
+/// caller's comment read marker for a node (audit 4c / FR-M5). Body:
+/// `{"last_read_comment_id": "<comment id>"}`. Forward only: an
+/// older comment id is accepted but leaves the marker unchanged.
+/// 404 when the node or the comment does not exist. The same
+/// operation exists under the files prefix as
+/// `POST /api/v1/files/{id}/comments/read`.
+async fn mark_node_comments_read_handler(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+    Json(req): Json<MarkCommentsReadRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    mark_comments_read(&state.db, &user.as_actor(), &id, &req.last_read_comment_id).await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 /// `GET /api/v1/nodes/{id}/path` — breadcrumb path for a file or

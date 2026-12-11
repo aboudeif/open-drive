@@ -17,6 +17,13 @@ pub enum AppError {
     #[error("not_found")]
     NotFound,
 
+    /// A 404 with a specific stable code (e.g. `user.not_found` for
+    /// the email lookup): the client must distinguish *which* lookup
+    /// missed, and plain [`Self::NotFound`] only ever says
+    /// `not_found`.
+    #[error("{detail}")]
+    NotFoundDetail { detail: &'static str },
+
     /// Authentication is missing or invalid (401).
     #[error("unauthorized")]
     Unauthorized,
@@ -76,10 +83,16 @@ impl AppError {
         Self::ValidationFailed { detail }
     }
 
+    /// Construct a 404 carrying a specific stable code.
+    pub fn not_found_detail(detail: &'static str) -> Self {
+        Self::NotFoundDetail { detail }
+    }
+
     /// The stable machine-readable code for this error.
     pub fn code(&self) -> &'static str {
         match self {
             Self::NotFound => "not_found",
+            Self::NotFoundDetail { detail } => detail,
             Self::Unauthorized => "unauthorized",
             Self::Forbidden => "forbidden",
             Self::Conflict => "conflict",
@@ -98,6 +111,7 @@ impl AppError {
     pub fn status_code(&self) -> StatusCode {
         match self {
             Self::NotFound => StatusCode::NOT_FOUND,
+            Self::NotFoundDetail { .. } => StatusCode::NOT_FOUND,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::Conflict => StatusCode::CONFLICT,
@@ -220,6 +234,11 @@ mod tests {
             AppError::validation_failed("test.key").status_code(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
+        // A detailed 404 keeps its own code and stays a 404.
+        let lookup = AppError::not_found_detail("user.not_found");
+        assert_eq!(lookup.code(), "user.not_found");
+        assert_eq!(lookup.message_key(), "user.not_found");
+        assert_eq!(lookup.status_code(), StatusCode::NOT_FOUND);
     }
 
     #[test]

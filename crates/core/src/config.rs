@@ -316,6 +316,38 @@ pub const MIME_ALIASES: &[&[&str]] = &[
     &["audio/mpeg", "audio/mp3"],
 ];
 
+/// Filename extensions for audio-only MP4 containers (review-fix
+/// item 7a): `.m4a` / `.m4b` / `.m4p` carry audio in an MP4
+/// container, but `infer` matches major brands `isom` / `mp42` as
+/// video first — so the extension is the tiebreaker when the
+/// container carries no video track (see `media::detect`).
+pub const AUDIO_MP4_EXTENSIONS: &[&str] = &["m4a", "m4b", "m4p"];
+
+/// Default content-classification label for images (review-fix item
+/// 2): the label a new image gets at upload finalization, and the
+/// fallback when a deleted label held files.
+pub const DEFAULT_IMAGE_CLASSIFICATION: &str = "Others";
+/// Default content-classification label for videos (review-fix item 2).
+pub const DEFAULT_VIDEO_CLASSIFICATION: &str = "Other";
+
+/// Minimum labels in an editable classification list (review-fix item 2).
+pub const CLASSIFICATION_LIST_MIN_LABELS: usize = 1;
+/// Maximum labels in an editable classification list (review-fix item 2).
+pub const CLASSIFICATION_LIST_MAX_LABELS: usize = 20;
+/// Maximum characters in one classification label (review-fix item 2).
+pub const CLASSIFICATION_LABEL_MAX_CHARS: usize = 40;
+
+/// Maximum avatar upload size in bytes (review-fix item 10):
+/// 5 MiB. Env-overridable via `Config::avatar_max_bytes`.
+pub const AVATAR_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Maximum recent uploads returned by the dashboard stats endpoint
+/// (review-fix item 10).
+pub const DASHBOARD_RECENT_UPLOADS_MAX: usize = 5;
+/// Days of upload/download activity the dashboard stats endpoint
+/// reports (review-fix item 10).
+pub const DASHBOARD_ACTIVITY_DAYS: i64 = 7;
+
 /// Directory under the blob root holding derived thumbnails
 /// (`<blob_root>/thumbnails/<file_id>/<size>.png`, FR-D4).
 pub const THUMBNAIL_DIR_NAME: &str = "thumbnails";
@@ -857,6 +889,9 @@ pub struct Config {
     /// (FL-57 gating rule). `false` disables the Settings control and
     /// the server rejects quota changes on the settings endpoint.
     pub quota_user_editable: bool,
+    /// Maximum avatar upload size in bytes (review-fix item 10;
+    /// `AVATAR_MAX_BYTES` default, `OPEN_DRIVE_AVATAR_MAX_BYTES` override).
+    pub avatar_max_bytes: u64,
     /// Default share-link expiry in days.
     pub share_default_expiry_days: u64,
     /// Maximum share-link expiry in days (FR-S5 admin knob).
@@ -975,6 +1010,7 @@ impl Config {
                 get("QUOTA_USER_EDITABLE"),
                 QUOTA_USER_EDITABLE_DEFAULT,
             )?,
+            avatar_max_bytes: parse_u64(get("AVATAR_MAX_BYTES"), AVATAR_MAX_BYTES)?,
             share_default_expiry_days: parse_u64(
                 get("SHARE_DEFAULT_EXPIRY_DAYS"),
                 SHARE_DEFAULT_EXPIRY_DAYS,
@@ -1114,6 +1150,7 @@ mod tests {
         assert_eq!(config.default_quota_bytes, DEFAULT_QUOTA_BYTES);
         assert_eq!(config.default_quota_bytes, 100 * 1024 * 1024 * 1024);
         assert!(config.quota_user_editable);
+        assert_eq!(config.avatar_max_bytes, AVATAR_MAX_BYTES);
     }
 
     #[test]

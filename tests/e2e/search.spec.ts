@@ -73,3 +73,26 @@ test('punctuation-only query does not error', async ({ page }) => {
   await page.waitForTimeout(1500);
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
+
+test('empty search shows recent files', async ({ page }) => {
+  await loginAsNewUser(page);
+  await uploadViaApi(page.request, 'recent-one.txt', Buffer.from('x'));
+  await uploadViaApi(page.request, 'recent-two.txt', Buffer.from('y'));
+  await page.goto('/files');
+  // Activating the box with an empty query shows the recent list
+  // (review-fix round item 14: Recent moved out of the launcher
+  // menu into search, max 20, each with its file icon).
+  await page.getByTestId('search-input').click();
+  await expect(
+    page.getByTestId('search-recent-item').filter({ hasText: 'recent-one.txt' }),
+  ).toBeVisible();
+  await expect(
+    page.getByTestId('search-recent-item').filter({ hasText: 'recent-two.txt' }),
+  ).toBeVisible();
+  // Typing switches back to search results.
+  await page.getByTestId('search-input').fill('recent-one');
+  await expect(
+    page.getByTestId('search-result').filter({ hasText: 'recent-one.txt' }),
+  ).toBeVisible();
+  await expect(page.getByTestId('search-recent-item')).toHaveCount(0);
+});

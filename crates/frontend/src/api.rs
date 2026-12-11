@@ -247,6 +247,18 @@ pub struct FileItem {
     pub checksum: Option<String>,
     /// Hash algorithm of `checksum` (`blake3` when a checksum is set).
     pub checksum_algorithm: Option<String>,
+    /// Thumbnail readiness (`pending` | `ready` | `failed` | `none`,
+    /// review-fix round item 1): the thumbnails job runs after
+    /// promotion, so a fresh image reports `pending` until its
+    /// thumbnail exists. `None` (older responses) reads as ready.
+    pub thumbnail_status: Option<String>,
+    /// Audio genre from the file's tags (`None` when untagged;
+    /// review-fix round item 7).
+    pub genre: Option<String>,
+    /// Content classification label (`None` = the list default,
+    /// `Others` for images / `Other` for videos; review-fix round
+    /// item 2).
+    pub classification: Option<String>,
     /// Relative thumbnail reference (`files/{id}/thumbnail?size=256`),
     /// images only; the API base is prepended by
     /// [`FileItem::thumbnail_url`].
@@ -271,6 +283,21 @@ pub struct FileItem {
 impl FileItem {
     pub fn is_folder(&self) -> bool {
         self.kind == "folder"
+    }
+
+    /// Whether the file's thumbnail is still being generated
+    /// (review-fix round item 1): such an image stays out of the
+    /// gallery until the signal flips. `None` (older responses) and
+    /// every other status count as not-pending.
+    pub fn thumbnail_pending(&self) -> bool {
+        self.thumbnail_status.as_deref() == Some("pending")
+    }
+
+    /// Whether the thumbnail job failed for this file (review-fix
+    /// round item 1): the item renders with a retry affordance
+    /// instead of staying hidden forever.
+    pub fn thumbnail_failed(&self) -> bool {
+        self.thumbnail_status.as_deref() == Some("failed")
     }
 
     pub fn is_image(&self) -> bool {
@@ -531,6 +558,16 @@ pub struct Comment {
     pub parent_comment_id: Option<String>,
     pub author_id: String,
     pub author_label: Option<String>,
+    /// Author display name from the server's users join
+    /// (review-fix round item 4c); `None` renders the locale
+    /// "Unknown user" string, never the raw id.
+    pub author_name: Option<String>,
+    /// Author avatar URL (`None` = initials fallback; review-fix
+    /// round item 4c).
+    pub author_avatar_url: Option<String>,
+    /// Whether this comment is newer than the reader's read marker
+    /// (review-fix round item 4c): drives the Unread badge.
+    pub is_unread: bool,
     pub body: Option<String>,
     pub resolved: bool,
     pub edited_at: Option<i64>,
@@ -540,9 +577,9 @@ pub struct Comment {
 }
 
 /// Comment list envelope (flattened from the server's thread page;
-/// see [`list_comments`]). `last_read_comment_id` is not sent by the
-/// server and stays `None`, so every loaded comment reads as unread
-/// until the server-side marker advances on list (doc 02 FR-M5).
+/// see [`list_comments`]). `last_read_comment_id` now arrives in the
+/// response `meta` (review-fix round item 4c); `None` means the
+/// reader has no marker yet.
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 #[serde(default)]
 pub struct CommentsResponse {
@@ -559,6 +596,9 @@ struct ServerCommentView {
     file_id: String,
     parent_comment_id: Option<String>,
     author_id: String,
+    author_name: Option<String>,
+    author_avatar_url: Option<String>,
+    is_unread: bool,
     body: Option<String>,
     resolved: bool,
     resolved_at: Option<i64>,
@@ -575,7 +615,10 @@ impl From<ServerCommentView> for Comment {
             file_id: view.file_id,
             parent_comment_id: view.parent_comment_id,
             author_id: view.author_id,
-            author_label: None,
+            author_label: view.author_name.clone(),
+            author_name: view.author_name,
+            author_avatar_url: view.author_avatar_url,
+            is_unread: view.is_unread,
             body: view.body,
             resolved: view.resolved,
             edited_at: view.edited_at,
@@ -641,6 +684,9 @@ pub struct SearchResult {
     pub excerpt: Option<String>,
     pub name_highlight: Option<String>,
     pub score: Option<f64>,
+    /// Thumbnail readiness, same vocabulary as
+    /// [`FileItem::thumbnail_status`] (review-fix round item 1).
+    pub thumbnail_status: Option<String>,
 }
 
 /// The signed-in user's typed profile (`GET /api/v1/me`, Phase 1
@@ -657,6 +703,10 @@ pub struct UserProfile {
     pub email: String,
     pub display_name: Option<String>,
     pub role: String,
+    /// Avatar URL served by `GET /api/v1/account/avatar` when the
+    /// user has uploaded one (`None` = initials fallback;
+    /// review-fix round item 10).
+    pub avatar_url: Option<String>,
     pub quota_bytes: Option<u64>,
     /// BCP 47 language code (`en`, `ar`, …) — server-side, follows
     /// the user within a deployment (decision D-05).
@@ -723,9 +773,7 @@ pub struct UserSettings {
 }
 
 /// Settings patch for `PATCH /api/v1/settings`. Only set fields are
-/// sent. (`keep_original` is deliberately absent: the setting was
-/// removed in Phase 1 — the original is always kept — and the typed
-/// endpoints reject it with 422.)
+/// sent.
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(default)]
 pub struct SettingsPatch {
@@ -761,6 +809,10 @@ pub struct CompressionSettings {
     pub jpeg_quality: u8,
     pub png_level: u8,
     pub strip_metadata: bool,
+    /// Whether the original file is preserved alongside the
+    /// optimized version (restored in the review-fix round, item 11;
+    /// defaults to `true`).
+    pub keep_original: bool,
     pub future_uploads_only: bool,
 }
 
@@ -777,6 +829,8 @@ pub struct CompressionPatch {
     pub png_level: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_metadata: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_original: Option<bool>,
 }
 
 /// The `GET/PUT /api/v1/settings/compression` envelope: the
@@ -1197,7 +1251,10 @@ pub async fn list_files(
     sort: Option<&str>,
     order: Option<&str>,
 ) -> Result<ListResponse<FileItem>, ApiError> {
-    list_files_with_scope(parent_id, category, None, trash, page_token, sort, order).await
+    list_files_with_scope(
+        parent_id, category, None, trash, page_token, sort, order, None, None, None, None,
+    )
+    .await
 }
 
 /// List all files across every folder (`scope=all`), used by the library
@@ -1208,9 +1265,25 @@ pub async fn list_files_all(
     sort: Option<&str>,
     order: Option<&str>,
 ) -> Result<ListResponse<FileItem>, ApiError> {
-    list_files_with_scope(None, category, Some("all"), false, page_token, sort, order).await
+    list_files_with_scope(
+        None,
+        category,
+        Some("all"),
+        false,
+        page_token,
+        sort,
+        order,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
+// Eleven query parameters mirror the server's list surface; a params
+// struct would only move the same fields elsewhere.
+#[allow(clippy::too_many_arguments)]
 async fn list_files_with_scope(
     parent_id: Option<&str>,
     category: Option<&str>,
@@ -1219,6 +1292,10 @@ async fn list_files_with_scope(
     page_token: Option<&str>,
     sort: Option<&str>,
     order: Option<&str>,
+    classification: Option<&str>,
+    genre: Option<&str>,
+    artist: Option<&str>,
+    album: Option<&str>,
 ) -> Result<ListResponse<FileItem>, ApiError> {
     let mut pairs: Vec<(String, String)> =
         vec![("page_size".to_string(), PAGE_SIZE_DEFAULT.to_string())];
@@ -1230,6 +1307,18 @@ async fn list_files_with_scope(
     }
     if let Some(scope) = scope {
         pairs.push(("scope".to_string(), scope.to_string()));
+    }
+    if let Some(classification) = classification {
+        pairs.push(("classification".to_string(), classification.to_string()));
+    }
+    if let Some(genre) = genre {
+        pairs.push(("genre".to_string(), genre.to_string()));
+    }
+    if let Some(artist) = artist {
+        pairs.push(("artist".to_string(), artist.to_string()));
+    }
+    if let Some(album) = album {
+        pairs.push(("album".to_string(), album.to_string()));
     }
     if let Some(sort) = sort {
         pairs.push(("sort".to_string(), sort.to_string()));
@@ -1854,23 +1943,29 @@ pub async fn upload_to_share(
 /// `crates/server/src/routes/envelope.rs`); threads are flattened
 /// here into [`CommentsResponse::comments`] — each top-level comment
 /// followed by its replies, with the replies' `parent_comment_id`
-/// set to the thread comment's id. The server does not send
-/// `last_read_comment_id` (it advances the read marker on list
-/// instead), so it stays `None`.
+/// set to the thread comment's id. The reader's `last_read_comment_id`
+/// arrives in `meta` (review-fix round item 4c) and drives the Unread
+/// badges; listing advances the marker to the newest comment seen
+/// (forward-only), so opening the Comments tab is already marking
+/// read — no explicit mark-read call is needed.
 pub async fn list_comments(file_id: &str) -> Result<CommentsResponse, ApiError> {
     // `include_deleted=true`: deleted top-level comments must come
     // back as tombstones (FR-M4) — without it the server omits them
     // and a just-deleted comment vanishes instead of rendering the
     // "Comment deleted" tombstone.
-    let threads = fetch_json::<Vec<ServerCommentThread>>(
-        "GET",
-        &format!(
-            "{API_BASE}/files/{}/comments?include_deleted=true",
-            url_encode(file_id)
-        ),
-        None,
-    )
-    .await?;
+    let url = format!(
+        "{API_BASE}/files/{}/comments?include_deleted=true",
+        url_encode(file_id)
+    );
+    // The threads live in `data`, the read marker in `meta`, so the
+    // envelope must be read raw instead of through `fetch_json`.
+    let (status, text) = fetch_raw("GET", &url, None, Some("application/json")).await?;
+    let (data, meta) = parse_envelope(&text)?;
+    let threads: Vec<ServerCommentThread> = serde_json::from_value(data).map_err(|_| ApiError {
+        status,
+        code: "generic".to_string(),
+        request_id: None,
+    })?;
     let mut comments = Vec::new();
     for thread in threads {
         let top_id = thread.comment.id.clone();
@@ -1883,7 +1978,10 @@ pub async fn list_comments(file_id: &str) -> Result<CommentsResponse, ApiError> 
     }
     Ok(CommentsResponse {
         comments,
-        last_read_comment_id: None,
+        last_read_comment_id: meta
+            .get("last_read_comment_id")
+            .and_then(|value| value.as_str())
+            .map(str::to_string),
     })
 }
 
@@ -1949,18 +2047,6 @@ pub async fn delete_comment(file_id: &str, comment_id: &str) -> Result<(), ApiEr
             url_encode(comment_id)
         ),
         None,
-    )
-    .await
-}
-
-/// Advance the reader's read marker (ASSUMED endpoint; NEED N7).
-/// Failures are best-effort and ignored by the caller.
-pub async fn mark_comments_read(file_id: &str, last_read_comment_id: &str) -> Result<(), ApiError> {
-    let payload = serde_json::json!({ "last_read_comment_id": last_read_comment_id });
-    fetch_empty(
-        "POST",
-        &format!("{API_BASE}/files/{}/comments/read", url_encode(file_id)),
-        Some(&payload.to_string()),
     )
     .await
 }
@@ -2413,6 +2499,306 @@ pub async fn get_storage_usage() -> Result<StorageUsage, ApiError> {
     Ok(response.storage)
 }
 
+// ---------------------------------------------------------------------------
+// Classifications, playlists, user lookup, avatar, Dashboard
+// (review-fix round items 2/7/10/11/13)
+// ---------------------------------------------------------------------------
+
+/// Editable content-classification lists, deployment-wide
+/// (review-fix round item 2): images and videos each carry their own
+/// label list. The lists are data from the server, never hardcoded
+/// in the UI.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct ClassificationLists {
+    pub images: Vec<String>,
+    pub videos: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+struct ClassificationsResponse {
+    #[serde(default)]
+    images: Vec<String>,
+    #[serde(default)]
+    videos: Vec<String>,
+}
+
+/// Fetch the classification lists (`GET /api/v1/classifications`).
+/// The envelope carries them under `data` directly.
+pub async fn get_classifications() -> Result<ClassificationLists, ApiError> {
+    let response =
+        fetch_json::<ClassificationsResponse>("GET", &format!("{API_BASE}/classifications"), None)
+            .await?;
+    Ok(ClassificationLists {
+        images: response.images,
+        videos: response.videos,
+    })
+}
+
+/// Replace both classification lists (`PUT /api/v1/classifications`).
+/// Validation (1–20 labels/list, 1–40 chars/label, unique) is
+/// enforced server-side (422 `classification.invalid_list`).
+pub async fn update_classifications(
+    images: &[String],
+    videos: &[String],
+) -> Result<ClassificationLists, ApiError> {
+    let body = serde_json::json!({ "images": images, "videos": videos });
+    let response = fetch_json::<ClassificationsResponse>(
+        "PUT",
+        &format!("{API_BASE}/classifications"),
+        Some(&body.to_string()),
+    )
+    .await?;
+    Ok(ClassificationLists {
+        images: response.images,
+        videos: response.videos,
+    })
+}
+
+/// Set one file's classification (`PATCH /api/v1/nodes/{id}/classification`).
+pub async fn set_node_classification(
+    id: &str,
+    media: &str,
+    classification: &str,
+) -> Result<FileItem, ApiError> {
+    let body = serde_json::json!({ "media": media, "classification": classification });
+    fetch_json::<FileItem>(
+        "PATCH",
+        &format!("{API_BASE}/nodes/{}/classification", url_encode(id)),
+        Some(&body.to_string()),
+    )
+    .await
+}
+
+/// One playlist (`GET/POST /api/v1/playlists`; review-fix round
+/// item 7). `files` is populated only by [`get_playlist`].
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct Playlist {
+    pub id: String,
+    pub name: String,
+    pub created_at_ms: i64,
+    pub file_count: u64,
+    #[serde(default)]
+    pub files: Vec<FileItem>,
+}
+
+/// List the caller's playlists (`GET /api/v1/playlists`).
+pub async fn list_playlists() -> Result<Vec<Playlist>, ApiError> {
+    fetch_json::<Vec<Playlist>>("GET", &format!("{API_BASE}/playlists"), None).await
+}
+
+/// Create a playlist (`POST /api/v1/playlists`, name 1–100 chars).
+pub async fn create_playlist(name: &str) -> Result<Playlist, ApiError> {
+    let body = serde_json::json!({ "name": name });
+    fetch_json::<Playlist>(
+        "POST",
+        &format!("{API_BASE}/playlists"),
+        Some(&body.to_string()),
+    )
+    .await
+}
+
+/// Fetch one playlist with its files in position order
+/// (`GET /api/v1/playlists/{id}`).
+pub async fn get_playlist(id: &str) -> Result<Playlist, ApiError> {
+    fetch_json::<Playlist>(
+        "GET",
+        &format!("{API_BASE}/playlists/{}", url_encode(id)),
+        None,
+    )
+    .await
+}
+
+/// Delete a playlist (`DELETE /api/v1/playlists/{id}`).
+pub async fn delete_playlist(id: &str) -> Result<(), ApiError> {
+    fetch_empty(
+        "DELETE",
+        &format!("{API_BASE}/playlists/{}", url_encode(id)),
+        None,
+    )
+    .await
+}
+
+/// Add an audio file to a playlist (`POST /api/v1/playlists/{id}/files`).
+pub async fn add_playlist_file(playlist_id: &str, file_id: &str) -> Result<(), ApiError> {
+    let body = serde_json::json!({ "file_id": file_id });
+    fetch_empty(
+        "POST",
+        &format!("{API_BASE}/playlists/{}/files", url_encode(playlist_id)),
+        Some(&body.to_string()),
+    )
+    .await
+}
+
+/// Remove a file from a playlist
+/// (`DELETE /api/v1/playlists/{id}/files/{file_id}`).
+pub async fn remove_playlist_file(playlist_id: &str, file_id: &str) -> Result<(), ApiError> {
+    fetch_empty(
+        "DELETE",
+        &format!(
+            "{API_BASE}/playlists/{}/files/{}",
+            url_encode(playlist_id),
+            url_encode(file_id)
+        ),
+        None,
+    )
+    .await
+}
+
+/// One user found by email (`GET /api/v1/users/lookup?email=`,
+/// review-fix round item 13). 404 `user.not_found` when no account
+/// uses the email.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct LookupUser {
+    pub id: String,
+    pub email: String,
+    pub name: Option<String>,
+}
+
+/// Look up a user by email for direct grants (review-fix round
+/// item 13). Never enumerates users: one email in, one user or 404.
+pub async fn lookup_user_by_email(email: &str) -> Result<LookupUser, ApiError> {
+    fetch_json::<LookupUser>(
+        "GET",
+        &format!("{API_BASE}/users/lookup?email={}", url_encode(email)),
+        None,
+    )
+    .await
+}
+
+/// Update the signed-in user's typed profile (`PATCH /api/v1/me`,
+/// review-fix round item 10). Only the display name is editable
+/// from the Dashboard; `None` leaves it unchanged.
+pub async fn update_profile(display_name: Option<&str>) -> Result<UserProfile, ApiError> {
+    let body = serde_json::json!({ "display_name": display_name });
+    let response =
+        fetch_json::<UserResponse>("PATCH", &format!("{API_BASE}/me"), Some(&body.to_string()))
+            .await?;
+    Ok(response.user)
+}
+
+/// Upload the profile picture (`PUT /api/v1/account/avatar`,
+/// multipart `avatar`, images only, max 5 MiB — review-fix round
+/// item 10). Returns the new `avatar_url` from the response.
+pub async fn upload_avatar(file: &web_sys::File) -> Result<String, ApiError> {
+    let form = web_sys::FormData::new().map_err(|_| ApiError::network())?;
+    form.append_with_blob_and_filename("avatar", file, &file.name())
+        .map_err(|_| ApiError::network())?;
+    let body: wasm_bindgen::JsValue = form.into();
+    let (status, text) = fetch_raw(
+        "PUT",
+        &format!("{API_BASE}/account/avatar"),
+        Some(body),
+        None,
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return Err(error_from_response(status, &text));
+    }
+    let (data, _) = parse_envelope(&text)?;
+    let avatar_url = data
+        .get("avatar_url")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .unwrap_or_default();
+    Ok(avatar_url)
+}
+
+/// Remove the profile picture (`DELETE /api/v1/account/avatar`).
+pub async fn delete_avatar() -> Result<(), ApiError> {
+    fetch_empty("DELETE", &format!("{API_BASE}/account/avatar"), None).await
+}
+
+/// Dashboard statistics (`GET /api/v1/dashboard/stats`, review-fix
+/// round item 10). `documents` counts the stored `other` category;
+/// `by_category.other` is reserved (`0`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct DashboardStats {
+    pub storage: DashboardStorage,
+    pub counts: DashboardCounts,
+    #[serde(default)]
+    pub activity_7d: Vec<DashboardActivityDay>,
+    #[serde(default)]
+    pub recent_uploads: Vec<FileItem>,
+}
+
+/// Storage slice of [`DashboardStats`].
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct DashboardStorage {
+    pub used_bytes: i64,
+    pub total_bytes: i64,
+    pub by_category: DashboardByCategory,
+}
+
+/// Per-category storage bytes of [`DashboardStats`].
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct DashboardByCategory {
+    pub images: i64,
+    pub videos: i64,
+    pub music: i64,
+    pub documents: i64,
+    pub other: i64,
+}
+
+/// Count slice of [`DashboardStats`].
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct DashboardCounts {
+    pub files: i64,
+    pub folders: i64,
+    pub images: i64,
+    pub videos: i64,
+    pub music: i64,
+    pub documents: i64,
+}
+
+/// One day of the 7-day activity series of [`DashboardStats`].
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct DashboardActivityDay {
+    pub day: String,
+    pub uploads: i64,
+    pub downloads: i64,
+}
+
+/// Fetch the Dashboard statistics (`GET /api/v1/dashboard/stats`).
+pub async fn get_dashboard_stats() -> Result<DashboardStats, ApiError> {
+    fetch_json::<DashboardStats>("GET", &format!("{API_BASE}/dashboard/stats"), None).await
+}
+
+/// One backup snapshot (`GET /api/v1/system/backup-status`,
+/// review-fix round item 11): pre-migration database backups,
+/// newest first.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct BackupInfo {
+    pub name: String,
+    pub size_bytes: u64,
+    pub created_at_ms: i64,
+}
+
+/// Backup status (`GET /api/v1/system/backup-status`). An empty
+/// database reports zero backups, not an error.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default)]
+pub struct BackupStatus {
+    pub backup_count: u64,
+    pub last_backup_at_ms: Option<i64>,
+    #[serde(default)]
+    pub backups: Vec<BackupInfo>,
+}
+
+/// Fetch the backup status (`GET /api/v1/system/backup-status`).
+pub async fn get_backup_status() -> Result<BackupStatus, ApiError> {
+    fetch_json::<BackupStatus>("GET", &format!("{API_BASE}/system/backup-status"), None).await
+}
+
 /// Render one activity event from its template key + params (doc 02
 /// FR-L1/NFR-I3). Falls back to the raw event type when no locale key
 /// exists for it, so a new event type never renders blank.
@@ -2550,5 +2936,84 @@ mod tests {
         assert!(!prefs[1].enabled);
         let body = serde_json::json!({ "preferences": prefs });
         assert_eq!(body["preferences"][1]["kind"], "share.granted");
+    }
+
+    #[test]
+    fn classification_lists_and_dashboard_stats_deserialize() {
+        let lists: ClassificationLists = serde_json::from_value(serde_json::json!({
+            "images": ["Photos", "Screenshots", "Wallpapers", "Designs", "Others"],
+            "videos": ["Movies", "Clips", "Recordings", "Other"],
+        }))
+        .expect("classification lists must parse");
+        assert_eq!(lists.images.len(), 5);
+        assert_eq!(lists.videos[3], "Other");
+
+        let stats: DashboardStats = serde_json::from_value(serde_json::json!({
+            "storage": {
+                "used_bytes": 100,
+                "total_bytes": 200,
+                "by_category": {
+                    "images": 40,
+                    "videos": 30,
+                    "music": 20,
+                    "documents": 10,
+                    "other": 0
+                }
+            },
+            "counts": {
+                "files": 4,
+                "folders": 1,
+                "images": 1,
+                "videos": 1,
+                "music": 1,
+                "documents": 1
+            },
+            "activity_7d": [{ "day": "2026-12-10", "uploads": 2, "downloads": 1 }],
+            "recent_uploads": [],
+        }))
+        .expect("dashboard stats must parse");
+        assert_eq!(stats.storage.by_category.images, 40);
+        assert_eq!(stats.activity_7d[0].uploads, 2);
+
+        // A file DTO with a pending thumbnail and a classification
+        // parses, and the hold-out helpers agree with the status.
+        let file: FileItem = serde_json::from_value(serde_json::json!({
+            "id": "f1",
+            "name": "photo.jpg",
+            "kind": "file",
+            "category": "image",
+            "thumbnail_status": "pending",
+            "classification": "Photos",
+            "genre": null,
+        }))
+        .expect("file item must parse");
+        assert!(file.thumbnail_pending());
+        assert!(!file.thumbnail_failed());
+        assert_eq!(file.classification.as_deref(), Some("Photos"));
+    }
+
+    #[test]
+    fn comment_view_carries_author_name_and_unread_flag() {
+        let view: ServerCommentView = serde_json::from_value(serde_json::json!({
+            "id": "c1",
+            "file_id": "f1",
+            "parent_comment_id": null,
+            "author_id": "u1",
+            "author_name": "Abdullah",
+            "author_avatar_url": "/api/v1/users/u1/avatar",
+            "is_unread": true,
+            "body": "hello",
+            "resolved": false,
+            "resolved_at": null,
+            "edited_at": null,
+            "deleted": false,
+            "created_at": 1_700_000_000_000i64,
+            "updated_at": 1_700_000_000_000i64,
+        }))
+        .expect("comment view must parse");
+        let comment = Comment::from(view);
+        assert_eq!(comment.author_name.as_deref(), Some("Abdullah"));
+        assert_eq!(comment.author_label.as_deref(), Some("Abdullah"));
+        assert!(comment.is_unread);
     }
 }

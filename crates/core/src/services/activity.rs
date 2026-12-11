@@ -1223,4 +1223,131 @@ mod tests {
         assert!(categories.contains(&"file".to_string()));
         assert!(categories.contains(&"system".to_string()));
     }
+
+    #[tokio::test]
+    async fn migration_0034_collapses_duplicate_upload_events() {
+        // Review-fix item 4a: the data migration collapses duplicate
+        // `file.uploaded` rows. The test DB runs every migration on
+        // an empty table, so the migration is first seeded with
+        // duplicates (its own backstop index dropped so the duplicates
+        // can be inserted) and then re-run from the migration file.
+        use sqlx::SqlitePool;
+        let pool = SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("in-memory pool");
+        sqlx::migrate!("../../migrations")
+            .run(&pool)
+            .await
+            .expect("migrations must apply");
+        let db = Db::from_pool(pool);
+        sqlx::query("DROP INDEX IF EXISTS idx_activity_upload_version_unique")
+            .execute(db.pool())
+            .await
+            .expect("drop index");
+        // (id, event_type, file_id, version_id, occurred_at):
+        // three rows for one version (a re-finalize retry carries a
+        // different occurred_at, so the stated same-millisecond key
+        // alone would collapse nothing); one row for a different
+        // version of the same file in the same millisecond (a real
+        // second upload — must survive); two NULL-version rows in
+        // the same millisecond (the same-millisecond duplicate
+        // shape); one download event on the same file/version (a
+        // different event type — must survive).
+        let rows: [(&str, &str, &str, Option<&str>, i64); 7] = [
+            (
+                "evt-a1",
+                "file.uploaded",
+                "file-1",
+                Some("ver-1"),
+                1_700_000_000_000,
+            ),
+            (
+                "evt-a2",
+                "file.uploaded",
+                "file-1",
+                Some("ver-1"),
+                1_700_000_000_100,
+            ),
+            (
+                "evt-a3",
+                "file.uploaded",
+                "file-1",
+                Some("ver-1"),
+                1_700_000_000_200,
+            ),
+            (
+                "evt-b1",
+                "file.uploaded",
+                "file-1",
+                Some("ver-2"),
+                1_700_000_000_000,
+            ),
+            ("evt-c1", "file.uploaded", "file-2", None, 1_700_000_000_000),
+            ("evt-c2", "file.uploaded", "file-2", None, 1_700_000_000_000),
+            (
+                "evt-d1",
+                "file.downloaded",
+                "file-1",
+                Some("ver-1"),
+                1_700_000_000_000,
+            ),
+        ];
+        for (id, event_type, file_id, version_id, occurred_at) in rows {
+            sqlx::query(
+                "INSERT INTO activity_events \
+                 (id, event_type, actor_id, actor_kind, file_id, version_id, occurred_at, details) \
+                 VALUES (?, ?, 'user-1', 'user', ?, ?, ?, '{}')",
+            )
+            .bind(id)
+            .bind(event_type)
+            .bind(file_id)
+            .bind(version_id)
+            .bind(occurred_at)
+            .execute(db.pool())
+            .await
+            .expect("seed event");
+        }
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/0034_activity_upload_dedup.sql"
+        ))
+        .execute(db.pool())
+        .await
+        .expect("migration re-run must apply");
+        // Exactly one row per group remains: the earliest (`MIN(seq)`)
+        // of each duplicate group, plus the two real events.
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM activity_events ORDER BY seq")
+                .fetch_all(db.pool())
+                .await
+                .expect("list events");
+        assert_eq!(
+            remaining,
+            vec!["evt-a1", "evt-b1", "evt-c1", "evt-d1"]
+                .into_iter()
+                .map(ToString::to_string)
+                .collect::<Vec<String>>()
+        );
+        // The append-only trigger is back (deletes are blocked
+        // again), and the backstop index exists: a second upload
+        // event for the same version can no longer be inserted.
+        let delete = sqlx::query("DELETE FROM activity_events WHERE id = 'evt-b1'")
+            .execute(db.pool())
+            .await;
+        assert!(delete.is_err(), "DELETE on activity_events must be blocked");
+        let index: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_activity_upload_version_unique'",
+        )
+        .fetch_optional(db.pool())
+        .await
+        .expect("index lookup");
+        assert_eq!(index.as_deref(), Some("idx_activity_upload_version_unique"));
+        let duplicate = sqlx::query(
+            "INSERT INTO activity_events \
+             (id, event_type, actor_id, actor_kind, file_id, version_id, occurred_at, details) \
+             VALUES ('evt-a4', 'file.uploaded', 'user-1', 'user', 'file-1', 'ver-1', 1_700_000_000_300, '{}')",
+        )
+        .execute(db.pool())
+        .await;
+        assert!(duplicate.is_err());
+    }
 }

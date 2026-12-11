@@ -71,3 +71,26 @@ test('a reply cannot be added to a resolved thread', async ({ page }) => {
   await thread.getByTestId('comment-resolve').click();
   await expect(thread.getByTestId('comment-reply-toggle')).toHaveCount(0);
 });
+
+test('comment shows the author name and a formatted timestamp, no Unread badge on own comment', async ({
+  page,
+}) => {
+  await loginAsNewUser(page);
+  const file = await uploadViaApi(page.request, 'authored.txt', Buffer.from('x'));
+  await openComments(page, file.name);
+
+  await page.getByTestId('comment-input').fill('Author rendering check');
+  await page.getByTestId('comment-submit').click();
+  const comment = page.getByTestId('comment').filter({ hasText: 'Author rendering check' });
+  await expect(comment).toBeVisible();
+  // The author renders by display name (the test user registers as
+  // "E2E User"), never as a raw UUID.
+  await expect(comment).toContainText('E2E User');
+  // The timestamp is formatted by the locale date formatting — never
+  // a raw ISO string like 2026-12-11T02:00:00Z.
+  await expect(comment).not.toContainText(/20\d\d-\d\d-\d\dT\d\d:\d\d/);
+  // `is_unread` is true for the caller's own just-posted comment
+  // until the next listing, so the UI suppresses the badge on the
+  // author's own comments (review-fix round item 4c / B1b fact 1).
+  await expect(comment.locator('.badge')).toHaveCount(0);
+});

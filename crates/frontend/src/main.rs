@@ -28,7 +28,7 @@ use leptos_router::path;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{apply_server_preferences, load_session, provide_session};
-use crate::components::music_player::{PersistentMusicPlayer, provide_audio_player};
+use crate::components::music_player::provide_audio_player;
 use crate::components::nav::{Nav, provide_storage_refresh};
 use crate::components::search::provide_current_folder;
 use crate::components::upload_zone::{UploadsPanel, provide_uploads};
@@ -36,6 +36,7 @@ use crate::i18n::{provide_locale, tr, use_locale};
 use crate::theme::{provide_theme, use_theme};
 use pages::activity_page::ActivityPage;
 use pages::auth::{LoginPage, RegisterPage};
+use pages::dashboard::DashboardPage;
 use pages::files::{
     DocumentsPage, FavoritesPage, FilesPage, FolderPage, RecentPage, SharedPage, TrashPage,
 };
@@ -77,7 +78,6 @@ fn Shell() -> impl IntoView {
                 <Outlet />
             </main>
             <UploadsPanel />
-            <PersistentMusicPlayer />
         </div>
     }
 }
@@ -120,6 +120,7 @@ fn App() -> impl IntoView {
                     <Route path=path!("music") view=MusicPage />
                     <Route path=path!("videos") view=VideosPage />
                     <Route path=path!("activity") view=ActivityPage />
+                    <Route path=path!("dashboard") view=DashboardPage />
                     <Route path=path!("settings") view=SettingsPage />
                 </ParentRoute>
                 <Route path=path!("login") view=LoginPage />
