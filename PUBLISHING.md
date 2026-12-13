@@ -11,7 +11,7 @@ but the package has not been submitted to Packagist yet.
 | SDK | Registry | Package name | Source | First version |
 |---|---|---|---|---|
 | Node / TypeScript | npm | `open-drive` | `sdks/node` | 0.1.0 |
-| Python | PyPI | `open-drive` (import `open_drive`) | `sdks/python` | 0.1.0 |
+| Python | PyPI | `open-drive-sdk` (import `open_drive`) | `sdks/python` | 0.1.0 |
 | PHP | Packagist | `aboudeif/open-drive` | `sdks/php` (via mirror repo, see below) | git tag `v0.1.0` |
 
 SDK versions are independent of the server version (0.2.0) and of each
@@ -55,12 +55,18 @@ npm publish          # publishConfig.access is already "public"
 Verify in a clean directory: `npm install @aaboudeif/open-drive`
 and run the README quickstart against a test server.
 
-## PyPI — `open-drive`
+## PyPI — `open-drive-sdk`
+
+Distribution name: PyPI already has an unrelated `opendrive`
+project, and separator-insensitive similarity checks would make
+`open-drive` collide with it (the same issue npm raised), so the
+Python distribution is `open-drive-sdk`. The import package remains
+`open_drive`.
 
 **Account needed:** a PyPI account (pypi.org) with 2FA enabled (PyPI
 requires it) and an API token. For the first upload the token must be
 account-scoped (the project does not exist yet); afterwards, replace
-it with a project-scoped token for `open-drive`.
+it with a project-scoped token for `open-drive-sdk`.
 
 ```sh
 cd sdks/python
@@ -71,7 +77,7 @@ python3 -m twine check dist/*
 python3 -m twine upload dist/*        # username __token__, password = API token
 ```
 
-Verify in a clean venv: `pip install open-drive` and run the README
+Verify in a clean venv: `pip install open-drive-sdk` and run the README
 quickstart against a test server.
 
 ## Packagist — `aboudeif/open-drive`
@@ -183,7 +189,7 @@ command, keeping the repo route as the development alternative:
 
 - `sdks/node/README.md` + `docs/integration.md`:
   `npm install @aaboudeif/open-drive`
-- `sdks/python/README.md` + `docs/integration.md`: `pip install open-drive`
+- `sdks/python/README.md` + `docs/integration.md`: `pip install open-drive-sdk`
 - `sdks/php/README.md` + `docs/integration.md`:
   `composer require aboudeif/open-drive` (only after the Packagist
   submission of the mirror above is verified in a clean project)

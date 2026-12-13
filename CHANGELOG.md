@@ -21,6 +21,15 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `composer validate --strict`) and `sdk-python` jobs running the SDK
   suites on every push. No app version bump (stays 0.2.0).
 
+### Changed
+
+- Python SDK distribution renamed from `open-drive` to
+  `open-drive-sdk` before its first PyPI publication (2026-12-13,
+  Abdullah approved): PyPI already has an unrelated `opendrive`
+  project and separator-insensitive similarity checks would make the
+  shorter name collide. The import package remains `open_drive`, the
+  SDK version remains 0.1.0, and nothing has been published yet.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

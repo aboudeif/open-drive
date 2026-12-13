@@ -6,9 +6,9 @@ API key. **Standard library only** (urllib) — zero dependencies, so
 it works anywhere Python 3.10+ runs. Typed (dataclasses + `py.typed`).
 
 > **Not on PyPI yet.** Install from this repository (below). The
-> distribution is named `open-drive` (import name `open_drive`) and
+> distribution is named `open-drive-sdk` (import name `open_drive`) and
 > PyPI publishing is prepared, but nothing has been published yet, so
-> `pip install open-drive` does not work yet. This SDK is versioned
+> `pip install open-drive-sdk` does not work yet. This SDK is versioned
 > independently of the Open Drive server; the current SDK version is
 > 0.1.0.
 

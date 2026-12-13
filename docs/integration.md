@@ -186,7 +186,7 @@ reference and install details.
 | SDK | Package | Requirements | Install from the repo |
 |---|---|---|---|
 | [Node / TypeScript](../sdks/node/README.md) | `@aaboudeif/open-drive` | Node ≥ 18, built-in `fetch` | `npm install /path/to/open-drive/sdks/node` (the `prepare` script compiles the TypeScript on install), or `npm pack` a tarball in `sdks/node` and install that. npm cannot install from a git subdirectory, so `npm install github:…` does not work. |
-| [Python](../sdks/python/README.md) | `open_drive` (distribution `open-drive`) | Python ≥ 3.10, standard library only | `pip install ./sdks/python`, or skip installing: `PYTHONPATH=sdks/python python3 your_script.py` |
+| [Python](../sdks/python/README.md) | `open_drive` (distribution `open-drive-sdk`) | Python ≥ 3.10, standard library only | `pip install ./sdks/python`, or skip installing: `PYTHONPATH=sdks/python python3 your_script.py` |
 | [PHP](../sdks/php/README.md) | `aboudeif/open-drive` | PHP ≥ 8.1, `ext-curl` + `ext-json`; framework-free (Laravel-friendly) | Composer [path repository](https://getcomposer.org/doc/05-repositories.md#path) pointing at `sdks/php`, or require the source files directly (see the SDK README) |
 
 ### Methods
